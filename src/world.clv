@@ -451,12 +451,13 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       // memory for both ranges (charged once, as one expansion to the larger end)
       val msize0 = rdw(res, R_MSIZE)
       val gas0 = rdw(res, R_GAS)
-      // the expansion cost without charging yet: expand on a scratch gas value
-      val (m1s, g1, m1) = memExpand(mem.sub(memBase, mem.len - memBase), msize0, 0xFFFF_FFFF_FFFF_FFFFu64, inOff, inLen)
-      if (m1s != 0u64) { return m1s }
-      val (m2s, g2, m2) = memExpand(mem.sub(memBase, mem.len - memBase), m1, g1, outOff, outLen)
-      if (m2s != 0u64) { return m2s }
-      val memCost = 0xFFFF_FFFF_FFFF_FFFFu64 - g2
+      // the memory both ranges need (charged with the call, grown after)
+      val (n1s, sz1, _) = memNeed(msize0, inOff, inLen)
+      if (n1s != 0u64) { return n1s }
+      val (n2s, sz2, _) = memNeed(sz1, outOff, outLen)
+      if (n2s != 0u64) { return n2s }
+      val memCost = memGas(sz2 >> 5) -% memGas(msize0 >> 5)
+      val m2 = sz2
       val tb = acct(at, to)
       if (tb == T_FULL) { return ST_HOST_TABLE }
       val cold = aWarm(at, tb, jr, ok)
@@ -486,6 +487,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val sub = if (fits64(gasArg) && gasArg.w0 < avail) { gasArg.w0 } else { avail }
       if (!charge(res, sub +% extra +% memCost)) { return ST_OOG }
       if (op == OP_CALL && isStatic && !isZero(value)) { return ST_STATIC }
+      if (!memGrow(mem.sub(memBase, mem.len - memBase), msize0, m2)) { return ST_HOST_MEM }
       wrw(res, R_MSIZE, m2)
       val childGas = sub +% stipend
       wrw(res, R_RDLEN, 0u64)
@@ -799,6 +801,19 @@ const ST_COLLISION: U64 = 23u64
 
 inline fun u256mul(a: U64, b: U256): U256 = mul256(u256(a), b)
 
+// a * b and whether it overflows 256 bits
+fun mulOv(a: U64, b: U256): (U256, Bool) {
+  var o: Array<U64, 8> = [0u64; 8]
+  mulFull(u256(a), b, o)
+  (U256(o[0], o[1], o[2], o[3]), (o[4] | o[5] | o[6] | o[7]) != 0u64)
+}
+
+// a + b and whether it overflows
+fun addOv(a: U256, b: U256): (U256, Bool) {
+  val s = add256(a, b)
+  (s, lt256(s, a))
+}
+
 fun intrinsicGas(cdata: &Slice<U8>, isCreate: Bool, al: &Slice<U64>, nal: U64): (U64, U64, Bool) {
   var g = 21000u64
   var zeros = 0u64
@@ -863,6 +878,12 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   if (ttype == 3u64) {
     val maxBlobs = if (fork >= FORK_PRAGUE) { 9u64 } else { 6u64 }
     if (isCreate || nblobs == 0u64 || nblobs > maxBlobs || lt256(maxBlobFee, blobFeePer)) { out[0] = TX_BLOB; return TX_BLOB }
+    // every versioned hash has version 0x01 (EIP-4844 VERSIONED_HASH_VERSION_KZG)
+    if (envWord(env, ENV_NBLOBS).w0 != nblobs) { out[0] = TX_BLOB; return TX_BLOB }
+    for (i in 0u64 until nblobs) {
+      if (i >= 4096u64) { break }
+      if ((envWord(env, ENV_BLOBS +% i).w3 >> 56) != 1u64) { out[0] = TX_BLOB; return TX_BLOB }
+    }
   }
   val sb = acct(at, sender)
   if (sb == T_FULL) { out[0] = TX_HOST; out[1] = ST_HOST_TABLE; return TX_HOST }
@@ -874,8 +895,12 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
     if (!(fork >= FORK_PRAGUE && dlg)) { out[0] = TX_SENDER_CODE; return TX_SENDER_CODE }
   }
   val blobGas = nblobs *% 131072u64
-  val maxCost = add256(add256(u256mul(gasLimit, maxFee), value), u256mul(blobGas, maxBlobFee))
-  if (lt256(aBalance(at, sb), maxCost)) { out[0] = TX_FUNDS; return TX_FUNDS }
+  // gas limit * max fee + value + blob gas * max blob fee, which must not overflow
+  val (c1, o1) = mulOv(gasLimit, maxFee)
+  val (c2, o2) = mulOv(blobGas, maxBlobFee)
+  val (c3, o3) = addOv(c1, value)
+  val (maxCost, o4) = addOv(c3, c2)
+  if (o1 || o2 || o3 || o4 || lt256(aBalance(at, sb), maxCost)) { out[0] = TX_FUNDS; return TX_FUNDS }
   // ---- buy gas ----
   val effPrice = if (ttype >= 2u64) {
     val bp = add256(baseFee, prio)
