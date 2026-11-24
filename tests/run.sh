@@ -47,7 +47,7 @@ part_proofs() {
   grep '^FAILED' "$OUT/laws.log" && fail "a law is not proven"
   laws=$(grep -c '^proven' "$OUT/laws.log" || true)
   [[ $laws == $(grep -c '^law ' src/laws.clv) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clv)"
-  $C prove tests/neg/false_law.clv > "$OUT/neg.log" 2>&1
+  $C prove tests/neg/false_law.clv -o "$OUT/neg.proofs.json" > "$OUT/neg.log" 2>&1 || true   # fails by design
   [[ $(grep -c '^FAILED' "$OUT/neg.log") == $(grep -c '^law ' tests/neg/false_law.clv) ]] && ! grep -q '^proven' "$OUT/neg.log" \
     || { cat "$OUT/neg.log"; fail "a negative-control law was not rejected"; }
   tn=$([[ $full == 1 ]] && echo 20000 || echo 2000)
