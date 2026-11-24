@@ -21,8 +21,9 @@ use revm::{
     database::{CacheDB, EmptyDB},
     primitives::{hardfork::SpecId, Address, Bytes, TxKind, B256, U256},
     state::{AccountInfo, Bytecode},
-    Context, ExecuteEvm, MainBuilder, MainContext,
+    Context, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
 };
+use revm::database::AccountState;
 use std::io::{BufRead, Write};
 use std::time::Instant;
 
@@ -154,6 +155,85 @@ fn run_case(line: &str) -> String {
     }
 }
 
+fn addr(s: &str) -> Address {
+    let b = hexd(s);
+    let mut a = [0u8; 20];
+    a[20 - b.len()..].copy_from_slice(&b);
+    Address::new(a)
+}
+
+/// `tx` mode: `ACCOUNTS|TX`, ACCOUNTS `;`-separated `addr,balance,nonce,code,storage`
+/// (storage `k:v.k:v` or `-`), TX `sender,to|-,value,gas,data` (hex; gas decimal). Prints
+/// `class gas_used output logs | post` with post the nonempty accounts, sorted:
+/// `addr:balance:nonce:codehash:k=v.k=v`.
+fn run_tx(line: &str) -> String {
+    let (accs, txs) = line.split_once('|').unwrap();
+    let mut db = CacheDB::<EmptyDB>::default();
+    for a in accs.split(';').filter(|a| !a.is_empty()) {
+        let f: Vec<&str> = a.split(',').collect();
+        let bc = Bytecode::new_raw(Bytes::from(hexd(f[3])));
+        db.insert_account_info(
+            addr(f[0]),
+            AccountInfo { balance: word(f[1]), nonce: f[2].parse().unwrap(), code_hash: bc.hash_slow(), code: Some(bc) },
+        );
+        if f[4] != "-" {
+            for kv in f[4].split('.') {
+                let (k, v) = kv.split_once(':').unwrap();
+                db.insert_account_storage(addr(f[0]), word(k), word(v)).unwrap();
+            }
+        }
+    }
+    let t: Vec<&str> = txs.split(',').collect();
+    let data = hexd(t[4]);
+    let mut txe = tx(&data, t[3].parse().unwrap());
+    txe.caller = addr(t[0]);
+    txe.kind = if t[1] == "-" { TxKind::Create } else { TxKind::Call(addr(t[1])) };
+    txe.value = word(t[2]);
+    let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(cfg()).build_mainnet();
+    let r = match evm.transact_commit(txe) {
+        Ok(r) => r,
+        Err(e) => return format!("invalid {:?}", e).replace(' ', "_"),
+    };
+    let head = match r {
+        ExecutionResult::Success { gas_used, logs, output, .. } => {
+            let out = match output {
+                Output::Call(b) => b,
+                Output::Create(b, _) => b,
+            };
+            let mut ls = format!("{}", logs.len());
+            for l in logs.iter() {
+                let t: Vec<String> = l.data.topics().iter().map(|t| hexe(t.as_slice())).collect();
+                ls += &format!(" {}/{}", if t.is_empty() { "-".into() } else { t.join(".") }, hexe(&l.data.data));
+            }
+            format!("ok {} {} {}", gas_used, hexe(&out), ls)
+        }
+        ExecutionResult::Revert { gas_used, output } => format!("revert {} {} 0", gas_used, hexe(&output)),
+        ExecutionResult::Halt { gas_used, .. } => format!("halt {} - 0", gas_used),
+    };
+    let db = &evm.ctx.journaled_state.database;
+    let mut post: Vec<String> = vec![];
+    let mut keys: Vec<&Address> = db.cache.accounts.keys().collect();
+    keys.sort();
+    for a in keys {
+        let acc = &db.cache.accounts[a];
+        if acc.account_state == AccountState::NotExisting || acc.info.is_empty() {
+            continue;
+        }
+        let mut sl: Vec<(&U256, &U256)> = acc.storage.iter().filter(|(_, v)| !v.is_zero()).collect();
+        sl.sort();
+        let st: Vec<String> = sl.iter().map(|(k, v)| format!("{:x}={:x}", k, v)).collect();
+        post.push(format!(
+            "{}:{:x}:{}:{}:{}",
+            hexe(a.as_slice()),
+            acc.info.balance,
+            acc.info.nonce,
+            hexe(acc.info.code_hash.as_slice()),
+            if st.is_empty() { "-".into() } else { st.join(".") }
+        ));
+    }
+    format!("{} | {}", head, post.join(" "))
+}
+
 fn bench(code: &str, data: &str, iters: u64, storage: &str) {
     let code = hexd(code);
     let data = hexd(data);
@@ -194,6 +274,17 @@ fn main() {
                     continue;
                 }
                 writeln!(out, "{}", run_case(&line)).unwrap();
+            }
+        }
+        Some("tx") => {
+            let stdin = std::io::stdin();
+            let mut out = std::io::BufWriter::new(std::io::stdout());
+            for line in stdin.lock().lines() {
+                let line = line.unwrap();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                writeln!(out, "{}", run_tx(line.trim())).unwrap();
             }
         }
         Some("bench") => {

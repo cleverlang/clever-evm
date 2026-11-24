@@ -9,10 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MEM_CAP = 1 << 25, TBL_WORDS = 8 + 16 * 4096, LOG_CAP = 1 << 17, LDATA_CAP = 1 << 22 };
+enum { JR_WORDS = 1 << 22, MEM_CAP = 1 << 25, TBL_WORDS = 8 + 16 * 4096, LOG_CAP = 1 << 17, LDATA_CAP = 1 << 22 };
 
 static uint8_t *code, *cpad, *input, *mem, *ldata;
-static uint64_t *jd, *st, *tt, *logs, stk[4096], env[4 * 40], res[16];
+static uint64_t *jr, *jd, *st, *tt, *logs, stk[4096], env[4 * 40], res[16];
 
 static int hexval(int c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 
@@ -117,9 +117,10 @@ static void run_line(char *line) {
       kv = comma ? comma + 1 : NULL;
     }
   }
+  jr[0] = 0;
   uint64_t s = clever_evm_run(cpad, cpad_len, jd, jd_len, input, dlen, env, sizeof env / 8, gas, stk,
                               mem, MEM_CAP, st, TBL_WORDS, tt, TBL_WORDS, logs, LOG_CAP * 24, ldata,
-                              LDATA_CAP, res, 16);
+                              LDATA_CAP, jr, JR_WORDS, res, 16);
   uint64_t ig = intrinsic(input, dlen);
   if (s == 68 || s == 80) { printf("unsupported\n"); return; }
   if (s >= 64) { printf("host %llu\n", (unsigned long long)s); return; }
@@ -175,6 +176,7 @@ int main(void) {
   mem = malloc(MEM_CAP); ldata = malloc(LDATA_CAP);
   jd = malloc(((1 << 20) / 64 + 2) * 8);
   st = malloc(TBL_WORDS * 8); tt = malloc(TBL_WORDS * 8); logs = malloc(LOG_CAP * 24 * 8);
+  jr = malloc(JR_WORDS * 8);
   init_env();
   static char line[1 << 22];
   while (fgets(line, sizeof line, stdin)) run_line(line);

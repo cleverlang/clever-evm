@@ -9,7 +9,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { MEM_CAP = 1 << 25, TBL_WORDS = 8 + 16 * 256, LOG_CAP = 1 << 17, LDATA_CAP = 1 << 22 };
+enum { JR_WORDS = 1 << 22, MEM_CAP = 1 << 25, TBL_WORDS = 8 + 16 * 256, LOG_CAP = 1 << 17, LDATA_CAP = 1 << 22 };
 
 static int hexval(int c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 static size_t unhex(const char *s, uint8_t *out) {
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
   uint64_t cpad_len = clen + 33, jd_len = (clen >> 6) + 1;
   uint8_t *cpad = malloc(cpad_len), *mem = malloc(MEM_CAP), *ldata = malloc(LDATA_CAP);
   uint64_t *jd = malloc(jd_len * 8), *st0 = malloc(TBL_WORDS * 8), *st = malloc(TBL_WORDS * 8),
-           *tt = malloc(TBL_WORDS * 8), *logs = malloc(LOG_CAP * 24 * 8);
+           *tt = malloc(TBL_WORDS * 8), *logs = malloc(LOG_CAP * 24 * 8), *jr = malloc(JR_WORDS * 8);
   clever_evm_analyze(code, clen, cpad, cpad_len, jd, jd_len);
   clever_evm_table_init(st0, TBL_WORDS);
   // env: as tests/c/driver.c
@@ -53,9 +53,10 @@ int main(int argc, char **argv) {
     if (i == warm) t0 = now();
     memcpy(st, st0, TBL_WORDS * 8);
     memcpy(tt, st0, TBL_WORDS * 8);
+    jr[0] = 0;
     s = clever_evm_run(cpad, cpad_len, jd, jd_len, input, dlen, env, sizeof env / 8, gas, stk, mem,
                        MEM_CAP, st, TBL_WORDS, tt, TBL_WORDS, logs, LOG_CAP * 24, ldata, LDATA_CAP,
-                       res, 16);
+                       jr, JR_WORDS, res, 16);
   }
   double ns = (now() - t0) / iters;
   uint64_t used = intrinsic + (gas - res[1]);

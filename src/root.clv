@@ -1,0 +1,207 @@
+package evm
+
+// The state root (Yellow Paper §4.1) of the world in the account table `at`, the storage
+// table `st` and the code table `ct`: the trie of keccak256(address) -> rlp([nonce,
+// balance, storageRoot, codeHash]) over every existing account, where storageRoot is the
+// trie of keccak256(slot) -> rlp(value) over the account's nonzero slots.
+//
+// Scratch: `rec` (records to sort: 9 words per nonzero slot, then 5 per account), `kb` /
+// `vb` (keys and values of one trie, 32 and at most 120 bytes each), `ko` / `vo` (their
+// offsets), and `fr` / `ws` for mptRoot. Account entry words +12 .. +16 receive the
+// storage roots (the root is all the account table keeps of them).
+
+const SR_OK: U64 = 0u64
+const SR_WS: U64 = 2u64
+
+// records a and b (w words each, from rec[a*w], rec[b*w]) compared on their first k words
+fun recLess(rec: &Slice<U64>, a: U64, b: U64, w: U64, k: U64): Bool {
+  val pa = a *% w
+  val pb = b *% w
+  for (i in 0u64 until 16u64) {
+    if (i >= k) { break }
+    val x = rdw(rec, pa +% i)
+    val y = rdw(rec, pb +% i)
+    if (x != y) { return x < y }
+  }
+  false
+}
+
+fun recSwap(rec: &mut Slice<U64>, a: U64, b: U64, w: U64) {
+  val pa = a *% w
+  val pb = b *% w
+  for (i in 0u64 until 16u64) {
+    if (i >= w) { break }
+    val x = rdw(rec, pa +% i)
+    wrw(rec, pa +% i, rdw(rec, pb +% i))
+    wrw(rec, pb +% i, x)
+  }
+}
+
+// heapsort of n records of w words, ascending on the first k words
+fun recSort(rec: &mut Slice<U64>, n: U64, w: U64, k: U64) {
+  if (n < 2u64) { return }
+  // build the heap: sift down from n/2 - 1 to 0
+  for (t in 0u64 until n / 2u64) {
+    var i = n / 2u64 - 1u64 - t
+    for (d in 0u64 until 64u64) {
+      val l = 2u64 *% i +% 1u64
+      if (l >= n) { break }
+      val r = l +% 1u64
+      val c = if (r < n && recLess(rec, l, r, w, k)) { r } else { l }
+      if (!recLess(rec, i, c, w, k)) { break }
+      recSwap(rec, i, c, w)
+      i = c
+    }
+  }
+  for (t in 0u64 until n - 1u64) {
+    val e = n - 1u64 - t
+    recSwap(rec, 0u64, e, w)
+    var i = 0u64
+    for (d in 0u64 until 64u64) {
+      val l = 2u64 *% i +% 1u64
+      if (l >= e) { break }
+      val r = l +% 1u64
+      val c = if (r < e && recLess(rec, l, r, w, k)) { r } else { l }
+      if (!recLess(rec, i, c, w, k)) { break }
+      recSwap(rec, i, c, w)
+      i = c
+    }
+  }
+}
+
+// the 32 big-endian bytes of v at b[o ..]
+fun putBe32(b: &mut Slice<U8>, o: U64, v: U256): Bool {
+  if (o > b.len || b.len - o < 32u64) { return false }
+  b.storeBe64(o, v.w3)
+  b.storeBe64(o + 8u64, v.w2)
+  b.storeBe64(o + 16u64, v.w1)
+  b.storeBe64(o + 24u64, v.w0)
+  true
+}
+
+// keccak256 of the 32 big-endian bytes of v
+fun hashWord(v: U256): U256 {
+  var b: Array<U8, 32> = [0u8; 32]
+  putBe32(b, 0u64, v)
+  keccak256Of(b, 0u64, 32u64)
+}
+
+// keccak256 of the 20 bytes of address a
+fun hashAddr(a: U256): U256 {
+  var b: Array<U8, 32> = [0u8; 32]
+  putBe32(b, 0u64, a)
+  keccak256Of(b, 12u64, 20u64)
+}
+
+// the state root, or (status, 0)
+fun stateRoot(at: &mut Slice<U64>, st: &Slice<U64>, ct: &Slice<U64>, rec: &mut Slice<U64>, kb: &mut Slice<U8>,
+              vb: &mut Slice<U8>, ko: &mut Slice<U64>, vo: &mut Slice<U64>, fr: &mut Slice<U64>,
+              ws: &mut Slice<U8>): (U64, U256) {
+  // the nonzero slots: [account base, keccak(slot) w3..w0, value w0..w3]
+  var ns = 0u64
+  val scap = tCap(st)
+  for (e in 0u64 until scap) {
+    val p = T_HDR +% (e << 4)
+    if (p > st.len || st.len - p < T_ENT) { break }
+    if ((st[p] & T_USED) != 0u64 && (st[p + 6u64] | st[p + 7u64] | st[p + 8u64] | st[p + 9u64]) != 0u64) {
+      val b = st[p + 1u64]
+      if (b < at.len && (at[b] & A_EXISTS) != 0u64) {
+        val r = ns *% 9u64
+        if (r > rec.len || rec.len - r < 9u64) { return (SR_WS, U256_ZERO) }
+        val h = hashWord(U256(st[p + 2u64], st[p + 3u64], st[p + 4u64], st[p + 5u64]))
+        rec[r] = b
+        rec[r + 1u64] = h.w3
+        rec[r + 2u64] = h.w2
+        rec[r + 3u64] = h.w1
+        rec[r + 4u64] = h.w0
+        for (j in 0u64 until 4u64) { rec[r + 5u64 + j] = st[p + 6u64 + j] }
+        ns = ns + 1u64
+      }
+    }
+  }
+  recSort(rec, ns, 9u64, 5u64)
+  // every existing account's storage root: the empty trie's first
+  val acap = tCap(at)
+  var empty: Array<U8, 1> = [0x80u8]
+  val emptyRoot = keccak256Of(empty, 0u64, 1u64)
+  for (e in 0u64 until acap) {
+    val b = T_HDR +% (e << 4)
+    if (b > at.len || at.len - b < T_ENT) { break }
+    if ((at[b] & A_EXISTS) != 0u64) { tSetWord(at, b, 12u64, emptyRoot) }
+  }
+  var i = 0u64
+  for (run in 0u64 until ns) {
+    if (i >= ns) { break }
+    val acc = rdw(rec, i *% 9u64)
+    var j = i
+    for (q in 0u64 until ns) {
+      if (j >= ns || rdw(rec, j *% 9u64) != acc) { break }
+      j = j +% 1u64
+    }
+    // the trie of slots [i, j)
+    val n = j -% i
+    if (ko.len <= n || vo.len <= n || kb.len / 32u64 < n) { return (SR_WS, U256_ZERO) }
+    ko[0] = 0u64
+    vo[0] = 0u64
+    var vl = 0u64
+    for (k in 0u64 until n) {
+      val r = (i +% k) *% 9u64
+      putBe32(kb, k << 5, U256(rdw(rec, r +% 4u64), rdw(rec, r +% 3u64), rdw(rec, r +% 2u64), rdw(rec, r +% 1u64)))
+      val e2 = rlpPutU256(vb, vl, U256(rdw(rec, r +% 5u64), rdw(rec, r +% 6u64), rdw(rec, r +% 7u64), rdw(rec, r +% 8u64)))
+      if (e2 == T_FULL) { return (SR_WS, U256_ZERO) }
+      vl = e2
+      wrw(ko, k +% 1u64, (k +% 1u64) << 5)
+      wrw(vo, k +% 1u64, vl)
+    }
+    val (s, root) = mptRoot(kb, ko, vb, vo, n, fr, ws)
+    if (s != MPT_OK) { return (SR_WS, U256_ZERO) }
+    tSetWord(at, acc, 12u64, root)
+    i = j
+  }
+  // the accounts: [keccak(address) w3..w0, base]
+  var na = 0u64
+  for (e in 0u64 until acap) {
+    val b = T_HDR +% (e << 4)
+    if (b > at.len || at.len - b < T_ENT) { break }
+    if ((at[b] & A_EXISTS) != 0u64) {
+      val r = na *% 5u64
+      if (r > rec.len || rec.len - r < 5u64) { return (SR_WS, U256_ZERO) }
+      val h = hashAddr(tWord(at, b, 2u64))
+      rec[r] = h.w3
+      rec[r + 1u64] = h.w2
+      rec[r + 2u64] = h.w1
+      rec[r + 3u64] = h.w0
+      rec[r + 4u64] = b
+      na = na + 1u64
+    }
+  }
+  recSort(rec, na, 5u64, 4u64)
+  if (ko.len <= na || vo.len <= na || kb.len / 32u64 < na) { return (SR_WS, U256_ZERO) }
+  ko[0] = 0u64
+  vo[0] = 0u64
+  var vl = 0u64
+  for (k in 0u64 until na) {
+    val r = k *% 5u64
+    putBe32(kb, k << 5, U256(rdw(rec, r +% 3u64), rdw(rec, r +% 2u64), rdw(rec, r +% 1u64), rdw(rec, r)))
+    val b = rdw(rec, r +% 4u64)
+    // rlp([nonce, balance, storageRoot, codeHash]): the payload, then its header in front
+    var pl: Array<U8, 128> = [0u8; 128]
+    val p1 = rlpPutU256(pl, 0u64, u256(aNonce(at, b)))
+    val p2 = rlpPutU256(pl, p1, aBalance(at, b))
+    var w32: Array<U8, 32> = [0u8; 32]
+    putBe32(w32, 0u64, tWord(at, b, 12u64))
+    val p3 = rlpPutString(pl, p2, w32, 0u64, 32u64)
+    putBe32(w32, 0u64, codeHash(ct, aCode(at, b)))
+    val p4 = rlpPutString(pl, p3, w32, 0u64, 32u64)
+    if (p4 == T_FULL || p4 > 128u64) { return (SR_WS, U256_ZERO) }
+    val h = rlpPutHeader(vb, vl, p4, 0xC0u64)
+    if (h == T_FULL || h > vb.len || vb.len - h < p4) { return (SR_WS, U256_ZERO) }
+    vb.sub(h, p4).copyFrom(pl.sub(0u64, p4))
+    vl = h + p4
+    wrw(ko, k +% 1u64, (k +% 1u64) << 5)
+    wrw(vo, k +% 1u64, vl)
+  }
+  val (s, root) = mptRoot(kb, ko, vb, vo, na, fr, ws)
+  if (s != MPT_OK) { return (SR_WS, U256_ZERO) }
+  (SR_OK, root)
+}

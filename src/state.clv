@@ -116,3 +116,40 @@ fun tPut(t: &mut Slice<U64>, acct: U64, k: U256, v: U256): Bool {
   tSetWord(t, b, 10u64, v)
   true
 }
+
+// ---- the journal ----
+//
+// Every state write that a revert must undo is journaled as (table, word index, old word):
+// jr[0] is the number of entries, entry k is jr[1 + 3k .. 4 + 3k). A frame remembers the
+// count when it starts; reverting it restores the words of the later entries in reverse
+// order (jRevert, src/world.clv). Table entries inserted by a lookup are not journaled: an
+// inserted entry is zero, cold and without flags, which reads exactly like an absent one.
+
+const J_ST: U64 = 0u64     // the storage table
+const J_TT: U64 = 1u64     // the transient storage table
+const J_AT: U64 = 2u64     // the account table
+
+fun jCount(jr: &Slice<U64>): U64 = if (jr.len > 0u64) { jr[0] } else { 0u64 }
+
+// t[i] = v, journaled; false when the journal is full (nothing written then)
+fun jWord(t: &mut Slice<U64>, tid: U64, i: U64, v: U64, jr: &mut Slice<U64>): Bool {
+  if (i >= t.len || jr.len < 4u64) { return false }
+  val n = jr[0]
+  if (n >= (jr.len - 1u64) / 3u64) { return false }
+  val e = 1u64 + n * 3u64
+  if (e + 3u64 > jr.len) { return false }
+  jr[e] = tid
+  jr[e + 1u64] = i
+  jr[e + 2u64] = t[i]
+  jr[0] = n + 1u64
+  t[i] = v
+  true
+}
+
+// the four words t[b + o ..] = v, journaled
+fun jWord4(t: &mut Slice<U64>, tid: U64, b: U64, o: U64, v: U256, jr: &mut Slice<U64>): Bool {
+  val p = b +% o
+  if (p > t.len || t.len - p < 4u64) { return false }
+  jWord(t, tid, p, v.w0, jr) && jWord(t, tid, p + 1u64, v.w1, jr) && jWord(t, tid, p + 2u64, v.w2, jr)
+    && jWord(t, tid, p + 3u64, v.w3, jr)
+}

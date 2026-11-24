@@ -294,7 +294,7 @@ fun doLog(stk: &Array<U64, 4096>, top: U64, nt: U64, mem: &mut Slice<U8>, msize:
 // the frame stops, with its status in 10.
 fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>,
            env: &Slice<U64>, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>,
-           tt: &mut Slice<U64>, logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>) {
+           tt: &mut Slice<U64>, logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, jr: &mut Slice<U64>) {
   if (cpad.len < 33u64) {
     cs[9] = 1u64
     cs[10] = ST_HOST_WS
@@ -426,7 +426,7 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
         val dg = if ((f & T_WARM) == 0u64) { 2100u64 } else { 100u64 }
         if (gas < dg) { status = ST_OOG; break }
         gas = gas -% dg
-        tSetFlags(st, b, f | T_WARM)
+        if ((f & T_WARM) == 0u64 && !jWord(st, J_ST, b, f | T_WARM, jr)) { status = ST_HOST_WS; break }
         sset(stk, top, tWord(st, b, 6u64))
       }
       OP_SSTORE -> {
@@ -440,8 +440,9 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
         if (gas < dg) { status = ST_OOG; break }
         gas = gas -% dg
         refund = refund +% dr
-        tSetFlags(st, b, tFlags(st, b) | T_WARM)
-        tSetWord(st, b, 6u64, nv)
+        val f = tFlags(st, b)
+        if ((f & T_WARM) == 0u64 && !jWord(st, J_ST, b, f | T_WARM, jr)) { status = ST_HOST_WS; break }
+        if (!jWord4(st, J_ST, b, 6u64, nv, jr)) { status = ST_HOST_WS; break }
         sp = top -% 1u64
       }
       OP_TLOAD -> {
@@ -453,7 +454,7 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
         if (isStatic) { status = ST_STATIC; break }
         val b = tFind(tt, self, sget(stk, top), true)
         if (b == T_FULL) { status = ST_HOST_TABLE; break }
-        tSetWord(tt, b, 6u64, sget(stk, top -% 1u64))
+        if (!jWord4(tt, J_TT, b, 6u64, sget(stk, top -% 1u64), jr)) { status = ST_HOST_WS; break }
         sp = top -% 1u64
       }
       OP_MCOPY -> {
@@ -514,12 +515,13 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
 // Runs one frame from pc 0 with `gas`; writes the outcome to res (R_*), returns the status.
 fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>, gas0: U64,
                 stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
-                logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, res: &mut Slice<U64>): U64 {
+                logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, jr: &mut Slice<U64>,
+              res: &mut Slice<U64>): U64 {
   if (res.len < R_LEN) { return ST_HOST_WS }
   res.fill(0u64)
   res[R_GAS] = gas0
   res[R_STATIC] = if (envWord(env, ENV_FLAGS).w1 != 0u64) { 1u64 } else { 0u64 }
-  evmResume(cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, res)
+  evmResume(cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr, res)
 }
 
 // Runs a frame from the state in res (R_PC, R_SP, R_GAS, R_MSIZE, R_REFUND, R_LOGS,
@@ -527,7 +529,8 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
 // writes the state back to res and returns the status.
 fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>,
               stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
-              logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, res: &mut Slice<U64>): U64 {
+              logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, jr: &mut Slice<U64>,
+              res: &mut Slice<U64>): U64 {
   if (res.len < R_LEN) { return ST_HOST_WS }
   if (cpad.len < 33u64) {
     res[R_STATUS] = ST_HOST_WS
@@ -581,7 +584,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
     } else if (op >= 0xA0u32 && op <= 0xA4u32) {
       cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize; cs[4] = refund.truncU64()
       cs[5] = retOff; cs[6] = retLen; cs[7] = nlogs; cs[8] = lbytes
-      coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd)
+      coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr)
       sp = cs[1]; gas = cs[2]; msize = cs[3]; refund = cs[4].truncI64()
       retOff = cs[5]; retLen = cs[6]; nlogs = cs[7]; lbytes = cs[8]
       npc = cs[0]
@@ -672,7 +675,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
       else -> {
         cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize; cs[4] = refund.truncU64()
         cs[5] = retOff; cs[6] = retLen; cs[7] = nlogs; cs[8] = lbytes
-        coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd)
+        coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr)
         sp = cs[1]; gas = cs[2]; msize = cs[3]; refund = cs[4].truncI64()
         retOff = cs[5]; retLen = cs[6]; nlogs = cs[7]; lbytes = cs[8]
         npc = cs[0]

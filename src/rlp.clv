@@ -139,5 +139,5 @@ fun rlpPutU256(out: &mut Slice<U8>, o: U64, v: U256): U64 {
   be.storeBe64(16u64, v.w1)
   be.storeBe64(24u64, v.w0)
   val n = byteLen256(v)
-  rlpPutString(out, o, be, 32u64 - n, n)
+  rlpPutString(out, o, be, 32u64 -% n, n)
 }
