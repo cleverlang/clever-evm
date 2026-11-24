@@ -1,0 +1,19 @@
+[package]
+name = "trieref"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "trieref"
+path = "src/main.rs"
+
+[dependencies]
+alloy-trie = "0.9"
+alloy-rlp = "0.3"
+alloy-primitives = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

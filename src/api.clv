@@ -13,8 +13,9 @@ export fun clever_evm_analyze(code: &Slice<U8>, cpad: &mut Slice<U8>, jd: &mut S
 export fun clever_evm_run(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>,
                           gas: U64, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>,
                           tt: &mut Slice<U64>, logs: &mut Slice<U64>, ldata: &mut Slice<U8>,
-                          res: &mut Slice<U64>): U64 =
-  evmRunFrame(cpad, jd, input, env, gas, stk, mem, st, tt, logs, ldata, res)
+                          res: &mut Slice<U64>): U64 {
+  evmRunFrame(cpad, jd, input, env, gas, stk, mem, st, tt, logs, ldata, cpad.sub(0u64, 0u64), res)
+}
 
 // an empty slot table over all of t; returns its capacity (0 when t is too small)
 @noabort(strict)
@@ -36,4 +37,28 @@ export fun clever_evm_keccak256(b: &Slice<U8>, out: &mut Slice<U64>) {
   out[1] = h.w1
   out[2] = h.w2
   out[3] = h.w3
+}
+
+// RLP: the status of b as exactly one canonical item (RLP_*; 0 = canonical)
+@noabort(strict)
+export fun clever_evm_rlp_validate(b: &Slice<U8>): U64 = rlpValidate(b, 0u64, b.len)
+
+// RLP: encodes src as one string item into out; returns the length written, or
+// 0xFFFF_FFFF_FFFF_FFFF when out is too small
+@noabort(strict)
+export fun clever_evm_rlp_encode_string(src: &Slice<U8>, out: &mut Slice<U8>): U64 =
+  rlpPutString(out, 0u64, src, 0u64, src.len)
+
+// MPT: the trie root of n pairs (see src/mpt.clv) as 4 limbs in root; returns MPT_*
+// (fr: at least 3120 words, ws: at least 69,664 bytes plus the longest leaf node)
+@noabort(strict)
+export fun clever_evm_mpt_root(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<U64>,
+                               n: U64, fr: &mut Slice<U64>, ws: &mut Slice<U8>, root: &mut Slice<U64>): U64 {
+  if (root.len < 4u64) { return MPT_WS }
+  val (s, h) = mptRoot(keys, koff, vals, voff, n, fr, ws)
+  root[0] = h.w0
+  root[1] = h.w1
+  root[2] = h.w2
+  root[3] = h.w3
+  s
 }

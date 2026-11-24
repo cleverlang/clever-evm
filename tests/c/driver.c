@@ -121,7 +121,7 @@ static void run_line(char *line) {
                               mem, MEM_CAP, st, TBL_WORDS, tt, TBL_WORDS, logs, LOG_CAP * 24, ldata,
                               LDATA_CAP, res, 16);
   uint64_t ig = intrinsic(input, dlen);
-  if (s == 68) { printf("unsupported\n"); return; }
+  if (s == 68 || s == 80) { printf("unsupported\n"); return; }
   if (s >= 64) { printf("host %llu\n", (unsigned long long)s); return; }
   uint64_t used = ig + (gas - res[1]);
   if (s == 0 || s == 1) {

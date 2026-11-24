@@ -1,0 +1,301 @@
+package evm
+
+// The Merkle Patricia Trie root (Yellow Paper Appendix D) of n (key, value) pairs.
+//
+// Input: keys[koff[i] .. koff[i+1]) and vals[voff[i] .. voff[i+1]) for i < n (koff, voff
+// have n + 1 entries), keys strictly ascending and prefix-free (no key is a prefix of
+// another, which every trie Ethereum builds satisfies: fixed-length hashed keys, or RLP
+// integers), values nonempty. The root is keccak256(rlp(root node)); the empty trie's root
+// is keccak256(0x80).
+//
+// The node of the keys [lo, hi) below nibble depth d:
+//   * one key: leaf(hex-prefix(rest of the key, leaf), value)
+//   * else, with c > 0 nibbles common to all of them after d: extension(hex-prefix(those c
+//     nibbles), ref(branch at d + c)); with c = 0 the branch itself
+//   * branch at d: 16 children, child k the node of the keys whose nibble d is k, at d + 1
+//     (an empty child is the empty string), and an empty value (prefix-free keys)
+// ref(node) is the node's RLP when shorter than 32 bytes, else the string of its hash.
+//
+// The recursion runs on an explicit frame stack: frame f's words are fr[24f ..] (F_*
+// below and the 16 child ref lengths), its child refs live in ws[528f ..] (16 x 33 bytes),
+// and nodes are encoded in the scratch area that follows the frames' refs. Depth is at
+// most the longest key's nibble count plus 1.
+
+const MPT_OK: U64 = 0u64
+const MPT_BAD_INPUT: U64 = 1u64     // offsets, order or prefix-freedom violated
+const MPT_WS: U64 = 2u64            // fr or ws too small
+
+const F_LO: U64 = 0u64
+const F_HI: U64 = 1u64
+const F_D: U64 = 2u64
+const F_C: U64 = 3u64
+const F_CUR: U64 = 4u64
+const F_STATE: U64 = 5u64
+const F_PEND: U64 = 6u64
+const F_RL: U64 = 8u64
+const FR_WORDS: U64 = 24u64
+const REF_BYTES: U64 = 528u64
+
+inline fun offAt(o: &Slice<U64>, i: U64): U64 = if (i < o.len) { o[i] } else { 0u64 }
+
+// nibble d of key i (0 beyond the key)
+fun nibble(keys: &Slice<U8>, koff: &Slice<U64>, i: U64, d: U64): U64 {
+  val s = offAt(koff, i)
+  val e = offAt(koff, i +% 1u64)
+  val p = s +% (d >> 1)
+  if (p >= e || p >= keys.len) { return 0u64 }
+  val b = keys[p].toU64()
+  if ((d & 1u64) == 0u64) { b >> 4 } else { b & 15u64 }
+}
+
+inline fun nibLen(koff: &Slice<U64>, i: U64): U64 = (offAt(koff, i +% 1u64) -% offAt(koff, i)) << 1
+
+// hex-prefix encoding of nibbles [d, d + m) of key i into out at o, as an RLP string item;
+// returns the new end or T_FULL
+fun putPath(out: &mut Slice<U8>, o: U64, keys: &Slice<U8>, koff: &Slice<U64>, i: U64, d: U64, m: U64,
+            leaf: Bool): U64 {
+  // the hex-prefix bytes: at most 33 for 64 nibbles; longer keys go through a bounded buffer
+  if (m > 128u64) { return T_FULL }
+  var hp: Array<U8, 65> = [0u8; 65]
+  val flag = (if (leaf) { 2u64 } else { 0u64 }) +% (m & 1u64)
+  var n = 0u64
+  if ((m & 1u64) == 1u64) {
+    hp[0] = ((flag << 4) | nibble(keys, koff, i, d)).truncU8()
+    for (k in 0u64 until 64u64) {
+      val j = 1u64 +% (k << 1)
+      if (j >= m) { break }
+      hp[(k +% 1u64) & 63u64] = ((nibble(keys, koff, i, d +% j) << 4) | nibble(keys, koff, i, d +% j +% 1u64)).truncU8()
+    }
+    n = (m +% 1u64) >> 1
+  } else {
+    hp[0] = (flag << 4).truncU8()
+    for (k in 0u64 until 64u64) {
+      val j = k << 1
+      if (j >= m) { break }
+      hp[(k +% 1u64) & 63u64] = ((nibble(keys, koff, i, d +% j) << 4) | nibble(keys, koff, i, d +% j +% 1u64)).truncU8()
+    }
+    n = (m >> 1) +% 1u64
+  }
+  rlpPutString(out, o, hp, 0u64, n)
+}
+
+// the ref of the node encoded at ws[s .. s + len) into ws[r ..) (33 bytes room); its length
+fun putRef(ws: &mut Slice<U8>, s: U64, len: U64, r: U64): U64 {
+  if (r > ws.len || ws.len - r < 33u64) { return 0u64 }
+  if (len < 32u64) {
+    if (s > ws.len || ws.len - s < len) { return 0u64 }
+    for (j in 0u64 until 32u64) {
+      if (j >= len) { break }
+      ws[r + j] = ws[s + j]
+    }
+    return len
+  }
+  val h = keccak256Of(ws, s, len)
+  ws[r] = 0xA0u8
+  ws.storeBe64(r + 1u64, h.w3)
+  ws.storeBe64(r + 9u64, h.w2)
+  ws.storeBe64(r + 17u64, h.w1)
+  ws.storeBe64(r + 25u64, h.w0)
+  33u64
+}
+
+// RLP list header in front of a payload already written at out[p .. p + n), by moving it:
+// writes the header at o (o + headerLen <= p) and the payload after it; returns the end
+fun wrapList(out: &mut Slice<U8>, o: U64, p: U64, n: U64): U64 {
+  val hl = if (n < 56u64) { 1u64 } else { 1u64 +% beLen(n) }
+  if (p < o || p - o < hl || p > out.len || out.len - p < n) { return T_FULL }
+  val e = rlpPutHeader(out, o, n, 0xC0u64)
+  if (e == T_FULL || e > p) { return T_FULL }
+  // move the payload down to e (e <= p: forward copy is safe)
+  for (j in 0u64 until n) {
+    val a = e +% j
+    val b = p +% j
+    if (a < out.len && b < out.len) { out[a] = out[b] }
+  }
+  e +% n
+}
+
+fun checkInput(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<U64>, n: U64): Bool {
+  if (koff.len <= n || voff.len <= n) { return false }
+  for (i in 0u64 until n) {
+    val ks = offAt(koff, i)
+    val ke = offAt(koff, i +% 1u64)
+    val vs = offAt(voff, i)
+    val ve = offAt(voff, i +% 1u64)
+    if (ke < ks || ke > keys.len || ve <= vs || ve > vals.len || ke - ks > 64u64) { return false }
+    if (i > 0u64) {
+      // key i-1 < key i and not a prefix of it
+      val ps = offAt(koff, i -% 1u64)
+      val pl = ks -% ps
+      val cl = ke - ks
+      var res = 0u64            // 0 undecided, 1 less, 2 greater
+      for (j in 0u64 until 64u64) {
+        if (j >= pl || j >= cl) { break }
+        val a = ps +% j
+        val b = ks +% j
+        if (a >= keys.len || b >= keys.len) { return false }
+        if (keys[a] != keys[b]) {
+          res = if (keys[a] < keys[b]) { 1u64 } else { 2u64 }
+          break
+        }
+      }
+      if (res != 1u64) { return false }   // equal prefix (prefix or duplicate) or descending
+    }
+  }
+  true
+}
+
+// The trie root of the n pairs, or (status, 0). fr and ws are scratch.
+fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<U64>, n: U64,
+            fr: &mut Slice<U64>, ws: &mut Slice<U8>): (U64, U256) {
+  if (!checkInput(keys, koff, vals, voff, n)) { return (MPT_BAD_INPUT, U256_ZERO) }
+  // frames: at most 129 nibbles + 1
+  val maxF = 130u64
+  if (fr.len < maxF * FR_WORDS || ws.len < maxF * REF_BYTES + 1024u64) { return (MPT_WS, U256_ZERO) }
+  val scr = maxF * REF_BYTES             // scratch for node encodings
+  if (n == 0u64) {
+    ws[scr] = 0x80u8
+    return (MPT_OK, keccak256Of(ws, scr, 1u64))
+  }
+  var depth = 1u64                       // frames in use; frame 0 is the root range
+  fr.sub(0u64, FR_WORDS).fill(0u64)
+  fr[F_HI] = n
+  var rootLen = 0u64                     // the root node's encoding ends up at ws[scr ..)
+  var done = false
+  // each iteration starts a frame, starts a child, or finishes a frame: bounded by the nodes
+  for (it in 0u64 until (n +% 1u64) *% 400u64) {
+    if (done || depth == 0u64 || depth > maxF) { break }
+    val f = depth - 1u64
+    val fb = f * FR_WORDS
+    if (fb + FR_WORDS > fr.len) { return (MPT_WS, U256_ZERO) }
+    val lo = fr[fb + F_LO]
+    val hi = fr[fb + F_HI]
+    val d = fr[fb + F_D]
+    var nodeLen = 0u64
+    var finished = false
+    if (fr[fb + F_STATE] == 0u64) {
+      if (hi -% lo == 1u64) {
+        // leaf: [hex-prefix(rest, leaf), value]
+        val kl = nibLen(koff, lo)
+        val m = kl -% d
+        val p0 = scr + 8u64              // payload, then the header is put in front
+        val e1 = putPath(ws, p0, keys, koff, lo, d, m, true)
+        if (e1 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        val vs = offAt(voff, lo)
+        val ve = offAt(voff, lo +% 1u64)
+        val e2 = rlpPutString(ws, e1, vals, vs, ve -% vs)
+        if (e2 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        val e3 = wrapList(ws, scr, p0, e2 -% p0)
+        if (e3 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        nodeLen = e3 -% scr
+        finished = true
+      } else {
+        // common prefix of the first and the last key after d
+        val la = nibLen(koff, lo)
+        val lb = nibLen(koff, hi -% 1u64)
+        val lmin = if (la < lb) { la } else { lb }
+        var c = 0u64
+        for (k in 0u64 until 130u64) {
+          val q = d +% k
+          if (q >= lmin) { break }
+          if (nibble(keys, koff, lo, q) != nibble(keys, koff, hi -% 1u64, q)) { break }
+          c = c +% 1u64
+        }
+        fr[fb + F_C] = c
+        fr[fb + F_CUR] = lo
+        fr[fb + F_STATE] = 1u64
+        for (g in 0u64 until 16u64) { fr[fb + F_RL + g] = 0u64 }
+      }
+    } else {
+      val c = fr[fb + F_C]
+      val bd = d +% c                    // the branch's nibble depth
+      val cur = fr[fb + F_CUR]
+      if (cur < hi) {
+        // the next child: the keys sharing nibble bd with key cur
+        val g = nibble(keys, koff, cur, bd)
+        var e = cur +% 1u64
+        for (k in 0u64 until n) {
+          if (e >= hi || nibble(keys, koff, e, bd) != g) { break }
+          e = e +% 1u64
+        }
+        fr[fb + F_CUR] = e
+        fr[fb + F_PEND] = g
+        if (depth >= maxF) { return (MPT_WS, U256_ZERO) }
+        val cb = depth * FR_WORDS
+        if (cb + FR_WORDS > fr.len) { return (MPT_WS, U256_ZERO) }
+        fr.sub(cb, FR_WORDS).fill(0u64)
+        fr[cb + F_LO] = cur
+        fr[cb + F_HI] = e
+        fr[cb + F_D] = bd +% 1u64
+        depth = depth + 1u64
+      } else {
+        // branch: 16 refs (0x80 for empty) and an empty value
+        val p0 = scr + 8u64
+        var o = p0
+        val rb = f * REF_BYTES
+        for (g in 0u64 until 16u64) {
+          val rl = fr[fb + F_RL + g]
+          if (rl == 0u64) {
+            if (o >= ws.len) { return (MPT_WS, U256_ZERO) }
+            ws[o] = 0x80u8
+            o = o +% 1u64
+          } else {
+            val src = rb +% g *% 33u64
+            if (rl > 33u64 || src > ws.len || ws.len - src < rl || o > ws.len || ws.len - o < rl) {
+              return (MPT_WS, U256_ZERO)
+            }
+            for (j in 0u64 until 33u64) {
+              if (j >= rl) { break }
+              ws[o + j] = ws[src + j]
+            }
+            o = o +% rl
+          }
+        }
+        if (o >= ws.len) { return (MPT_WS, U256_ZERO) }
+        ws[o] = 0x80u8
+        o = o +% 1u64
+        val e3 = wrapList(ws, scr, p0, o -% p0)
+        if (e3 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        nodeLen = e3 -% scr
+        if (c > 0u64) {
+          // extension: [hex-prefix(c nibbles, extension), ref(branch)]
+          val tmp = scr + 640u64
+          val rl = putRef(ws, scr, nodeLen, tmp)
+          if (rl == 0u64) { return (MPT_WS, U256_ZERO) }
+          val q0 = scr + 8u64
+          val q1 = putPath(ws, q0, keys, koff, lo, d, c, false)
+          if (q1 == T_FULL || q1 > ws.len || ws.len - q1 < rl || tmp +% rl > ws.len) { return (MPT_WS, U256_ZERO) }
+          for (j in 0u64 until 33u64) {
+            if (j >= rl) { break }
+            val a = q1 +% j
+            val b = tmp +% j
+            if (a < ws.len && b < ws.len) { ws[a] = ws[b] }
+          }
+          val e4 = wrapList(ws, scr, q0, (q1 +% rl) -% q0)
+          if (e4 == T_FULL) { return (MPT_WS, U256_ZERO) }
+          nodeLen = e4 -% scr
+        }
+        finished = true
+      }
+    }
+    if (finished) {
+      depth = depth -% 1u64
+      if (depth == 0u64) {
+        rootLen = nodeLen
+        done = true
+      } else {
+        // hand the ref to the parent's pending child slot
+        val pf = depth -% 1u64
+        if (pf >= maxF) { return (MPT_WS, U256_ZERO) }
+        val pb = pf * FR_WORDS
+        if (pb + FR_WORDS > fr.len) { return (MPT_WS, U256_ZERO) }
+        val g = fr[pb + F_PEND] & 15u64
+        val rl = putRef(ws, scr, nodeLen, (pf * REF_BYTES) +% (g *% 33u64))
+        if (rl == 0u64) { return (MPT_WS, U256_ZERO) }
+        fr[pb + F_RL + g] = rl
+      }
+    }
+  }
+  if (!done) { return (MPT_WS, U256_ZERO) }
+  (MPT_OK, keccak256Of(ws, scr, rootLen))
+}

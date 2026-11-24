@@ -33,6 +33,10 @@ const ST_HOST_MEM: U64 = 65u64
 const ST_HOST_TABLE: U64 = 66u64
 const ST_HOST_INPUT: U64 = 67u64
 const ST_UNSUPPORTED: U64 = 68u64
+// a request (not an outcome): the op at res[R_PC] needs the world layer (src/world.clv):
+// CALL*, CREATE*, SELFDESTRUCT, BALANCE, SELFBALANCE, EXTCODE*, BLOCKHASH. The stack and
+// the rest of res are as before the op; resume with evmResume after setting R_PC past it.
+const ST_WORLD: U64 = 80u64
 
 // ---- environment words ----
 const ENV_ADDRESS: U64 = 0u64
@@ -61,9 +65,13 @@ const R_RETOFF: U64 = 3u64
 const R_RETLEN: U64 = 4u64
 const R_LOGS: U64 = 5u64
 const R_LOGBYTES: U64 = 6u64
-const R_PC: U64 = 7u64
-const R_STEPS: U64 = 8u64
-const R_LEN: U64 = 9u64
+const R_PC: U64 = 7u64            // in: where to start; out: the stopping op (requests: the op)
+const R_SP: U64 = 8u64
+const R_MSIZE: U64 = 9u64
+const R_SELF: U64 = 10u64          // the storage table's account key of the executing account
+const R_RDLEN: U64 = 11u64         // bytes of rd that are the current return data
+const R_STATIC: U64 = 12u64        // 1 inside a static call
+const R_LEN: U64 = 16u64
 
 const STACK_LIMBS: U64 = 4096u64
 const LOG_ENT: U64 = 24u64
@@ -279,63 +287,38 @@ fun doLog(stk: &Array<U64, 4096>, top: U64, nt: U64, mem: &mut Slice<U8>, msize:
   (0u64, g2 -% dg, m2, lbytes +% dl)
 }
 
-// ---- the loop ----
-
-// Runs one frame from pc 0 with `gas`; writes the outcome to res (R_*), returns the status.
-fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>, gas0: U64,
-                stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
-                logs: &mut Slice<U64>, ldata: &mut Slice<U8>, res: &mut Slice<U64>): U64 {
-  if (res.len < R_LEN) { return ST_HOST_WS }
-  res.fill(0u64)
+// The opcodes outside the hot loop (LOG*, KECCAK256, copies, storage, transient storage,
+// RETURN/REVERT, EXP, the environment): kept out of evmRunFrame so its registers stay on
+// the hot path. The frame state comes and goes in cs: 0 pc (on return: the next pc), 1 sp,
+// 2 gas, 3 msize, 4 refund, 5 retOff, 6 retLen, 7 logs, 8 log bytes; on return 9 is 1 when
+// the frame stops, with its status in 10.
+fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>,
+           env: &Slice<U64>, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>,
+           tt: &mut Slice<U64>, logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>) {
   if (cpad.len < 33u64) {
-    res[R_STATUS] = ST_HOST_WS
-    return ST_HOST_WS
+    cs[9] = 1u64
+    cs[10] = ST_HOST_WS
+    return
   }
   val codeLen = cpad.len - 33u64
-  val fl = envWord(env, ENV_FLAGS)
-  val isStatic = fl.w1 != 0u64
-  val self = 0u64                     // account index of the executing contract
-  var pc = 0u64
-  var sp = 0u64
-  var gas = gas0
-  var msize = 0u64
-  var refund = 0i64
-  var retOff = 0u64
-  var retLen = 0u64
-  var nlogs = 0u64
-  var lbytes = 0u64
+  val self = cs[11]                   // the storage key of the executing account
+  val rdLen = if (cs[12] < rd.len) { cs[12] } else { rd.len }
+  val isStatic = cs[13] != 0u64
+  val pc = cs[0]
+  var sp = cs[1]
+  var gas = cs[2]
+  var msize = cs[3]
+  var refund = cs[4].truncI64()
+  var retOff = cs[5]
+  var retLen = cs[6]
+  var nlogs = cs[7]
+  var lbytes = cs[8]
+  val top = sp -% 1u64
+  var npc = pc +% 1u64
   var status = ST_STOP
-  var steps = 0u64
-  val iters = if (gas0 == 0xFFFF_FFFF_FFFF_FFFFu64) { gas0 } else { gas0 +% 1u64 }
-  for (it in 0u64 until iters) {
-    if (pc >= codeLen) { status = ST_STOP; break }
-    steps = steps +% 1u64
-    val op = cpad[pc].toU32()
-    val info = OPTAB[op & 255u32]
-    if ((info >> 40) == 0u64) { status = ST_INVALID; break }
-    if (sp < ((info >> 16) & 0xFFu64)) { status = ST_UNDERFLOW; break }
-    if (sp > ((info >> 24) & 0x7FFu64)) { status = ST_OVERFLOW; break }
-    val g = info & 0xFFFFu64
-    if (gas < g) { status = ST_OOG; break }
-    gas = gas -% g
-    val top = sp -% 1u64
-    var npc = pc +% 1u64
-    // PUSH, DUP, SWAP first: the most frequent
-    if (op >= 0x5Fu32 && op <= 0x7Fu32) {
-      val n = (op -% 0x5Fu32).toU64()
-      sset(stk, sp, if (n == 0u64) { U256_ZERO } else { pushValue(cpad, pc +% 1u64, n) })
-      sp = sp +% 1u64
-      npc = pc +% 1u64 +% n
-    } else if (op >= 0x80u32 && op <= 0x8Fu32) {
-      val n = (op -% 0x7Fu32).toU64()
-      sset(stk, sp, sget(stk, sp -% n))
-      sp = sp +% 1u64
-    } else if (op >= 0x90u32 && op <= 0x9Fu32) {
-      val n = (op -% 0x8Fu32).toU64()
-      val a = sget(stk, top)
-      sset(stk, top, sget(stk, top -% n))
-      sset(stk, top -% n, a)
-    } else if (op >= 0xA0u32 && op <= 0xA4u32) {
+  var stop = true
+  for (once in 0u64 until 1u64) {
+    if (op >= 0xA0u32 && op <= 0xA4u32) {
       if (isStatic) { status = ST_STATIC; break }
       val nt = (op -% 0xA0u32).toU64()
       val (ls, g2, m2, lb2) = doLog(stk, top, nt, mem, msize, gas, self, logs, nlogs, ldata, lbytes)
@@ -345,24 +328,10 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
       lbytes = lb2
       nlogs = nlogs +% 1u64
       sp = sp -% 2u64 -% nt
-    } else {
+      stop = false
+      break
+    }
     when (op) {
-      OP_STOP -> { status = ST_STOP; break }
-      OP_ADD -> { sset(stk, top -% 1u64, add256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_MUL -> { sset(stk, top -% 1u64, mul256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SUB -> { sset(stk, top -% 1u64, sub256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_DIV -> { sset(stk, top -% 1u64, div256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SDIV -> { sset(stk, top -% 1u64, sdiv256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_MOD -> { sset(stk, top -% 1u64, mod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SMOD -> { sset(stk, top -% 1u64, smod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_ADDMOD -> {
-        sset(stk, top -% 2u64, addmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
-        sp = top -% 1u64
-      }
-      OP_MULMOD -> {
-        sset(stk, top -% 2u64, mulmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
-        sp = top -% 1u64
-      }
       OP_EXP -> {
         val e = sget(stk, top -% 1u64)
         val dg = byteLen256(e) *% 50u64
@@ -371,21 +340,6 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
         sset(stk, top -% 1u64, exp256(sget(stk, top), e))
         sp = top
       }
-      OP_SIGNEXTEND -> { sset(stk, top -% 1u64, signextend256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_LT -> { sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
-      OP_GT -> { sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
-      OP_SLT -> { sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
-      OP_SGT -> { sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
-      OP_EQ -> { sset(stk, top -% 1u64, u256(if (eq256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
-      OP_ISZERO -> { sset(stk, top, u256(if (isZero(sget(stk, top))) { 1u64 } else { 0u64 })) }
-      OP_AND -> { sset(stk, top -% 1u64, and256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_OR -> { sset(stk, top -% 1u64, or256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_XOR -> { sset(stk, top -% 1u64, xor256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_NOT -> { sset(stk, top, not256(sget(stk, top))) }
-      OP_BYTE -> { sset(stk, top -% 1u64, byte256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SHL -> { sset(stk, top -% 1u64, shl256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
-      OP_SHR -> { sset(stk, top -% 1u64, shr256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
-      OP_SAR -> { sset(stk, top -% 1u64, sar256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
       OP_KECCAK256 -> {
         val off = sget(stk, top)
         val len = sget(stk, top -% 1u64)
@@ -401,11 +355,7 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
         sset(stk, top -% 1u64, h)
         sp = top
       }
-      OP_ADDRESS -> { sset(stk, sp, envWord(env, ENV_ADDRESS)); sp = sp +% 1u64 }
       OP_ORIGIN -> { sset(stk, sp, envWord(env, ENV_ORIGIN)); sp = sp +% 1u64 }
-      OP_CALLER -> { sset(stk, sp, envWord(env, ENV_CALLER)); sp = sp +% 1u64 }
-      OP_CALLVALUE -> { sset(stk, sp, envWord(env, ENV_CALLVALUE)); sp = sp +% 1u64 }
-      OP_CALLDATALOAD -> { sset(stk, top, loadPadded(input, sget(stk, top))) }
       OP_CALLDATASIZE -> { sset(stk, sp, u256(input.len)); sp = sp +% 1u64 }
       OP_CODESIZE -> { sset(stk, sp, u256(codeLen)); sp = sp +% 1u64 }
       OP_CALLDATACOPY, OP_CODECOPY -> {
@@ -430,22 +380,37 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
         sp = top -% 2u64
       }
       OP_GASPRICE -> { sset(stk, sp, envWord(env, ENV_GASPRICE)); sp = sp +% 1u64 }
-      OP_RETURNDATASIZE -> { sset(stk, sp, U256_ZERO); sp = sp +% 1u64 }
+      OP_RETURNDATASIZE -> { sset(stk, sp, u256(rdLen)); sp = sp +% 1u64 }
       OP_RETURNDATACOPY -> {
-        // no call has returned data in this frame: any nonempty or out-of-range read fails
+        val dst = sget(stk, top)
         val src = sget(stk, top -% 1u64)
         val len = sget(stk, top -% 2u64)
-        if (!isZero(src) || !isZero(len)) { status = ST_RETURNDATA; break }
+        // the range must lie inside the return data (EIP-211), even when empty
+        if (!fits64(src) || !fits64(len) || src.w0 > rdLen || rdLen - src.w0 < len.w0) { status = ST_RETURNDATA; break }
+        val dg = words(len.w0) *% 3u64
+        if (gas < dg) { status = ST_OOG; break }
+        gas = gas -% dg
+        val (ms, g2, m2) = memExpand(mem, msize, gas, dst, len)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        if (!isZero(len)) { copyPadded(mem, dst.w0, rd, src, len.w0) }
         sp = top -% 2u64
       }
-      OP_BLOCKHASH -> { sset(stk, top, U256_ZERO) }
+      OP_BLOCKHASH, OP_BALANCE, OP_SELFBALANCE, OP_EXTCODESIZE, OP_EXTCODECOPY, OP_EXTCODEHASH,
+      OP_CALL, OP_CALLCODE, OP_DELEGATECALL, OP_STATICCALL, OP_CREATE, OP_CREATE2, OP_SELFDESTRUCT -> {
+        // the world layer runs it: give back the static gas this loop charged, stop at the op
+        gas = gas +% (OPTAB[op & 255u32] & 0xFFFFu64)
+        npc = pc
+        status = ST_WORLD
+        break
+      }
       OP_COINBASE -> { sset(stk, sp, envWord(env, ENV_COINBASE)); sp = sp +% 1u64 }
       OP_TIMESTAMP -> { sset(stk, sp, envWord(env, ENV_TIMESTAMP)); sp = sp +% 1u64 }
       OP_NUMBER -> { sset(stk, sp, envWord(env, ENV_NUMBER)); sp = sp +% 1u64 }
       OP_PREVRANDAO -> { sset(stk, sp, envWord(env, ENV_PREVRANDAO)); sp = sp +% 1u64 }
       OP_GASLIMIT -> { sset(stk, sp, envWord(env, ENV_GASLIMIT)); sp = sp +% 1u64 }
       OP_CHAINID -> { sset(stk, sp, envWord(env, ENV_CHAINID)); sp = sp +% 1u64 }
-      OP_SELFBALANCE -> { sset(stk, sp, envWord(env, ENV_SELFBALANCE)); sp = sp +% 1u64 }
       OP_BASEFEE -> { sset(stk, sp, envWord(env, ENV_BASEFEE)); sp = sp +% 1u64 }
       OP_BLOBHASH -> {
         val i = sget(stk, top)
@@ -453,33 +418,6 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
         sset(stk, top, if (fits64(i) && i.w0 < nb && i.w0 < 4096u64) { envWord(env, ENV_BLOBS +% i.w0) } else { U256_ZERO })
       }
       OP_BLOBBASEFEE -> { sset(stk, sp, envWord(env, ENV_BLOBBASEFEE)); sp = sp +% 1u64 }
-      OP_POP -> { sp = top }
-      OP_MLOAD -> {
-        val off = sget(stk, top)
-        val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(32u64))
-        if (ms != 0u64) { status = ms; break }
-        gas = g2
-        msize = m2
-        sset(stk, top, memLoad(mem, off.w0))
-      }
-      OP_MSTORE -> {
-        val off = sget(stk, top)
-        val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(32u64))
-        if (ms != 0u64) { status = ms; break }
-        gas = g2
-        msize = m2
-        memStore(mem, off.w0, sget(stk, top -% 1u64))
-        sp = top -% 1u64
-      }
-      OP_MSTORE8 -> {
-        val off = sget(stk, top)
-        val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(1u64))
-        if (ms != 0u64) { status = ms; break }
-        gas = g2
-        msize = m2
-        if (off.w0 < mem.len) { mem[off.w0] = sget(stk, top -% 1u64).w0.truncU8() }
-        sp = top -% 1u64
-      }
       OP_SLOAD -> {
         val k = sget(stk, top)
         val b = tFind(st, self, k, true)
@@ -506,25 +444,6 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
         tSetWord(st, b, 6u64, nv)
         sp = top -% 1u64
       }
-      OP_JUMP -> {
-        val d = sget(stk, top)
-        if (!isJumpdest(jd, codeLen, d)) { status = ST_BAD_JUMP; break }
-        npc = d.w0
-        sp = top
-      }
-      OP_JUMPI -> {
-        val d = sget(stk, top)
-        val c = sget(stk, top -% 1u64)
-        sp = top -% 1u64
-        if (!isZero(c)) {
-          if (!isJumpdest(jd, codeLen, d)) { status = ST_BAD_JUMP; break }
-          npc = d.w0
-        }
-      }
-      OP_PC -> { sset(stk, sp, u256(pc)); sp = sp +% 1u64 }
-      OP_MSIZE -> { sset(stk, sp, u256(msize)); sp = sp +% 1u64 }
-      OP_GAS -> { sset(stk, sp, u256(gas)); sp = sp +% 1u64 }
-      OP_JUMPDEST -> { }
       OP_TLOAD -> {
         val b = tFind(tt, self, sget(stk, top), false)
         if (b == T_FULL) { status = ST_HOST_TABLE; break }
@@ -575,6 +494,191 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
       }
       else -> { status = ST_UNSUPPORTED; break }
     }
+    stop = false
+  }
+  cs[0] = npc
+  cs[1] = sp
+  cs[2] = gas
+  cs[3] = msize
+  cs[4] = refund.truncU64()
+  cs[5] = retOff
+  cs[6] = retLen
+  cs[7] = nlogs
+  cs[8] = lbytes
+  cs[9] = if (stop) { 1u64 } else { 0u64 }
+  cs[10] = status
+}
+
+// ---- the loop ----
+
+// Runs one frame from pc 0 with `gas`; writes the outcome to res (R_*), returns the status.
+fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>, gas0: U64,
+                stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
+                logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, res: &mut Slice<U64>): U64 {
+  if (res.len < R_LEN) { return ST_HOST_WS }
+  res.fill(0u64)
+  res[R_GAS] = gas0
+  res[R_STATIC] = if (envWord(env, ENV_FLAGS).w1 != 0u64) { 1u64 } else { 0u64 }
+  evmResume(cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, res)
+}
+
+// Runs a frame from the state in res (R_PC, R_SP, R_GAS, R_MSIZE, R_REFUND, R_LOGS,
+// R_LOGBYTES, R_SELF, R_RDLEN, R_STATIC) until it stops or requests the world layer;
+// writes the state back to res and returns the status.
+fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>,
+              stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
+              logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, res: &mut Slice<U64>): U64 {
+  if (res.len < R_LEN) { return ST_HOST_WS }
+  if (cpad.len < 33u64) {
+    res[R_STATUS] = ST_HOST_WS
+    return ST_HOST_WS
+  }
+  val codeLen = cpad.len - 33u64
+  var cs: Array<U64, 16> = [0u64; 16]
+  cs[11] = res[R_SELF]
+  cs[12] = res[R_RDLEN]
+  cs[13] = res[R_STATIC]
+  var pc = res[R_PC]
+  var sp = res[R_SP]
+  if (sp > 1024u64) { sp = 1024u64 }
+  val gas0 = res[R_GAS]
+  var gas = gas0
+  var msize = res[R_MSIZE]
+  var refund = res[R_REFUND].truncI64()
+  var retOff = 0u64
+  var retLen = 0u64
+  var nlogs = res[R_LOGS]
+  var lbytes = res[R_LOGBYTES]
+  var status = ST_STOP
+  val iters = if (gas0 == 0xFFFF_FFFF_FFFF_FFFFu64) { gas0 } else { gas0 +% 1u64 }
+  for (it in 0u64 until iters) {
+    if (pc >= codeLen) { status = ST_STOP; break }
+    val op = cpad[pc].toU32()
+    val info = OPTAB[op & 255u32]
+    if ((info >> 40) == 0u64) { status = ST_INVALID; break }
+    if (sp < ((info >> 16) & 0xFFu64)) { status = ST_UNDERFLOW; break }
+    if (sp > ((info >> 24) & 0x7FFu64)) { status = ST_OVERFLOW; break }
+    val g = info & 0xFFFFu64
+    if (gas < g) { status = ST_OOG; break }
+    gas = gas -% g
+    val top = sp -% 1u64
+    var npc = pc +% 1u64
+    // PUSH, DUP, SWAP first: the most frequent
+    if (op >= 0x5Fu32 && op <= 0x7Fu32) {
+      val n = (op -% 0x5Fu32).toU64()
+      sset(stk, sp, if (n == 0u64) { U256_ZERO } else { pushValue(cpad, pc +% 1u64, n) })
+      sp = sp +% 1u64
+      npc = pc +% 1u64 +% n
+    } else if (op >= 0x80u32 && op <= 0x8Fu32) {
+      val n = (op -% 0x7Fu32).toU64()
+      sset(stk, sp, sget(stk, sp -% n))
+      sp = sp +% 1u64
+    } else if (op >= 0x90u32 && op <= 0x9Fu32) {
+      val n = (op -% 0x8Fu32).toU64()
+      val a = sget(stk, top)
+      sset(stk, top, sget(stk, top -% n))
+      sset(stk, top -% n, a)
+    } else if (op >= 0xA0u32 && op <= 0xA4u32) {
+      cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize; cs[4] = refund.truncU64()
+      cs[5] = retOff; cs[6] = retLen; cs[7] = nlogs; cs[8] = lbytes
+      coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd)
+      sp = cs[1]; gas = cs[2]; msize = cs[3]; refund = cs[4].truncI64()
+      retOff = cs[5]; retLen = cs[6]; nlogs = cs[7]; lbytes = cs[8]
+      npc = cs[0]
+      if (cs[9] != 0u64) { status = cs[10]; break }
+    } else {
+    when (op) {
+      OP_STOP -> { status = ST_STOP; break }
+      OP_ADD -> { sset(stk, top -% 1u64, add256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_MUL -> { sset(stk, top -% 1u64, mul256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SUB -> { sset(stk, top -% 1u64, sub256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_DIV -> { sset(stk, top -% 1u64, div256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SDIV -> { sset(stk, top -% 1u64, sdiv256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_MOD -> { sset(stk, top -% 1u64, mod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SMOD -> { sset(stk, top -% 1u64, smod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_ADDMOD -> {
+        sset(stk, top -% 2u64, addmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
+        sp = top -% 1u64
+      }
+      OP_MULMOD -> {
+        sset(stk, top -% 2u64, mulmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
+        sp = top -% 1u64
+      }
+      OP_SIGNEXTEND -> { sset(stk, top -% 1u64, signextend256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_LT -> { sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
+      OP_GT -> { sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
+      OP_SLT -> { sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
+      OP_SGT -> { sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
+      OP_EQ -> { sset(stk, top -% 1u64, u256(if (eq256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
+      OP_ISZERO -> { sset(stk, top, u256(if (isZero(sget(stk, top))) { 1u64 } else { 0u64 })) }
+      OP_AND -> { sset(stk, top -% 1u64, and256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_OR -> { sset(stk, top -% 1u64, or256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_XOR -> { sset(stk, top -% 1u64, xor256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_NOT -> { sset(stk, top, not256(sget(stk, top))) }
+      OP_BYTE -> { sset(stk, top -% 1u64, byte256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SHL -> { sset(stk, top -% 1u64, shl256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
+      OP_SHR -> { sset(stk, top -% 1u64, shr256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
+      OP_SAR -> { sset(stk, top -% 1u64, sar256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
+      OP_ADDRESS -> { sset(stk, sp, envWord(env, ENV_ADDRESS)); sp = sp +% 1u64 }
+      OP_CALLER -> { sset(stk, sp, envWord(env, ENV_CALLER)); sp = sp +% 1u64 }
+      OP_CALLVALUE -> { sset(stk, sp, envWord(env, ENV_CALLVALUE)); sp = sp +% 1u64 }
+      OP_CALLDATALOAD -> { sset(stk, top, loadPadded(input, sget(stk, top))) }
+      OP_POP -> { sp = top }
+      OP_MLOAD -> {
+        val off = sget(stk, top)
+        val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(32u64))
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        sset(stk, top, memLoad(mem, off.w0))
+      }
+      OP_MSTORE -> {
+        val off = sget(stk, top)
+        val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(32u64))
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        memStore(mem, off.w0, sget(stk, top -% 1u64))
+        sp = top -% 1u64
+      }
+      OP_MSTORE8 -> {
+        val off = sget(stk, top)
+        val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(1u64))
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        if (off.w0 < mem.len) { mem[off.w0] = sget(stk, top -% 1u64).w0.truncU8() }
+        sp = top -% 1u64
+      }
+      OP_JUMP -> {
+        val d = sget(stk, top)
+        if (!isJumpdest(jd, codeLen, d)) { status = ST_BAD_JUMP; break }
+        npc = d.w0
+        sp = top
+      }
+      OP_JUMPI -> {
+        val d = sget(stk, top)
+        val c = sget(stk, top -% 1u64)
+        sp = top -% 1u64
+        if (!isZero(c)) {
+          if (!isJumpdest(jd, codeLen, d)) { status = ST_BAD_JUMP; break }
+          npc = d.w0
+        }
+      }
+      OP_PC -> { sset(stk, sp, u256(pc)); sp = sp +% 1u64 }
+      OP_MSIZE -> { sset(stk, sp, u256(msize)); sp = sp +% 1u64 }
+      OP_GAS -> { sset(stk, sp, u256(gas)); sp = sp +% 1u64 }
+      OP_JUMPDEST -> { }
+      else -> {
+        cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize; cs[4] = refund.truncU64()
+        cs[5] = retOff; cs[6] = retLen; cs[7] = nlogs; cs[8] = lbytes
+        coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd)
+        sp = cs[1]; gas = cs[2]; msize = cs[3]; refund = cs[4].truncI64()
+        retOff = cs[5]; retLen = cs[6]; nlogs = cs[7]; lbytes = cs[8]
+        npc = cs[0]
+        if (cs[9] != 0u64) { status = cs[10]; break }
+      }
+    }
     }
     pc = npc
   }
@@ -587,6 +691,7 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
   res[R_LOGS] = nlogs
   res[R_LOGBYTES] = lbytes
   res[R_PC] = pc
-  res[R_STEPS] = steps
+  res[R_SP] = sp
+  res[R_MSIZE] = msize
   status
 }
