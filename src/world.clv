@@ -1106,20 +1106,29 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
     destroyAccount(at, st, cb)
   }
   // ---- deletions: self-destructed (EIP-6780) and touched empty accounts (EIP-161) ----
-  val cap = tCap(at)
-  for (e in 0u64 until cap) {
-    val b = T_HDR +% (e << 4)
-    if (b > at.len || at.len - b < T_ENT) { break }
-    val fl = at[b]
-    if ((fl & T_USED) != 0u64) {
-      if ((fl & A_DESTRUCT) != 0u64) {
-        destroyAccount(at, st, b)
-      } else if ((fl & A_TOUCHED) != 0u64 && (fl & A_EXISTS) != 0u64 && aEmpty(at, ct, b)) {
-        destroyAccount(at, st, b)
+  // every account whose flags changed is in the journal (flag writes are journaled)
+  val nj = jCount(jr)
+  for (k in 0u64 until nj) {
+    val e = 1u64 +% k *% 3u64
+    if (e > jr.len || jr.len - e < 3u64) { break }
+    if (jr[e] == J_AT) {
+      val i = jr[e + 1u64]
+      if (i >= T_HDR) {
+        val b = T_HDR +% (((i - T_HDR) >> 4) << 4)
+        if (b <= at.len && at.len - b >= T_ENT) {
+          val fl = at[b]
+          if ((fl & T_USED) != 0u64) {
+            if ((fl & A_DESTRUCT) != 0u64) {
+              destroyAccount(at, st, b)
+            } else if ((fl & A_TOUCHED) != 0u64 && (fl & A_EXISTS) != 0u64 && aEmpty(at, ct, b)) {
+              destroyAccount(at, st, b)
+            }
+          }
+        }
       }
     }
   }
-  txEnd(at, st, tt)
+  txEnd(at, st, tt, jr)
   out[0] = TX_OK
   out[1] = status
   out[2] = final
@@ -1147,23 +1156,35 @@ fun destroyAccount(at: &mut Slice<U64>, st: &mut Slice<U64>, b: U64) {
 }
 
 // the end of a transaction: per-transaction flags cleared, originals = current values,
-// transient storage emptied, the journal emptied
-fun txEnd(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>) {
-  val acap = tCap(at)
-  for (e in 0u64 until acap) {
-    val b = T_HDR +% (e << 4)
-    if (b > at.len || at.len - b < T_ENT) { break }
-    at[b] = at[b] & (T_USED | A_EXISTS)
+// transient storage emptied, the journal emptied. Only what the journal names was changed,
+// so only that is visited (a transient table that is more than half full is reset whole).
+fun txEnd(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mut Slice<U64>) {
+  val n = jCount(jr)
+  for (k in 0u64 until n) {
+    val e = 1u64 +% k *% 3u64
+    if (e > jr.len || jr.len - e < 3u64) { break }
+    val tid = jr[e]
+    val i = jr[e + 1u64]
+    if (i >= T_HDR) {
+      val b = T_HDR +% (((i - T_HDR) >> 4) << 4)
+      if (tid == J_AT) {
+        if (b <= at.len && at.len - b >= T_ENT) { at[b] = at[b] & (T_USED | A_EXISTS) }
+      } else if (tid == J_ST) {
+        if (b <= st.len && st.len - b >= T_ENT) {
+          st[b] = st[b] & T_USED
+          for (j in 0u64 until 4u64) { st[b + 10u64 + j] = st[b + 6u64 + j] }
+        }
+      } else {
+        if (b <= tt.len && tt.len - b >= T_ENT) {
+          for (j in 6u64 until 10u64) { tt[b + j] = 0u64 }
+        }
+      }
+    }
   }
-  val scap = tCap(st)
-  for (e in 0u64 until scap) {
-    val p = T_HDR +% (e << 4)
-    if (p > st.len || st.len - p < T_ENT) { break }
-    st[p] = st[p] & T_USED
-    for (j in 0u64 until 4u64) { st[p + 10u64 + j] = st[p + 6u64 + j] }
-  }
-  if (tt.len > T_HDR && tt[1] != 0u64) {
+  val cap = tCap(tt)
+  if (tt.len > T_HDR && tt[1] > cap / 2u64) {
     tt.sub(T_HDR, tt.len - T_HDR).fill(0u64)
     tt[1] = 0u64
   }
+  wrw(jr, 0u64, 0u64)
 }

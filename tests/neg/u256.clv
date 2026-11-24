@@ -1,0 +1,439 @@
+package evm
+
+// 256-bit EVM words as four 64-bit limbs, least significant first (w0 = bits 0..63).
+//
+// Every operation is the EVM's (Yellow Paper Appendix H, execution-specs `vm/instructions/
+// arithmetic.py`, `bitwise.py`, `comparison.py`): arithmetic is modulo 2^256, signed
+// operations read the word as two's complement, DIV/MOD/SDIV/SMOD/ADDMOD/MULMOD by zero
+// give zero. Nothing here traps or allocates: every shift amount is masked or branched on,
+// every division has a nonzero divisor on its path, every array index is in range by its
+// loop bound or a mask. The laws of src/laws.clv are stated over these functions.
+
+data U256(val w0: U64, val w1: U64, val w2: U64, val w3: U64)
+
+inline fun z256(): U256 = U256(0u64, 0u64, 0u64, 0u64)
+
+inline fun u256(x: U64): U256 = U256(x, 0u64, 0u64, 0u64)
+
+inline fun isZero(a: U256): Bool = (a.w0 | a.w1 | a.w2 | a.w3) == 0u64
+
+inline fun eq256(a: U256, b: U256): Bool =
+  ((a.w0 ^ b.w0) | (a.w1 ^ b.w1) | (a.w2 ^ b.w2) | (a.w3 ^ b.w3)) == 0u64
+
+// a < b, unsigned
+inline fun lt256(a: U256, b: U256): Bool {
+  val (_, c0) = subBorrow(a.w0, b.w0, false)
+  val (_, c1) = subBorrow(a.w1, b.w1, c0)
+  val (_, c2) = subBorrow(a.w2, b.w2, c1)
+  val (_, c3) = subBorrow(a.w3, b.w3, c2)
+  c3
+}
+
+// a < b, two's complement
+inline fun slt256(a: U256, b: U256): Bool {
+  val sa = a.w3 >> 63
+  val sb = b.w3 >> 63
+  if (sa != sb) { sa > sb } else { lt256(a, b) }
+}
+
+// true when a fits in 64 bits
+inline fun fits64(a: U256): Bool = (a.w1 | a.w2 | a.w3) == 0u64
+
+inline fun add256(a: U256, b: U256): U256 {
+  val (r0, c0) = addCarry(a.w0, b.w0, false)
+  val (r1, c1) = addCarry(a.w1, b.w1, c0)
+  val (r2, c2) = addCarry(a.w2, b.w2, c1)
+  val (r3, _) = addCarry(a.w3, b.w3, c2)
+  U256(r0, r1, r2, r3)
+}
+
+inline fun sub256(a: U256, b: U256): U256 {
+  val (r0, c0) = subBorrow(a.w0, b.w0, false)
+  val (r1, c1) = subBorrow(a.w1, b.w1, c0)
+  val (r2, c2) = subBorrow(a.w2, b.w2, c1)
+  val (r3, _) = subBorrow(a.w3, b.w3, c2)
+  U256(r0, r1, r2, r3)
+}
+
+inline fun neg256(a: U256): U256 = sub256(z256(), a)
+
+inline fun and256(a: U256, b: U256): U256 = U256(a.w0 & b.w0, a.w1 & b.w1, a.w2 & b.w2, a.w3 & b.w3)
+inline fun or256(a: U256, b: U256): U256 = U256(a.w0 | b.w0, a.w1 | b.w1, a.w2 | b.w2, a.w3 | b.w3)
+inline fun xor256(a: U256, b: U256): U256 = U256(a.w0 ^ b.w0, a.w1 ^ b.w1, a.w2 ^ b.w2, a.w3 ^ b.w3)
+inline fun not256(a: U256): U256 = U256(~a.w0, ~a.w1, ~a.w2, ~a.w3)
+
+inline fun lo64(x: U128): U64 = x.truncU64()
+inline fun hi64(x: U128): U64 = (x >> 64u32).truncU64()
+
+// a * b mod 2^256: the ten partial products that reach the low four limbs
+inline fun mul256(a: U256, b: U256): U256 {
+  // column 0
+  val p00 = mulWide(a.w0, b.w0)
+  val r0 = lo64(p00)
+  // column 1: a0b1 + a1b0 + carry
+  val p01 = mulWide(a.w0, b.w1)
+  val p10 = mulWide(a.w1, b.w0)
+  val s1 = hi64(p00).toU128() +% lo64(p01).toU128() +% lo64(p10).toU128()
+  val r1 = lo64(s1)
+  // column 2
+  val p02 = mulWide(a.w0, b.w2)
+  val p11 = mulWide(a.w1, b.w1)
+  val p20 = mulWide(a.w2, b.w0)
+  val s2 = hi64(s1).toU128() +% hi64(p01).toU128() +% hi64(p10).toU128()
+    +% lo64(p02).toU128() +% lo64(p11).toU128() +% lo64(p20).toU128()
+  val r2 = lo64(s2)
+  // column 3 (only the low 64 bits matter)
+  val r3 = hi64(s2) +% hi64(p02) +% hi64(p11) +% hi64(p20)
+    +% a.w0 *% b.w3 +% a.w1 *% b.w2 +% a.w2 *% b.w1 +% a.w3 *% b.w0
+  U256(r0, r1, r2, r3)
+}
+
+// ---- shifts ----
+
+// a << s for s < 64 (s = 0 allowed)
+inline fun shlSmall(a: U256, s: U64): U256 {
+  if (s == 0u64) { return a }
+  val k = s & 63u64
+  val r = (64u64 -% k) & 63u64
+  U256(a.w0 << k, (a.w1 << k) | (a.w0 >> r), (a.w2 << k) | (a.w1 >> r), (a.w3 << k) | (a.w2 >> r))
+}
+
+// a >> s for s < 64 (s = 0 allowed)
+inline fun shrSmall(a: U256, s: U64): U256 {
+  if (s == 0u64) { return a }
+  val k = s & 63u64
+  val r = (64u64 -% k) & 63u64
+  U256((a.w0 >> k) | (a.w1 << r), (a.w1 >> k) | (a.w2 << r), (a.w2 >> k) | (a.w3 << r), a.w3 >> k)
+}
+
+// a << n (SHL with the shift amount n as a word)
+fun shl256(a: U256, n: U256): U256 {
+  if (!fits64(n) || n.w0 >= 256u64) { return z256() }
+  val s = n.w0
+  val limbs = s >> 6
+  val b = shlSmall(a, s & 63u64)
+  when (limbs) {
+    0u64 -> b
+    1u64 -> U256(0u64, b.w0, b.w1, b.w2)
+    2u64 -> U256(0u64, 0u64, b.w0, b.w1)
+    else -> U256(0u64, 0u64, 0u64, b.w0)
+  }
+}
+
+// a >> n, logical (SHR)
+fun shr256(a: U256, n: U256): U256 {
+  if (!fits64(n) || n.w0 >= 256u64) { return z256() }
+  val s = n.w0
+  val limbs = s >> 6
+  val b = shrSmall(a, s & 63u64)
+  when (limbs) {
+    0u64 -> b
+    1u64 -> U256(b.w1, b.w2, b.w3, 0u64)
+    2u64 -> U256(b.w2, b.w3, 0u64, 0u64)
+    else -> U256(b.w3, 0u64, 0u64, 0u64)
+  }
+}
+
+// a >> n, arithmetic (SAR)
+fun sar256(a: U256, n: U256): U256 {
+  val neg = (a.w3 >> 63) != 0u64
+  if (!neg) { return shr256(a, n) }
+  // -1 - ((-1 - a) >> n) = ~((~a) >> n)
+  not256(shr256(not256(a), n))
+}
+
+// BYTE: byte i (0 = most significant) of x, or 0 when i >= 32
+fun byte256(i: U256, x: U256): U256 {
+  if (!fits64(i) || i.w0 >= 32u64) { return z256() }
+  val k = 31u64 -% i.w0                // byte index from the least significant end
+  val limb = when (k >> 3) {
+    0u64 -> x.w0
+    1u64 -> x.w1
+    2u64 -> x.w2
+    else -> x.w3
+  }
+  u256((limb >> ((k & 7u64) << 3)) & 0xFFu64)
+}
+
+// SIGNEXTEND: extend the sign of byte b (0 = least significant) of x
+fun signextend256(b: U256, x: U256): U256 {
+  if (!fits64(b) || b.w0 >= 31u64) { return x }
+  val bit = (b.w0 << 3) +% 7u64          // index of the sign bit, 7 .. 247
+  val li = bit >> 6
+  val bi = bit & 63u64
+  val limb = when (li) {
+    0u64 -> x.w0
+    1u64 -> x.w1
+    2u64 -> x.w2
+    else -> x.w3
+  }
+  val neg = ((limb >> bi) & 1u64) != 0u64
+  // mask of bits 0..bit inside limb li
+  val lowMask = if (bi == 63u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << ((bi +% 1u64) & 63u64)) -% 1u64 }
+  val fill = if (neg) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+  val mid = if (neg) { limb | ~lowMask } else { limb & lowMask }
+  when (li) {
+    0u64 -> U256(mid, fill, fill, fill)
+    1u64 -> U256(x.w0, mid, fill, fill)
+    2u64 -> U256(x.w0, x.w1, mid, fill)
+    else -> U256(x.w0, x.w1, x.w2, mid)
+  }
+}
+
+// ---- division ----
+
+inline fun limb(a: U256, i: U64): U64 = when (i & 3u64) {
+  0u64 -> a.w0
+  1u64 -> a.w1
+  2u64 -> a.w2
+  else -> a.w3
+}
+
+// number of significant limbs of a (0 for zero)
+inline fun limbCount(a: U256): U64 =
+  if (a.w3 != 0u64) { 4u64 } else if (a.w2 != 0u64) { 3u64 } else if (a.w1 != 0u64) { 2u64 }
+  else if (a.w0 != 0u64) { 1u64 } else { 0u64 }
+
+// (hi:lo) / d for d != 0 and hi < d: the quotient fits 64 bits; returns (q, r)
+inline fun div128by64(hi: U64, lo: U64, d: U64): (U64, U64) {
+  if (d == 0u64) { return (0u64, 0u64) }
+  val n = (hi.toU128() << 64u32) | lo.toU128()
+  val dd = d.toU128()
+  (lo64(n / dd), lo64(n % dd))
+}
+
+// u / v and u % v over an 8-limb dividend u[0..un) and a 4-limb divisor with vn limbs
+// (Knuth TAOCP vol. 2 §4.3.1 Algorithm D, 64-bit digits). q gets un - vn + 1 limbs.
+// Requires 1 <= vn <= 4, vn <= un <= 8, v[vn-1] != 0 (callers check; any other input gives
+// some value without trapping).
+fun divmodLimbs(u0: &Array<U64, 8>, un: U64, v0: &Array<U64, 4>, vn: U64,
+                q: &mut Array<U64, 8>, r: &mut Array<U64, 4>) {
+  q.fill(0u64)
+  r.fill(0u64)
+  if (vn == 0u64 || vn > 4u64 || un < vn || un > 8u64) { return }
+  val top = v0[(vn -% 1u64) & 3u64]
+  if (top == 0u64) { return }
+  if (vn == 1u64) {
+    // single-limb divisor: schoolbook from the top
+    var rem = 0u64
+    for (t in 0u64 until un) {
+      val j = (un -% 1u64 -% t) & 7u64
+      val (qq, rr) = div128by64(rem, u0[j], top)
+      q[j] = qq
+      rem = rr
+    }
+    r[0] = rem
+    return
+  }
+  // normalize: shift so the divisor's top bit is set
+  val s = clz(top)
+  val rs = (64u64 -% s) & 63u64
+  var v: Array<U64, 4> = [0u64; 4]
+  var u: Array<U64, 9> = [0u64; 9]
+  for (t in 0u64 until 4u64) {
+    val i = 3u64 -% t
+    if (i < vn) {
+      val lower = if (i == 0u64 || s == 0u64) { 0u64 } else { v0[(i -% 1u64) & 3u64] >> rs }
+      v[i & 3u64] = (v0[i & 3u64] << (s & 63u64)) | lower
+    }
+  }
+  u[un & 7u64] = if (s == 0u64) { 0u64 } else { u0[(un -% 1u64) & 7u64] >> rs }
+  // note u has 9 entries; u[8] only when un = 8
+  if (un == 8u64) { u[8] = if (s == 0u64) { 0u64 } else { u0[7] >> rs } }
+  for (t in 0u64 until 8u64) {
+    val i = 7u64 -% t
+    if (i < un) {
+      val lower = if (i == 0u64 || s == 0u64) { 0u64 } else { u0[(i -% 1u64) & 7u64] >> rs }
+      u[i] = (u0[i & 7u64] << (s & 63u64)) | lower
+    }
+  }
+  val vt = v[(vn -% 1u64) & 3u64]
+  val vs = v[(vn -% 2u64) & 3u64]
+  for (t in 0u64 until 8u64) {
+    if (t > un -% vn) { break }
+    val j = un -% vn -% t
+    // estimate qhat from the top two limbs of the current remainder
+    val ujn = u[(j +% vn) % 9u64]
+    val ujn1 = u[(j +% vn -% 1u64) % 9u64]
+    val ujn2 = u[(j +% vn -% 2u64) % 9u64]
+    var qhat = 0u64
+    var rhat = 0u64
+    var rhatBig = false
+    if (ujn >= vt) {
+      // qhat = B - 1, rhat = ujn*B + ujn1 - (B-1)*vt = ujn1 + vt (ujn == vt here)
+      qhat = 0xFFFF_FFFF_FFFF_FFFFu64
+      val (rh, c) = addCarry(ujn1, vt, false)
+      rhat = rh
+      rhatBig = c
+    } else {
+      val (qq, rr) = div128by64(ujn, ujn1, vt)
+      qhat = qq
+      rhat = rr
+    }
+    // at most two corrections: while qhat*vs > rhat*B + ujn2
+    for (k in 0u64 until 2u64) {
+      if (rhatBig) { break }
+      val p = mulWide(qhat, vs)
+      if (hi64(p) > rhat || (hi64(p) == rhat && lo64(p) > ujn2)) {
+        qhat = qhat -% 1u64
+        val (rh, c) = addCarry(rhat, vt, false)
+        rhat = rh
+        rhatBig = c
+      } else { break }
+    }
+    // multiply and subtract: u[j .. j+vn] -= qhat * v
+    var borrow = 0u64
+    var carry = 0u64
+    for (i in 0u64 until 4u64) {
+      if (i >= vn) { break }
+      val p = mulWide(qhat, v[i & 3u64]) +% carry.toU128()
+      carry = hi64(p)
+      val idx = (j +% i) % 9u64
+      val (d1, b1) = subBorrow(u[idx], lo64(p), false)
+      val (d2, b2) = subBorrow(d1, borrow, false)
+      u[idx] = d2
+      borrow = (if (b1) { 1u64 } else { 0u64 }) +% (if (b2) { 1u64 } else { 0u64 })
+    }
+    val tidx = (j +% vn) % 9u64
+    val (d3, b3) = subBorrow(u[tidx], carry, false)
+    val (d4, b4) = subBorrow(d3, borrow, false)
+    u[tidx] = d4
+    if (b3 || b4) {
+      // qhat was one too large: add v back
+      qhat = qhat -% 1u64
+      var c = false
+      for (i in 0u64 until 4u64) {
+        if (i >= vn) { break }
+        val idx = (j +% i) % 9u64
+        val (s1, c1) = addCarry(u[idx], v[i & 3u64], c)
+        u[idx] = s1
+        c = c1
+      }
+      u[tidx] = u[tidx] +% (if (c) { 1u64 } else { 0u64 })
+    }
+    q[j & 7u64] = qhat
+  }
+  // unnormalize the remainder u[0 .. vn) >> s
+  for (i in 0u64 until 4u64) {
+    if (i >= vn) { break }
+    val upper = if (s == 0u64) { 0u64 } else { u[(i +% 1u64) % 9u64] << rs }
+    r[i & 3u64] = (u[i % 9u64] >> (s & 63u64)) | upper
+  }
+}
+
+// (a / b, a % b), both 0 when b = 0
+fun divmod256(a: U256, b: U256): (U256, U256) {
+  if (isZero(b)) { return (z256(), z256()) }
+  if (lt256(a, b)) { return (z256(), a) }
+  if (fits64(a)) {
+    // b fits too (b <= a); b.w0 != 0
+    val d = b.w0
+    if (d == 0u64) { return (z256(), z256()) }
+    return (u256(a.w0 / d), u256(a.w0 % d))
+  }
+  if ((a.w2 | a.w3) == 0u64) {
+    // both fit 128 bits
+    val x = (a.w1.toU128() << 64u32) | a.w0.toU128()
+    val y = (b.w1.toU128() << 64u32) | b.w0.toU128()
+    if (y == 0u128) { return (z256(), z256()) }
+    val qq = x / y
+    val rr = x % y
+    return (U256(lo64(qq), hi64(qq), 0u64, 0u64), U256(lo64(rr), hi64(rr), 0u64, 0u64))
+  }
+  var u: Array<U64, 8> = [a.w0, a.w1, a.w2, a.w3, 0u64, 0u64, 0u64, 0u64]
+  val v: Array<U64, 4> = [b.w0, b.w1, b.w2, b.w3]
+  var q: Array<U64, 8> = [0u64; 8]
+  var r: Array<U64, 4> = [0u64; 4]
+  divmodLimbs(u, limbCount(a), v, limbCount(b), q, r)
+  (U256(q[0], q[1], q[2], q[3]), U256(r[0], r[1], r[2], r[3]))
+}
+
+fun div256(a: U256, b: U256): U256 { val (q, _) = divmod256(a, b); q }
+fun mod256(a: U256, b: U256): U256 { val (_, r) = divmod256(a, b); r }
+
+inline fun isNeg(a: U256): Bool = (a.w3 >> 63) != 0u64
+inline fun abs256(a: U256): U256 = if (isNeg(a)) { neg256(a) } else { a }
+
+// SDIV: truncating signed division; -2^255 / -1 = -2^255 (wraps)
+fun sdiv256(a: U256, b: U256): U256 {
+  val q = div256(abs256(a), abs256(b))
+  if (isNeg(a) != isNeg(b)) { neg256(q) } else { q }
+}
+
+// SMOD: the remainder has the dividend's sign
+fun smod256(a: U256, b: U256): U256 {
+  val r = mod256(abs256(a), abs256(b))
+  if (isNeg(a)) { neg256(r) } else { r }
+}
+
+// (a + b) mod n over the 257-bit sum; 0 when n = 0
+fun addmod256(a: U256, b: U256, n: U256): U256 {
+  if (isZero(n)) { return z256() }
+  val (r0, c0) = addCarry(a.w0, b.w0, false)
+  val (r1, c1) = addCarry(a.w1, b.w1, c0)
+  val (r2, c2) = addCarry(a.w2, b.w2, c1)
+  val (r3, c3) = addCarry(a.w3, b.w3, c2)
+  if (!c3) { return mod256(U256(r0, r1, r2, r3), n) }
+  var u: Array<U64, 8> = [r0, r1, r2, r3, 1u64, 0u64, 0u64, 0u64]
+  val v: Array<U64, 4> = [n.w0, n.w1, n.w2, n.w3]
+  var q: Array<U64, 8> = [0u64; 8]
+  var r: Array<U64, 4> = [0u64; 4]
+  divmodLimbs(u, 5u64, v, limbCount(n), q, r)
+  U256(r[0], r[1], r[2], r[3])
+}
+
+// the full 512-bit product a * b, limbs least significant first
+fun mulFull(a: U256, b: U256, out: &mut Array<U64, 8>) {
+  out.fill(0u64)
+  for (i in 0u64 until 4u64) {
+    var carry = 0u64
+    val ai = limb(a, i)
+    for (j in 0u64 until 4u64) {
+      val k = (i +% j) & 7u64
+      val p = mulWide(ai, limb(b, j)) +% out[k].toU128() +% carry.toU128()
+      out[k] = lo64(p)
+      carry = hi64(p)
+    }
+    out[(i +% 4u64) & 7u64] = carry
+  }
+}
+
+// (a * b) mod n over the 512-bit product; 0 when n = 0
+fun mulmod256(a: U256, b: U256, n: U256): U256 {
+  if (isZero(n)) { return z256() }
+  var u: Array<U64, 8> = [0u64; 8]
+  mulFull(a, b, u)
+  var un = 8u64
+  for (t in 0u64 until 8u64) {
+    if (un == 0u64 || u[(un -% 1u64) & 7u64] != 0u64) { break }
+    un = un -% 1u64
+  }
+  val vn = limbCount(n)
+  if (un < vn) { return U256(u[0], u[1], u[2], u[3]) }
+  val v: Array<U64, 4> = [n.w0, n.w1, n.w2, n.w3]
+  var q: Array<U64, 8> = [0u64; 8]
+  var r: Array<U64, 4> = [0u64; 4]
+  divmodLimbs(u, un, v, vn, q, r)
+  U256(r[0], r[1], r[2], r[3])
+}
+
+// a ^ e mod 2^256, square-and-multiply from the top bit
+fun exp256(a: U256, e: U256): U256 {
+  var r = u256(1u64)
+  val n = bitLen256(e)
+  for (t in 0u64 until n) {
+    val i = n -% 1u64 -% t
+    r = mul256(r, r)
+    if (((limb(e, i >> 6) >> (i & 63u64)) & 1u64) != 0u64) { r = mul256(r, a) }
+  }
+  r
+}
+
+// number of significant bits (0 for zero)
+inline fun bitLen256(a: U256): U64 =
+  if (a.w3 != 0u64) { 256u64 -% clz(a.w3) } else if (a.w2 != 0u64) { 192u64 -% clz(a.w2) }
+  else if (a.w1 != 0u64) { 128u64 -% clz(a.w1) } else if (a.w0 != 0u64) { 64u64 -% clz(a.w0) }
+  else { 0u64 }
+
+// number of significant bytes (EXP's gas: 50 per byte of the exponent)
+inline fun byteLen256(a: U256): U64 = (bitLen256(a) +% 7u64) >> 3

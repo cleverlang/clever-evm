@@ -1,0 +1,7 @@
+package evm
+
+// A negative control for the data kernel: a false law over the U256 functions must not be
+// proven (tests/run.sh checks that `clever prove` reports it FAILED).
+law neg_add_is_sub(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
+  eq256(add256(U256(a0, a1, a2, a3), U256(b0, b1, b2, b3)), sub256(U256(a0, a1, a2, a3), U256(b0, b1, b2, b3)))
+  proof by simp
