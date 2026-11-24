@@ -4,8 +4,9 @@ package evm
 // data src[0 .. n), the output written to out. Each returns (status, gas used, output
 // length): PC_OK; PC_FAIL (an exceptional halt: all the call's gas is consumed); or
 // PC_UNSUPPORTED (not implemented here: the transaction stops with ST_UNSUPPORTED).
-//   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x05 modexp   0x09 blake2f
-// The others (the alt_bn128 group, KZG point evaluation, BLS12-381) are
+//   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x05 modexp
+//   0x06 ecadd   0x07 ecmul   0x08 ecpairing (alt_bn128)   0x09 blake2f
+// The others (KZG point evaluation, BLS12-381) are
 // PC_UNSUPPORTED for now.
 
 const PC_OK: U64 = 0u64
@@ -337,6 +338,89 @@ fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
   for (i in 0u64 until 8u64) { out.storeLe64(i << 3, h[i] ^ v[i] ^ v[i + 8u64]) }
 }
 
+// ---- 0x06 .. 0x08 alt_bn128 (EIP-196, EIP-197; gas EIP-1108) ----
+
+
+// a field element: 32 big-endian bytes at src[o ..] (zero-padded), canonical (< p)
+fun bnFpAt(src: &Slice<U8>, n: U64, o: U64): BnFp.Checked {
+  var b: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { b[i] = inByte(src, n, o +% i) }
+  BnFp.fromBytes(b)
+}
+
+// a G1 point (x, y) at src[o ..]; (0, 0) is the identity; on the curve or not ok
+fun bnG1At(src: &Slice<U8>, n: U64, o: U64): (Bool, BnG1.Point) {
+  val x = bnFpAt(src, n, o)
+  val y = bnFpAt(src, n, o +% 32u64)
+  if (!x.ok || !y.ok) { return (false, BnG1.IDENTITY) }
+  if (BnFp.isZero(x.v) && BnFp.isZero(y.v)) { return (true, BnG1.IDENTITY) }
+  if (!BnG1.onCurve(x.v, y.v)) { return (false, BnG1.IDENTITY) }
+  (true, BnG1.fromAffine(x.v, y.v))
+}
+
+// a G2 point at src[o ..]: x = (x1, x0), y = (y1, y0), the imaginary part first (EIP-197);
+// all zero is the identity; on the twist and in the order-r subgroup or not ok
+fun bnG2At(src: &Slice<U8>, n: U64, o: U64): (Bool, BnG2.Point) {
+  val x1 = bnFpAt(src, n, o)
+  val x0 = bnFpAt(src, n, o +% 32u64)
+  val y1 = bnFpAt(src, n, o +% 64u64)
+  val y0 = bnFpAt(src, n, o +% 96u64)
+  if (!x0.ok || !x1.ok || !y0.ok || !y1.ok) { return (false, BnG2.IDENTITY) }
+  val x = BnFp2.join(x0.v, x1.v)
+  val y = BnFp2.join(y0.v, y1.v)
+  if (BnFp2.isZero(x) && BnFp2.isZero(y)) { return (true, BnG2.IDENTITY) }
+  if (!BnG2.onCurve(x, y)) { return (false, BnG2.IDENTITY) }
+  val q = BnG2.fromAffine(x, y)
+  if (!BnG2.isIdentity(BnG2.mulPlain(q, BnFr.M))) { return (false, BnG2.IDENTITY) }
+  (true, q)
+}
+
+// the affine encoding of p (64 bytes; the identity is zeros)
+fun bnPutG1(out: &mut Slice<U8>, p: BnG1.Point) {
+  if (out.len < 64u64) { return }
+  val a = BnG1.toAffine(p)
+  if (!a.ok) { out.sub(0u64, 64u64).fill(0u8); return }
+  val xb = BnFp.toBytes(a.p.x)
+  val yb = BnFp.toBytes(a.p.y)
+  for (i in 0u64 until 32u64) {
+    out[i] = xb[i]
+    out[32u64 + i] = yb[i]
+  }
+}
+
+fun ecadd(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  val (oa, a) = bnG1At(src, n, 0u64)
+  val (ob, b) = bnG1At(src, n, 64u64)
+  if (!oa || !ob) { return false }
+  bnPutG1(out, BnG1.add(a, b))
+  true
+}
+
+fun ecmul(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  val (oa, a) = bnG1At(src, n, 0u64)
+  if (!oa) { return false }
+  var k: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 32u64) {
+    val j = 31u64 - i
+    k[(j >> 3) & 3u64] = k[(j >> 3) & 3u64] | (inByte(src, n, 64u64 + i).toU64() << ((j & 7u64) << 3))
+  }
+  bnPutG1(out, BnG1.mulPlain(a, k))
+  true
+}
+
+// 1 when the product of the pairings is one, 0 when not, 2 for an invalid input
+fun ecpairing(src: &Slice<U8>, n: U64): U64 {
+  if (n % 192u64 != 0u64) { return 2u64 }
+  var f = BnFp12.ONE
+  for (i in 0u64 until n / 192u64) {
+    val (op, p) = bnG1At(src, n, i *% 192u64)
+    val (oq, q) = bnG2At(src, n, i *% 192u64 +% 64u64)
+    if (!op || !oq) { return 2u64 }
+    f = BnFp12.mul(f, bnMillerPair(p, q))
+  }
+  if (bnFinalIsOne(f)) { 1u64 } else { 0u64 }
+}
+
 // ---- dispatch ----
 
 // precompile `addr` on src[0 .. n) with `gas`; the output goes to out
@@ -369,6 +453,26 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
       (PC_OK, c, n)
     }
     5u64 -> modexp(src, n, gas, out, ws)
+    6u64 -> {
+      if (gas < 150u64 || out.len < 64u64) { return (PC_FAIL, gas, 0u64) }
+      if (!ecadd(src, n, out)) { return (PC_FAIL, gas, 0u64) }
+      (PC_OK, 150u64, 64u64)
+    }
+    7u64 -> {
+      if (gas < 6000u64 || out.len < 64u64) { return (PC_FAIL, gas, 0u64) }
+      if (!ecmul(src, n, out)) { return (PC_FAIL, gas, 0u64) }
+      (PC_OK, 6000u64, 64u64)
+    }
+    8u64 -> {
+      val k = n / 192u64
+      val c = 45000u64 +% k *% 34000u64
+      if (gas < c || out.len < 32u64 || k > 0x10_0000u64) { return (PC_FAIL, gas, 0u64) }
+      val r = ecpairing(src, n)
+      if (r == 2u64) { return (PC_FAIL, gas, 0u64) }
+      out.sub(0u64, 32u64).fill(0u8)
+      out[31] = r.truncU8()
+      (PC_OK, c, 32u64)
+    }
     9u64 -> {
       if (n != 213u64) { return (PC_FAIL, gas, 0u64) }
       val rounds = (src[0].toU64() << 24) | (src[1].toU64() << 16) | (src[2].toU64() << 8) | src[3].toU64()
