@@ -91,7 +91,7 @@ fun tFind(t: &mut Slice<U64>, acct: U64, k: U256, insert: Bool): U64 {
 // the 4-limb word at t[b + o .. b + o + 4) (zero when out of range)
 fun tWord(t: &Slice<U64>, b: U64, o: U64): U256 {
   val p = b +% o
-  if (p > t.len || t.len - p < 4u64) { return U256_ZERO }
+  if (p > t.len || t.len - p < 4u64) { return z256() }
   U256(t[p], t[p + 1u64], t[p + 2u64], t[p + 3u64])
 }
 

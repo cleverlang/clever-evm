@@ -148,10 +148,10 @@ fun checkInput(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Sli
 // The trie root of the n pairs, or (status, 0). fr and ws are scratch.
 fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<U64>, n: U64,
             fr: &mut Slice<U64>, ws: &mut Slice<U8>): (U64, U256) {
-  if (!checkInput(keys, koff, vals, voff, n)) { return (MPT_BAD_INPUT, U256_ZERO) }
+  if (!checkInput(keys, koff, vals, voff, n)) { return (MPT_BAD_INPUT, z256()) }
   // frames: at most 129 nibbles + 1
   val maxF = 130u64
-  if (fr.len < maxF * FR_WORDS || ws.len < maxF * REF_BYTES + 1024u64) { return (MPT_WS, U256_ZERO) }
+  if (fr.len < maxF * FR_WORDS || ws.len < maxF * REF_BYTES + 1024u64) { return (MPT_WS, z256()) }
   val scr = maxF * REF_BYTES             // scratch for node encodings
   if (n == 0u64) {
     ws[scr] = 0x80u8
@@ -167,7 +167,7 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
     if (done || depth == 0u64 || depth > maxF) { break }
     val f = depth - 1u64
     val fb = f * FR_WORDS
-    if (fb + FR_WORDS > fr.len) { return (MPT_WS, U256_ZERO) }
+    if (fb + FR_WORDS > fr.len) { return (MPT_WS, z256()) }
     val lo = fr[fb + F_LO]
     val hi = fr[fb + F_HI]
     val d = fr[fb + F_D]
@@ -180,13 +180,13 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
         val m = kl -% d
         val p0 = scr + 8u64              // payload, then the header is put in front
         val e1 = putPath(ws, p0, keys, koff, lo, d, m, true)
-        if (e1 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        if (e1 == T_FULL) { return (MPT_WS, z256()) }
         val vs = offAt(voff, lo)
         val ve = offAt(voff, lo +% 1u64)
         val e2 = rlpPutString(ws, e1, vals, vs, ve -% vs)
-        if (e2 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        if (e2 == T_FULL) { return (MPT_WS, z256()) }
         val e3 = wrapList(ws, scr, p0, e2 -% p0)
-        if (e3 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        if (e3 == T_FULL) { return (MPT_WS, z256()) }
         nodeLen = e3 -% scr
         finished = true
       } else {
@@ -220,9 +220,9 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
         }
         fr[fb + F_CUR] = e
         fr[fb + F_PEND] = g
-        if (depth >= maxF) { return (MPT_WS, U256_ZERO) }
+        if (depth >= maxF) { return (MPT_WS, z256()) }
         val cb = depth * FR_WORDS
-        if (cb + FR_WORDS > fr.len) { return (MPT_WS, U256_ZERO) }
+        if (cb + FR_WORDS > fr.len) { return (MPT_WS, z256()) }
         fr.sub(cb, FR_WORDS).fill(0u64)
         fr[cb + F_LO] = cur
         fr[cb + F_HI] = e
@@ -236,13 +236,13 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
         for (g in 0u64 until 16u64) {
           val rl = fr[fb + F_RL + g]
           if (rl == 0u64) {
-            if (o >= ws.len) { return (MPT_WS, U256_ZERO) }
+            if (o >= ws.len) { return (MPT_WS, z256()) }
             ws[o] = 0x80u8
             o = o +% 1u64
           } else {
             val src = rb +% g *% 33u64
             if (rl > 33u64 || src > ws.len || ws.len - src < rl || o > ws.len || ws.len - o < rl) {
-              return (MPT_WS, U256_ZERO)
+              return (MPT_WS, z256())
             }
             for (j in 0u64 until 33u64) {
               if (j >= rl) { break }
@@ -251,20 +251,20 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
             o = o +% rl
           }
         }
-        if (o >= ws.len) { return (MPT_WS, U256_ZERO) }
+        if (o >= ws.len) { return (MPT_WS, z256()) }
         ws[o] = 0x80u8
         o = o +% 1u64
         val e3 = wrapList(ws, scr, p0, o -% p0)
-        if (e3 == T_FULL) { return (MPT_WS, U256_ZERO) }
+        if (e3 == T_FULL) { return (MPT_WS, z256()) }
         nodeLen = e3 -% scr
         if (c > 0u64) {
           // extension: [hex-prefix(c nibbles, extension), ref(branch)]
           val tmp = scr + 640u64
           val rl = putRef(ws, scr, nodeLen, tmp)
-          if (rl == 0u64) { return (MPT_WS, U256_ZERO) }
+          if (rl == 0u64) { return (MPT_WS, z256()) }
           val q0 = scr + 8u64
           val q1 = putPath(ws, q0, keys, koff, lo, d, c, false)
-          if (q1 == T_FULL || q1 > ws.len || ws.len - q1 < rl || tmp +% rl > ws.len) { return (MPT_WS, U256_ZERO) }
+          if (q1 == T_FULL || q1 > ws.len || ws.len - q1 < rl || tmp +% rl > ws.len) { return (MPT_WS, z256()) }
           for (j in 0u64 until 33u64) {
             if (j >= rl) { break }
             val a = q1 +% j
@@ -272,7 +272,7 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
             if (a < ws.len && b < ws.len) { ws[a] = ws[b] }
           }
           val e4 = wrapList(ws, scr, q0, (q1 +% rl) -% q0)
-          if (e4 == T_FULL) { return (MPT_WS, U256_ZERO) }
+          if (e4 == T_FULL) { return (MPT_WS, z256()) }
           nodeLen = e4 -% scr
         }
         finished = true
@@ -286,16 +286,16 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
       } else {
         // hand the ref to the parent's pending child slot
         val pf = depth -% 1u64
-        if (pf >= maxF) { return (MPT_WS, U256_ZERO) }
+        if (pf >= maxF) { return (MPT_WS, z256()) }
         val pb = pf * FR_WORDS
-        if (pb + FR_WORDS > fr.len) { return (MPT_WS, U256_ZERO) }
+        if (pb + FR_WORDS > fr.len) { return (MPT_WS, z256()) }
         val g = fr[pb + F_PEND] & 15u64
         val rl = putRef(ws, scr, nodeLen, (pf * REF_BYTES) +% (g *% 33u64))
-        if (rl == 0u64) { return (MPT_WS, U256_ZERO) }
+        if (rl == 0u64) { return (MPT_WS, z256()) }
         fr[pb + F_RL + g] = rl
       }
     }
   }
-  if (!done) { return (MPT_WS, U256_ZERO) }
+  if (!done) { return (MPT_WS, z256()) }
   (MPT_OK, keccak256Of(ws, scr, rootLen))
 }

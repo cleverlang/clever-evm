@@ -127,10 +127,10 @@ fun codeAdd(ct: &mut Slice<U64>, ca: &mut Slice<U8>, ja: &mut Slice<U64>, src: &
 
 // EIP-7702: the delegated address when the code is 0xef0100 || address (23 bytes)
 fun delegation(ct: &Slice<U64>, ca: &Slice<U8>, id: U64): (Bool, U256) {
-  if (codeLen(ct, id) != 23u64) { return (false, U256_ZERO) }
+  if (codeLen(ct, id) != 23u64) { return (false, z256()) }
   val o = codeOff(ct, id)
-  if (o > ca.len || ca.len - o < 23u64) { return (false, U256_ZERO) }
-  if (ca[o] != 0xEFu8 || ca[o + 1u64] != 0x01u8 || ca[o + 2u64] != 0x00u8) { return (false, U256_ZERO) }
+  if (o > ca.len || ca.len - o < 23u64) { return (false, z256()) }
+  if (ca[o] != 0xEFu8 || ca[o + 1u64] != 0x01u8 || ca[o + 2u64] != 0x00u8) { return (false, z256()) }
   // bytes o+3 .. o+23 are the address, big-endian
   val hi = (ca.loadBe64(o + 3u64) >> 32)
   val mid = (ca.loadBe64(o + 3u64) << 32) | (ca.loadBe64(o + 11u64) >> 32)
@@ -315,7 +315,7 @@ fun createAddress(sender: U256, nonce: U64): U256 {
   w.storeBe64(24u64, sender.w0)
   val o1 = rlpPutString(b, 1u64, w, 12u64, 20u64)
   val o2 = rlpPutU256(b, o1, u256(nonce))
-  if (o2 == T_FULL || o2 < 1u64) { return U256_ZERO }
+  if (o2 == T_FULL || o2 < 1u64) { return z256() }
   // the list header in front: payload o2 - 1 < 56
   b[0] = (0xC0u64 +% (o2 - 1u64)).truncU8()
   toAddr(keccak256Of(b, 0u64, o2))
@@ -373,7 +373,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       if (!charge(res, if (cold) { 2600u64 } else { 100u64 })) { return ST_OOG }
       val v = if (op == OP_BALANCE) { aBalance(at, b) }
         else if (op == OP_EXTCODESIZE) { u256(codeLen(ct, aCode(at, b))) }
-        else if (!aExists(at, b) || aEmpty(at, ct, b)) { U256_ZERO }
+        else if (!aExists(at, b) || aEmpty(at, ct, b)) { z256() }
         else { codeHash(ct, aCode(at, b)) }
       sset(stk, top, v)
     }
@@ -386,7 +386,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val n = sget(stk, top)
       val cur = envWord(env, ENV_NUMBER)
       // the hash of one of the 256 blocks before the current one: bh word (cur - 1 - n)
-      var h = U256_ZERO
+      var h = z256()
       if (lt256(n, cur) && fits64(n) && fits64(cur) && cur.w0 -% n.w0 <= 256u64) {
         h = tWord(bh, 0u64, (cur.w0 -% n.w0 -% 1u64) << 2)
       }
@@ -432,7 +432,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
         if (!transfer(at, self, b, bal, jr)) { return ST_HOST_WS }
       }
       if ((aFlags(at, self) & A_CREATED) != 0u64) {
-        if (!aSetBalance(at, self, U256_ZERO, jr) || !aSetFlag(at, self, A_DESTRUCT, jr)) { return ST_HOST_WS }
+        if (!aSetBalance(at, self, z256(), jr) || !aSetFlag(at, self, A_DESTRUCT, jr)) { return ST_HOST_WS }
       }
       wrw(res, R_SP, top)
       return ST_STOP
@@ -441,7 +441,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val hasValue = op == OP_CALL || op == OP_CALLCODE
       val gasArg = sget(stk, top)
       val to = toAddr(sget(stk, top -% 1u64))
-      val value = if (hasValue) { sget(stk, top -% 2u64) } else { U256_ZERO }
+      val value = if (hasValue) { sget(stk, top -% 2u64) } else { z256() }
       val k = if (hasValue) { 3u64 } else { 2u64 }
       val inOff = sget(stk, top -% k)
       val inLen = sget(stk, top -% k -% 1u64)
@@ -492,7 +492,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val depth = fw(fs, f, FR_DEPTH)
       if (depth +% 1u64 > MAX_DEPTH || (hasValue && lt256(aBalance(at, self), value))) {
         wrw(res, R_GAS, rdw(res, R_GAS) +% childGas)
-        pushRes(stk, res, U256_ZERO)
+        pushRes(stk, res, z256())
         return W_RESUME
       }
       // the child's call data, copied to the input arena
@@ -538,7 +538,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
         if (n > 0u64 && oo <= (mem.len - memBase) && (mem.len - memBase) - oo >= n && n <= rd.len) {
           mem.sub(memBase + oo, n).copyFrom(rd.sub(0u64, n))
         }
-        pushRes(stk, res, if (good) { u256(1u64) } else { U256_ZERO })
+        pushRes(stk, res, if (good) { u256(1u64) } else { z256() })
         return W_RESUME
       }
       // a frame: suspend this one, push the child
@@ -561,7 +561,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val value = sget(stk, top)
       val off = sget(stk, top -% 1u64)
       val len = sget(stk, top -% 2u64)
-      val salt = if (op == OP_CREATE2) { sget(stk, top -% 3u64) } else { U256_ZERO }
+      val salt = if (op == OP_CREATE2) { sget(stk, top -% 3u64) } else { z256() }
       wrw(res, R_SP, if (op == OP_CREATE2) { top -% 3u64 } else { top -% 2u64 })
       if (!isZero(len) && (!fits64(len) || len.w0 > MAX_MEM)) { return ST_OOG }
       val n = if (isZero(len)) { 0u64 } else { len.w0 }
@@ -581,7 +581,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val depth = fw(fs, f, FR_DEPTH)
       if (lt256(aBalance(at, self), value) || nonce == 0xFFFF_FFFF_FFFF_FFFFu64 || depth +% 1u64 > MAX_DEPTH) {
         wrw(res, R_GAS, rdw(res, R_GAS) +% cgas)
-        pushRes(stk, res, U256_ZERO)
+        pushRes(stk, res, z256())
         return W_RESUME
       }
       // the init code, as code (its hash is CREATE2's)
@@ -599,7 +599,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val collide = aNonce(at, nb) != 0u64 || codeLen(ct, aCode(at, nb)) != 0u64 || hasStorage(st, nb)
       if (!aSetNonce(at, self, nonce +% 1u64, jr)) { return ST_HOST_WS }
       if (collide) {
-        pushRes(stk, res, U256_ZERO)
+        pushRes(stk, res, z256())
         return W_RESUME
       }
       if (!saveStack(stk, rdw(res, R_SP), ss, cx)) { return ST_HOST_WS }
@@ -750,7 +750,7 @@ fun runMessage(cx: &mut Array<U64, 64>, env: &mut Slice<U64>, bh: &Slice<U64>, a
       fset(fs, p, FR_GAS, fw(fs, p, FR_GAS) +% gl)
       fset(fs, p, FR_RDLEN, rdl)
       if (isCreate) {
-        sset(stk, psp, if (ok) { fword(fs, f, FR_ADDR) } else { U256_ZERO })
+        sset(stk, psp, if (ok) { fword(fs, f, FR_ADDR) } else { z256() })
       } else {
         // the output into the parent's memory: min(output, the requested size)
         val oo = fw(fs, f, FR_RETOFF)
@@ -1024,7 +1024,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   out[4] = outLen
   out[5] = res[R_LOGS]
   out[6] = res[R_LOGBYTES]
-  if (!isCreate || status > ST_RETURN) { tSetWord(out, 0u64, 8u64, U256_ZERO) }
+  if (!isCreate || status > ST_RETURN) { tSetWord(out, 0u64, 8u64, z256()) }
   TX_OK
 }
 

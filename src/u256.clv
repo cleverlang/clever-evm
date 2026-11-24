@@ -11,7 +11,7 @@ package evm
 
 data U256(val w0: U64, val w1: U64, val w2: U64, val w3: U64)
 
-const U256_ZERO: U256 = U256(0u64, 0u64, 0u64, 0u64)
+inline fun z256(): U256 = U256(0u64, 0u64, 0u64, 0u64)
 
 inline fun u256(x: U64): U256 = U256(x, 0u64, 0u64, 0u64)
 
@@ -55,7 +55,7 @@ inline fun sub256(a: U256, b: U256): U256 {
   U256(r0, r1, r2, r3)
 }
 
-inline fun neg256(a: U256): U256 = sub256(U256_ZERO, a)
+inline fun neg256(a: U256): U256 = sub256(z256(), a)
 
 inline fun and256(a: U256, b: U256): U256 = U256(a.w0 & b.w0, a.w1 & b.w1, a.w2 & b.w2, a.w3 & b.w3)
 inline fun or256(a: U256, b: U256): U256 = U256(a.w0 | b.w0, a.w1 | b.w1, a.w2 | b.w2, a.w3 | b.w3)
@@ -108,7 +108,7 @@ inline fun shrSmall(a: U256, s: U64): U256 {
 
 // a << n (SHL with the shift amount n as a word)
 fun shl256(a: U256, n: U256): U256 {
-  if (!fits64(n) || n.w0 >= 256u64) { return U256_ZERO }
+  if (!fits64(n) || n.w0 >= 256u64) { return z256() }
   val s = n.w0
   val limbs = s >> 6
   val b = shlSmall(a, s & 63u64)
@@ -122,7 +122,7 @@ fun shl256(a: U256, n: U256): U256 {
 
 // a >> n, logical (SHR)
 fun shr256(a: U256, n: U256): U256 {
-  if (!fits64(n) || n.w0 >= 256u64) { return U256_ZERO }
+  if (!fits64(n) || n.w0 >= 256u64) { return z256() }
   val s = n.w0
   val limbs = s >> 6
   val b = shrSmall(a, s & 63u64)
@@ -144,7 +144,7 @@ fun sar256(a: U256, n: U256): U256 {
 
 // BYTE: byte i (0 = most significant) of x, or 0 when i >= 32
 fun byte256(i: U256, x: U256): U256 {
-  if (!fits64(i) || i.w0 >= 32u64) { return U256_ZERO }
+  if (!fits64(i) || i.w0 >= 32u64) { return z256() }
   val k = 31u64 -% i.w0                // byte index from the least significant end
   val limb = when (k >> 3) {
     0u64 -> x.w0
@@ -323,19 +323,19 @@ fun divmodLimbs(u0: &Array<U64, 8>, un: U64, v0: &Array<U64, 4>, vn: U64,
 
 // (a / b, a % b), both 0 when b = 0
 fun divmod256(a: U256, b: U256): (U256, U256) {
-  if (isZero(b)) { return (U256_ZERO, U256_ZERO) }
-  if (lt256(a, b)) { return (U256_ZERO, a) }
+  if (isZero(b)) { return (z256(), z256()) }
+  if (lt256(a, b)) { return (z256(), a) }
   if (fits64(a)) {
     // b fits too (b <= a); b.w0 != 0
     val d = b.w0
-    if (d == 0u64) { return (U256_ZERO, U256_ZERO) }
+    if (d == 0u64) { return (z256(), z256()) }
     return (u256(a.w0 / d), u256(a.w0 % d))
   }
   if ((a.w2 | a.w3) == 0u64) {
     // both fit 128 bits
     val x = (a.w1.toU128() << 64u32) | a.w0.toU128()
     val y = (b.w1.toU128() << 64u32) | b.w0.toU128()
-    if (y == 0u128) { return (U256_ZERO, U256_ZERO) }
+    if (y == 0u128) { return (z256(), z256()) }
     val qq = x / y
     val rr = x % y
     return (U256(lo64(qq), hi64(qq), 0u64, 0u64), U256(lo64(rr), hi64(rr), 0u64, 0u64))
@@ -368,7 +368,7 @@ fun smod256(a: U256, b: U256): U256 {
 
 // (a + b) mod n over the 257-bit sum; 0 when n = 0
 fun addmod256(a: U256, b: U256, n: U256): U256 {
-  if (isZero(n)) { return U256_ZERO }
+  if (isZero(n)) { return z256() }
   val (r0, c0) = addCarry(a.w0, b.w0, false)
   val (r1, c1) = addCarry(a.w1, b.w1, c0)
   val (r2, c2) = addCarry(a.w2, b.w2, c1)
@@ -400,7 +400,7 @@ fun mulFull(a: U256, b: U256, out: &mut Array<U64, 8>) {
 
 // (a * b) mod n over the 512-bit product; 0 when n = 0
 fun mulmod256(a: U256, b: U256, n: U256): U256 {
-  if (isZero(n)) { return U256_ZERO }
+  if (isZero(n)) { return z256() }
   var u: Array<U64, 8> = [0u64; 8]
   mulFull(a, b, u)
   var un = 8u64

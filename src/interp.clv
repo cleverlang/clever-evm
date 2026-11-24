@@ -96,7 +96,7 @@ inline fun sset(stk: &mut Array<U64, 4096>, i: U64, v: U256) {
 
 fun envWord(env: &Slice<U64>, i: U64): U256 {
   val b = i << 2u32
-  if (b > env.len || env.len - b < 4u64) { return U256_ZERO }
+  if (b > env.len || env.len - b < 4u64) { return z256() }
   U256(env[b], env[b + 1u64], env[b + 2u64], env[b + 3u64])
 }
 
@@ -123,7 +123,7 @@ fun memExpand(mem: &mut Slice<U8>, msize: U64, gas: U64, off: U256, len: U256): 
 }
 
 fun memLoad(mem: &Slice<U8>, o: U64): U256 {
-  if (o > mem.len || mem.len - o < 32u64) { return U256_ZERO }
+  if (o > mem.len || mem.len - o < 32u64) { return z256() }
   U256(mem.loadBe64(o + 24u64), mem.loadBe64(o + 16u64), mem.loadBe64(o + 8u64), mem.loadBe64(o))
 }
 
@@ -171,7 +171,7 @@ fun memMove(mem: &mut Slice<U8>, d: U64, s: U64, n: U64) {
 // the 32-byte big-endian word at src[s ..), zero-padded
 fun loadPadded(src: &Slice<U8>, s: U256): U256 {
   val o = s.w0
-  if (!fits64(s) || o >= src.len) { return U256_ZERO }
+  if (!fits64(s) || o >= src.len) { return z256() }
   if (src.len - o >= 32u64) {
     return U256(src.loadBe64(o + 24u64), src.loadBe64(o + 16u64), src.loadBe64(o + 8u64), src.loadBe64(o))
   }
@@ -219,7 +219,7 @@ fun isJumpdest(jd: &Slice<U64>, codeLen: U64, d: U256): Bool {
 
 // PUSHn's immediate: the n bytes after pc, big-endian (cpad is padded with zeros)
 fun pushValue(cpad: &Slice<U8>, p: U64, n: U64): U256 {
-  if (p > cpad.len || cpad.len - p < 32u64) { return U256_ZERO }
+  if (p > cpad.len || cpad.len - p < 32u64) { return z256() }
   val a = cpad.loadBe64(p)
   if (n <= 8u64) {
     if (n == 8u64) { return u256(a) }
@@ -275,7 +275,7 @@ fun doLog(stk: &Array<U64, 4096>, top: U64, nt: U64, mem: &mut Slice<U8>, msize:
   logs[lb + 2u64] = lbytes
   logs[lb + 3u64] = dl
   for (t in 0u64 until 4u64) {
-    val tv = if (t < nt) { sget(stk, top -% 2u64 -% t) } else { U256_ZERO }
+    val tv = if (t < nt) { sget(stk, top -% 2u64 -% t) } else { z256() }
     logs[lb + 4u64 + (t << 2)] = tv.w0
     logs[lb + 5u64 + (t << 2)] = tv.w1
     logs[lb + 6u64 + (t << 2)] = tv.w2
@@ -415,7 +415,7 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
       OP_BLOBHASH -> {
         val i = sget(stk, top)
         val nb = envWord(env, ENV_NBLOBS).w0
-        sset(stk, top, if (fits64(i) && i.w0 < nb && i.w0 < 4096u64) { envWord(env, ENV_BLOBS +% i.w0) } else { U256_ZERO })
+        sset(stk, top, if (fits64(i) && i.w0 < nb && i.w0 < 4096u64) { envWord(env, ENV_BLOBS +% i.w0) } else { z256() })
       }
       OP_BLOBBASEFEE -> { sset(stk, sp, envWord(env, ENV_BLOBBASEFEE)); sp = sp +% 1u64 }
       OP_SLOAD -> {
@@ -448,7 +448,7 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
       OP_TLOAD -> {
         val b = tFind(tt, self, sget(stk, top), false)
         if (b == T_FULL) { status = ST_HOST_TABLE; break }
-        sset(stk, top, if (b == 0u64) { U256_ZERO } else { tWord(tt, b, 6u64) })
+        sset(stk, top, if (b == 0u64) { z256() } else { tWord(tt, b, 6u64) })
       }
       OP_TSTORE -> {
         if (isStatic) { status = ST_STATIC; break }
@@ -569,7 +569,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
     // PUSH, DUP, SWAP first: the most frequent
     if (op >= 0x5Fu32 && op <= 0x7Fu32) {
       val n = (op -% 0x5Fu32).toU64()
-      sset(stk, sp, if (n == 0u64) { U256_ZERO } else { pushValue(cpad, pc +% 1u64, n) })
+      sset(stk, sp, if (n == 0u64) { z256() } else { pushValue(cpad, pc +% 1u64, n) })
       sp = sp +% 1u64
       npc = pc +% 1u64 +% n
     } else if (op >= 0x80u32 && op <= 0x8Fu32) {

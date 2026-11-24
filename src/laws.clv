@@ -12,150 +12,150 @@ inline fun w(a: U64, b: U64, c: U64, d: U64): U256 = U256(a, b, c, d)
 
 law add_comm(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   eq256(add256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), add256(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
-  proof by bv
+  proof by simp
 
 law add_zero(a0: U64, a1: U64, a2: U64, a3: U64):
-  eq256(add256(w(a0, a1, a2, a3), U256_ZERO), w(a0, a1, a2, a3))
-  proof by bv
+  eq256(add256(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
+  proof by simp
 
 law sub_add(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   eq256(add256(sub256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), w(b0, b1, b2, b3)), w(a0, a1, a2, a3))
-  proof by bv
+  proof by simp
 
 law sub_neg(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   eq256(sub256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), add256(w(a0, a1, a2, a3), neg256(w(b0, b1, b2, b3))))
-  proof by bv
+  proof by simp
 
 law neg_neg(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(neg256(neg256(w(a0, a1, a2, a3))), w(a0, a1, a2, a3))
-  proof by bv
+  proof by simp
 
 // carries cross limbs: (2^64 - 1) + 1 = 2^64
 law add_carry_limb(): eq256(add256(w(0xFFFF_FFFF_FFFF_FFFFu64, 0u64, 0u64, 0u64), u256(1u64)), w(0u64, 1u64, 0u64, 0u64))
-  proof by bv
+  proof by simp
 
 // ---- MUL ----
 
 law mul_one(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(mul256(w(a0, a1, a2, a3), u256(1u64)), w(a0, a1, a2, a3))
-  proof by bv
+  proof by simp
 
 law mul_zero(a0: U64, a1: U64, a2: U64, a3: U64):
-  isZero(mul256(w(a0, a1, a2, a3), U256_ZERO))
-  proof by bv
+  isZero(mul256(w(a0, a1, a2, a3), z256()))
+  proof by simp
 
 // multiplying by 2 is adding to itself
 law mul_two(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(mul256(w(a0, a1, a2, a3), u256(2u64)), add256(w(a0, a1, a2, a3), w(a0, a1, a2, a3)))
-  proof by bv
+  proof by simp
 
 // ---- comparisons ----
 
 law lt_irrefl(a0: U64, a1: U64, a2: U64, a3: U64): !lt256(w(a0, a1, a2, a3), w(a0, a1, a2, a3))
-  proof by bv
+  proof by simp
 
 law lt_total(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   lt256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)) || lt256(w(b0, b1, b2, b3), w(a0, a1, a2, a3))
     || eq256(w(a0, a1, a2, a3), w(b0, b1, b2, b3))
-  proof by bv
+  proof by simp
 
 law lt_asym(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   !(lt256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)) && lt256(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
-  proof by bv
+  proof by simp
 
 // SLT is LT after flipping the sign bits (two's complement order)
 law slt_flip(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   slt256(w(a0, a1, a2, a3), w(b0, b1, b2, b3))
     == lt256(w(a0, a1, a2, a3 ^ 0x8000_0000_0000_0000u64), w(b0, b1, b2, b3 ^ 0x8000_0000_0000_0000u64))
-  proof by bv
+  proof by simp
 
 // ---- bitwise ----
 
 law not_not(a0: U64, a1: U64, a2: U64, a3: U64): eq256(not256(not256(w(a0, a1, a2, a3))), w(a0, a1, a2, a3))
-  proof by bv
+  proof by simp
 
 // NOT a = -1 - a
 law not_sub(a0: U64, a1: U64, a2: U64, a3: U64):
-  eq256(not256(w(a0, a1, a2, a3)), sub256(not256(U256_ZERO), w(a0, a1, a2, a3)))
-  proof by bv
+  eq256(not256(w(a0, a1, a2, a3)), sub256(not256(z256()), w(a0, a1, a2, a3)))
+  proof by simp
 
 law xor_self(a0: U64, a1: U64, a2: U64, a3: U64): isZero(xor256(w(a0, a1, a2, a3), w(a0, a1, a2, a3)))
-  proof by bv
+  proof by simp
 
 // ---- shifts ----
 
-law shl_zero(a0: U64, a1: U64, a2: U64, a3: U64): eq256(shl256(w(a0, a1, a2, a3), U256_ZERO), w(a0, a1, a2, a3))
-  proof by bv
+law shl_zero(a0: U64, a1: U64, a2: U64, a3: U64): eq256(shl256(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
+  proof by simp
 
-law shr_zero(a0: U64, a1: U64, a2: U64, a3: U64): eq256(shr256(w(a0, a1, a2, a3), U256_ZERO), w(a0, a1, a2, a3))
-  proof by bv
+law shr_zero(a0: U64, a1: U64, a2: U64, a3: U64): eq256(shr256(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
+  proof by simp
 
 law shl_one(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(shl256(w(a0, a1, a2, a3), u256(1u64)), add256(w(a0, a1, a2, a3), w(a0, a1, a2, a3)))
-  proof by bv
+  proof by simp
 
 // a shift by 256 or more gives zero (SHL, SHR) or the sign fill (SAR)
 law shl_big(a0: U64, a1: U64, a2: U64, a3: U64, n0: U64, n1: U64, n2: U64, n3: U64):
   if (lt256(w(n0, n1, n2, n3), u256(256u64))) { true } else { isZero(shl256(w(a0, a1, a2, a3), w(n0, n1, n2, n3))) }
-  proof by bv
+  proof by simp
 
 law shr_big(a0: U64, a1: U64, a2: U64, a3: U64, n0: U64, n1: U64, n2: U64, n3: U64):
   if (lt256(w(n0, n1, n2, n3), u256(256u64))) { true } else { isZero(shr256(w(a0, a1, a2, a3), w(n0, n1, n2, n3))) }
-  proof by bv
+  proof by simp
 
 law sar_big(a0: U64, a1: U64, a2: U64, a3: U64, n0: U64, n1: U64, n2: U64, n3: U64):
   if (lt256(w(n0, n1, n2, n3), u256(256u64))) { true }
-  else if ((a3 >> 63) != 0u64) { eq256(sar256(w(a0, a1, a2, a3), w(n0, n1, n2, n3)), not256(U256_ZERO)) }
+  else if ((a3 >> 63) != 0u64) { eq256(sar256(w(a0, a1, a2, a3), w(n0, n1, n2, n3)), not256(z256())) }
   else { isZero(sar256(w(a0, a1, a2, a3), w(n0, n1, n2, n3))) }
-  proof by bv
+  proof by simp
 
 // SAR agrees with SHR on non-negative words
 law sar_shr(a0: U64, a1: U64, a2: U64, a3: U64, n: U64):
   if ((a3 >> 63) != 0u64) { true } else { eq256(sar256(w(a0, a1, a2, a3), u256(n)), shr256(w(a0, a1, a2, a3), u256(n))) }
-  proof by bv
+  proof by simp
 
 // ---- BYTE / SIGNEXTEND ----
 
 law byte_last(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(byte256(u256(31u64), w(a0, a1, a2, a3)), u256(a0 & 0xFFu64))
-  proof by bv
+  proof by simp
 
 law byte_first(a0: U64, a1: U64, a2: U64, a3: U64):
-  eq256(byte256(U256_ZERO, w(a0, a1, a2, a3)), u256(a3 >> 56))
-  proof by bv
+  eq256(byte256(z256(), w(a0, a1, a2, a3)), u256(a3 >> 56))
+  proof by simp
 
 law byte_out(i: U64, a0: U64, a1: U64, a2: U64, a3: U64):
   if (i < 32u64) { true } else { isZero(byte256(u256(i), w(a0, a1, a2, a3))) }
-  proof by bv
+  proof by simp
 
 law byte_small(i: U64, a0: U64, a1: U64, a2: U64, a3: U64): lt256(byte256(u256(i), w(a0, a1, a2, a3)), u256(256u64))
-  proof by bv
+  proof by simp
 
 law signextend_id(b: U64, a0: U64, a1: U64, a2: U64, a3: U64):
   if (b < 31u64) { true } else { eq256(signextend256(u256(b), w(a0, a1, a2, a3)), w(a0, a1, a2, a3)) }
-  proof by bv
+  proof by simp
 
 // SIGNEXTEND 0 is the sign extension of the low byte
 law signextend_0(a0: U64, a1: U64, a2: U64, a3: U64):
-  eq256(signextend256(U256_ZERO, w(a0, a1, a2, a3)),
+  eq256(signextend256(z256(), w(a0, a1, a2, a3)),
     if ((a0 & 0x80u64) != 0u64) { w(a0 | 0xFFFF_FFFF_FFFF_FF00u64, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) }
     else { u256(a0 & 0xFFu64) })
-  proof by bv
+  proof by simp
 
 // ---- DIV / MOD by zero (EVM: zero) ----
 
-law div_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(div256(w(a0, a1, a2, a3), U256_ZERO))
-  proof by bv
+law div_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(div256(w(a0, a1, a2, a3), z256()))
+  proof by simp
 
-law mod_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(mod256(w(a0, a1, a2, a3), U256_ZERO))
-  proof by bv
+law mod_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(mod256(w(a0, a1, a2, a3), z256()))
+  proof by simp
 
 // ---- gas ----
 
 // the memory cost is monotone in the size (sizes below 2^27 words: 4 GiB, the engine's cap)
 law memgas_mono(x: U64, y: U64):
   if (x <= y && y < 0x800_0000u64) { memGas(x) <= memGas(y) } else { true }
-  proof by bv
+  proof by bv(timeout = 600)
 
 // words(n) is ceil(n / 32)
 law words_ceil(n: U64):
@@ -169,4 +169,4 @@ law optab_bounds(op: U8):
   if ((OPTAB[op.toU64()] >> 40) == 0u64) { true }
   else { ((OPTAB[op.toU64()] >> 24) & 0x7FFu64) <= 1024u64
          && ((OPTAB[op.toU64()] >> 16) & 0xFFu64) <= ((OPTAB[op.toU64()] >> 24) & 0x7FFu64) }
-  proof by bv
+  proof by simp

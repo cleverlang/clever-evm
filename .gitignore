@@ -1,6 +1,7 @@
 out/
 deps/clever/clever
-deps/fixtures/
+deps/fixtures/*
+!deps/fixtures/SHA256
 ref/*/target/
 bench/*/target/
 __pycache__/
