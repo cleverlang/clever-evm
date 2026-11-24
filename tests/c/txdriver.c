@@ -142,7 +142,7 @@ static void run_line(char *line) {
   txw[30] = 1;               // the oracle disables the nonce check
   size_t dl = unhex(t[4], strlen(t[4]), cdata);
   jr[0] = 0;
-  uint64_t r = clever_evm_transact(0, txw, 32, cdata, dl, al, 0, env, 4 * 64, bh, 4 * 256, at, AT_W, st, ST_W, tt, TT_W,
+  uint64_t r = clever_evm_transact(0, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, AT_W, st, ST_W, tt, TT_W,
                                    ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W, stk, mem, MEM_B,
                                    inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
   if (r == 64) {

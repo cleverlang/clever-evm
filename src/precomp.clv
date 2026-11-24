@@ -33,8 +33,49 @@ inline fun inByte(src: &Slice<U8>, n: U64, i: U64): U8 = if (i < n && i < src.le
 
 // ---- 0x01 ecrecover ----
 
-// the 20-byte address of the signer of hash h with (v, r, s), left-padded to 32 bytes in
-// out; (true, 32), or (false, 0) for an invalid signature (an empty output, not a failure)
+// the address that signed hash h with (r, s) and the parity of R's y (odd = true), or
+// (false, 0) when the signature does not recover. `lowS` also requires s <= n / 2 (EIP-2,
+// as EIP-7702 authorizations do).
+fun recoverAddr(h: &Array<U8, 32>, odd: Bool, r: &Array<U8, 32>, s: &Array<U8, 32>, lowS: Bool): (Bool, U256) {
+  val rr = K256Fn.fromBytes(r)
+  val ss = K256Fn.fromBytes(s)
+  if (!rr.ok || !ss.ok || K256Fn.isZero(rr.v) || K256Fn.isZero(ss.v)) { return (false, z256()) }
+  if (lowS) {
+    // n / 2 = 7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0
+    var hi = 0u64
+    for (i in 0u64 until 4u64) { hi = (hi << 8) | s[i].toU64() }
+    val sw = U256(((s[24].toU64() << 56) | (s[25].toU64() << 48) | (s[26].toU64() << 40) | (s[27].toU64() << 32)
+                   | (s[28].toU64() << 24) | (s[29].toU64() << 16) | (s[30].toU64() << 8) | s[31].toU64()),
+                  ((s[16].toU64() << 56) | (s[17].toU64() << 48) | (s[18].toU64() << 40) | (s[19].toU64() << 32)
+                   | (s[20].toU64() << 24) | (s[21].toU64() << 16) | (s[22].toU64() << 8) | s[23].toU64()),
+                  ((s[8].toU64() << 56) | (s[9].toU64() << 48) | (s[10].toU64() << 40) | (s[11].toU64() << 32)
+                   | (s[12].toU64() << 24) | (s[13].toU64() << 16) | (s[14].toU64() << 8) | s[15].toU64()),
+                  ((hi << 32) | (s[4].toU64() << 24) | (s[5].toU64() << 16) | (s[6].toU64() << 8) | s[7].toU64()))
+    val halfN = U256(0xdfe92f46681b20a0u64, 0x5d576e7357a4501du64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64)
+    if (lt256(halfN, sw)) { return (false, z256()) }
+  }
+  var comp: Array<U8, 65> = [0u8; 65]
+  comp[0] = if (odd) { 3u8 } else { 2u8 }
+  for (i in 0u64 until 32u64) { comp[1u64 + i] = r[i] }
+  val rp = Secp256k1.decode(comp, 33u32)
+  if (!rp.ok) { return (false, z256()) }
+  var ei: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 32u64) {
+    val k = 31u64 - i
+    ei[(k >> 3) & 3u64] = ei[(k >> 3) & 3u64] | (h[i].toU64() << ((k & 7u64) << 3))
+  }
+  val em = K256Fn.toMont(Secp256k1.reduceToScalar(ei))
+  val ri = K256Fn.inv(rr.v)
+  val u1 = K256Fn.fromMont(K256Fn.mul(K256Fn.neg(em), ri))
+  val u2 = K256Fn.fromMont(K256Fn.mul(ss.v, ri))
+  val q = Secp256k1.mul2(Secp256k1.G, u1, rp.p, u2)
+  var enc: Array<U8, 65> = [0u8; 65]
+  if (!Secp256k1.encode(enc, q)) { return (false, z256()) }
+  (true, toAddr(keccak256Of(enc, 1u64, 64u64)))
+}
+
+// the precompile: hash, v (27 or 28, as a word), r, s; the address left-padded to 32 bytes,
+// or an empty output when the signature does not recover (not a failure)
 fun ecrecover(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
   var h: Array<U8, 32> = [0u8; 32]
   var r: Array<U8, 32> = [0u8; 32]
@@ -48,29 +89,9 @@ fun ecrecover(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
   }
   val v = inByte(src, n, 63u64)
   if (vhi != 0u8 || (v != 27u8 && v != 28u8)) { return false }
-  val rr = K256Fn.fromBytes(r)
-  val ss = K256Fn.fromBytes(s)
-  if (!rr.ok || !ss.ok || K256Fn.isZero(rr.v) || K256Fn.isZero(ss.v)) { return false }
-  var comp: Array<U8, 65> = [0u8; 65]
-  comp[0] = if (v == 28u8) { 3u8 } else { 2u8 }
-  for (i in 0u64 until 32u64) { comp[1u64 + i] = r[i] }
-  val rp = Secp256k1.decode(comp, 33u32)
-  if (!rp.ok) { return false }
-  var ei: Array<U64, 4> = [0u64; 4]
-  for (i in 0u64 until 32u64) {
-    val k = 31u64 - i
-    ei[(k >> 3) & 3u64] = ei[(k >> 3) & 3u64] | (h[i].toU64() << ((k & 7u64) << 3))
-  }
-  val em = K256Fn.toMont(Secp256k1.reduceToScalar(ei))
-  val ri = K256Fn.inv(rr.v)
-  val u1 = K256Fn.fromMont(K256Fn.mul(K256Fn.neg(em), ri))
-  val u2 = K256Fn.fromMont(K256Fn.mul(ss.v, ri))
-  val q = Secp256k1.mul2(Secp256k1.G, u1, rp.p, u2)
-  var enc: Array<U8, 65> = [0u8; 65]
-  if (!Secp256k1.encode(enc, q)) { return false }
-  val a = keccak256Of(enc, 1u64, 64u64)
-  if (out.len < 32u64) { return false }
-  putBe32(out, 0u64, toAddr(a))
+  val (ok, a) = recoverAddr(h, v == 28u8, r, s, false)
+  if (!ok || out.len < 32u64) { return false }
+  putBe32(out, 0u64, a)
   true
 }
 

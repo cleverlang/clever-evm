@@ -100,15 +100,17 @@ export fun clever_evm_storage_put(at: &mut Slice<U64>, st: &mut Slice<U64>, a: &
   tPut(st, b, U256(k[0], k[1], k[2], k[3]), U256(v[0], v[1], v[2], v[3]))
 }
 
-// one transaction: see evmTransact (src/world.clv); fork 0 Cancun, 1 Prague
+// one transaction: see evmTransact (src/world.clv); fork 0 Cancun, 1 Prague; auths: EIP-7702
+// authorizations, 24 words each (tx[31] of them)
 @noabort(strict)
-export fun clever_evm_transact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, env: &mut Slice<U64>,
+export fun clever_evm_transact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, auths: &Slice<U64>,
+                               env: &mut Slice<U64>,
                                bh: &Slice<U64>, at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
                                ct: &mut Slice<U64>, ca: &mut Slice<U8>, ja: &mut Slice<U64>, jr: &mut Slice<U64>,
                                fs: &mut Slice<U64>, ss: &mut Slice<U64>, stk: &mut Array<U64, 4096>,
                                mem: &mut Slice<U8>, inb: &mut Slice<U8>, rd: &mut Slice<U8>, logs: &mut Slice<U64>,
                                ldata: &mut Slice<U8>, out: &mut Slice<U64>): U64 =
-  evmTransact(fork, tx, cdata, al, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, out)
+  evmTransact(fork, tx, cdata, al, auths, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, out)
 
 // the state root of the world (src/root.clv) as 4 limbs into root; returns SR_* (0 ok)
 @noabort(strict)

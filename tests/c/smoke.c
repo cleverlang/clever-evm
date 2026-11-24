@@ -48,7 +48,7 @@ int main(void) {
   memcpy(tx + 4, s, 32);   /* sender */
   memcpy(tx + 8, c, 32);   /* to */
   tx[16] = 10;             /* gas price */
-  uint64_t r = clever_evm_transact(0, tx, 32, NULL, 0, al, 0, env, N(env), bh, N(bh), at, N(at), st, N(st), tt, N(tt),
+  uint64_t r = clever_evm_transact(0, tx, 32, NULL, 0, al, 0, al, 0, env, N(env), bh, N(bh), at, N(at), st, N(st), tt, N(tt),
                                    ct, N(ct), ca, N(ca), ja, N(ja), jr, N(jr), fs, N(fs), ss, N(ss), stk, mem, N(mem),
                                    inb, N(inb), rd, N(rd), logs, N(logs), ldata, N(ldata), out, 16);
   int txok = r == 0 && out[1] == 0 && out[2] == 43112;

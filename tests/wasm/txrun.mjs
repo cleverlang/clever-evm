@@ -122,7 +122,7 @@ function runLine(line) {
   u64()[A.jr / 8] = 0n;
   initEnv();
   canaries();
-  const r = BigInt.asUintN(64, ex.clever_evm_transact(0n, A.tx, 32n, A.cdata, B(dl), A.al, 0n, A.env, 256n, A.bh, 1024n,
+  const r = BigInt.asUintN(64, ex.clever_evm_transact(0n, A.tx, 32n, A.cdata, B(dl), A.al, 0n, A.al, 0n, A.env, 256n, A.bh, 1024n,
     A.at, B(AT_W), A.st, B(ST_W), A.tt, B(TT_W), A.ct, B(CT_W), A.ca, B(1 << 22), A.ja, B(1 << 17), A.jr, B(1 << 20),
     A.fs, B(48 * 1030), A.ss, B(1 << 20), A.stk, A.mem, B(1 << 24), A.inb, B(1 << 24), A.rd, B(1 << 24),
     A.logs, B(24 * 4096), A.ldata, B(1 << 20), A.out, 16n));

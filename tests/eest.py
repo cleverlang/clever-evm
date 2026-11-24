@@ -75,7 +75,9 @@ def line_for(t, fork, p):
     if als and als[ix["data"]]:
         al = ";".join(f"{h(x['address'])}:{'.'.join(h(k) for k in x['storageKeys']) or '-'}" for x in als[ix["data"]])
     blobs = ".".join(h(b) for b in tx.get("blobVersionedHashes", [])) or "-"
-    return f"{FORKS[fork]}|{e}|{';'.join(accs)}|{txs}|{data}|{al}|{blobs}"
+    auths = ";".join(",".join([h(x["chainId"]), h(x["address"]), h(x["nonce"]), h(x.get("yParity", x.get("v", "0x0"))),
+                               h(x["r"]), h(x["s"])]) for x in tx.get("authorizationList", [])) or "-"
+    return f"{FORKS[fork]}|{e}|{';'.join(accs)}|{txs}|{data}|{al}|{blobs}|{auths}"
 
 
 def main():
@@ -97,9 +99,6 @@ def main():
         for name, t in d.items():
             for fork in forks:
                 for k, p in enumerate(t["post"].get(fork, [])):
-                    if "authorizationList" in t["transaction"]:
-                        skips["eip7702 authorizations"] = skips.get("eip7702 authorizations", 0) + 1
-                        continue
                     cases.append((rel, name, fork, k, "expectException" in p, p["hash"], p["logs"],
                                   line_for(t, fork, p)))
     text = "\n".join(c[-1] for c in cases) + "\n"

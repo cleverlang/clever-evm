@@ -794,6 +794,7 @@ const TX_SENDER_CODE: U64 = 5u64     // EIP-3607: the sender has code
 const TX_INITCODE: U64 = 6u64        // EIP-3860: init code longer than 49152 bytes
 const TX_BLOCK_GAS: U64 = 7u64       // gas limit above the block's
 const TX_BLOB: U64 = 8u64            // blob transaction rules (EIP-4844, EIP-7691)
+const TX_AUTH: U64 = 9u64            // set-code transaction rules (EIP-7702)
 const TX_HOST: U64 = 64u64           // a host status (out[1]); the state is unspecified
 
 const ST_COLLISION: U64 = 23u64
@@ -835,10 +836,80 @@ fun intrinsicGas(cdata: &Slice<U8>, isCreate: Bool, al: &Slice<U64>, nal: U64): 
   (g, 21000u64 +% tokens *% 10u64, good)
 }
 
-// The transaction tx (with call cdata `data` and access list `al`) against the state in at,
+// EIP-7702: the authorizations of a set-code transaction (execution-specs prague
+// set_delegation), each 24 words: chain id, address, nonce, y parity, r, s (4 limbs each).
+// Returns the refund they earn (12500 for each authority that already existed), or
+// T_FULL when a table or the journal is full.
+fun setDelegation(auths: &Slice<U64>, n: U64, chainId: U256, at: &mut Slice<U64>, ct: &mut Slice<U64>,
+                  ca: &mut Slice<U8>, ja: &mut Slice<U64>, jr: &mut Slice<U64>): U64 {
+  var refund = 0u64
+  var ok: Array<Bool, 1> = [true]
+  for (k in 0u64 until n) {
+    val b = k *% 24u64
+    if (b > auths.len || auths.len - b < 24u64) { break }
+    val cid = tWord(auths, b, 0u64)
+    val addr = toAddr(tWord(auths, b, 4u64))
+    val nonce = tWord(auths, b, 8u64)
+    val yp = tWord(auths, b, 12u64)
+    var allowed = (isZero(cid) || eq256(cid, chainId)) && fits64(nonce) && nonce.w0 != 0xFFFF_FFFF_FFFF_FFFFu64
+      && fits64(yp) && yp.w0 <= 1u64
+    var authority = z256()
+    if (allowed) {
+      // keccak256(0x05 || rlp([chain_id, address, nonce]))
+      var pl: Array<U8, 80> = [0u8; 80]
+      var a32: Array<U8, 32> = [0u8; 32]
+      putBe32(a32, 0u64, addr)
+      val p1 = rlpPutU256(pl, 0u64, cid)
+      val p2 = rlpPutString(pl, p1, a32, 12u64, 20u64)
+      val p3 = rlpPutU256(pl, p2, nonce)
+      var m: Array<U8, 96> = [0u8; 96]
+      m[0] = 0x05u8
+      val h1 = rlpPutHeader(m, 1u64, p3, 0xC0u64)
+      if (p3 == T_FULL || h1 == T_FULL || p3 > 80u64 || h1 > 96u64 || 96u64 - h1 < p3) { return T_FULL }
+      m.sub(h1, p3).copyFrom(pl.sub(0u64, p3))
+      var hb: Array<U8, 32> = [0u8; 32]
+      putBe32(hb, 0u64, keccak256Of(m, 0u64, h1 + p3))
+      var rb: Array<U8, 32> = [0u8; 32]
+      var sb: Array<U8, 32> = [0u8; 32]
+      putBe32(rb, 0u64, tWord(auths, b, 16u64))
+      putBe32(sb, 0u64, tWord(auths, b, 20u64))
+      val (rok, who) = recoverAddr(hb, yp.w0 == 1u64, rb, sb, true)
+      allowed = rok
+      authority = who
+    }
+    if (allowed) {
+      val ab = acct(at, authority)
+      if (ab == T_FULL) { return T_FULL }
+      aWarm(at, ab, jr, ok)
+      if (!ok[0]) { return T_FULL }
+      val code = aCode(at, ab)
+      val (isDlg, _) = delegation(ct, ca, code)
+      if ((codeLen(ct, code) == 0u64 || isDlg) && aNonce(at, ab) == nonce.w0) {
+        if (aExists(at, ab)) { refund = refund +% 12500u64 }
+        var id = 0u64
+        if (!isZero(addr)) {
+          var d: Array<U8, 23> = [0u8; 23]
+          d[0] = 0xEFu8
+          d[1] = 0x01u8
+          d[2] = 0x00u8
+          var a2: Array<U8, 32> = [0u8; 32]
+          putBe32(a2, 0u64, addr)
+          for (i in 0u64 until 20u64) { d[3u64 + i] = a2[12u64 + i] }
+          id = codeAdd(ct, ca, ja, d, 0u64, 23u64)
+          if (id == T_FULL) { return T_FULL }
+        }
+        if (!aCreate(at, ab, jr) || !jWord(at, J_AT, ab +% AT_CODE, id, jr)
+            || !aSetNonce(at, ab, nonce.w0 +% 1u64, jr)) { return T_FULL }
+      }
+    }
+  }
+  refund
+}
+
+// The transaction tx (with call data `cdata` and access list `al`) against the state in at,
 // st, ct, ca, ja. Writes out (above) and returns out[0]. The block is env (ENV_* words;
 // ADDRESS, CALLER and CALLVALUE are overwritten), the 256 previous block hashes bh.
-fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, env: &mut Slice<U64>,
+fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, auths: &Slice<U64>, env: &mut Slice<U64>,
                 bh: &Slice<U64>, at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
                 ct: &mut Slice<U64>, ca: &mut Slice<U8>, ja: &mut Slice<U64>, jr: &mut Slice<U64>,
                 fs: &mut Slice<U64>, ss: &mut Slice<U64>, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>,
@@ -866,7 +937,12 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   val baseFee = envWord(env, ENV_BASEFEE)
   val coinbase = toAddr(envWord(env, ENV_COINBASE))
   // ---- validity ----
-  val (ig, floor, alOk) = intrinsicGas(cdata, isCreate, al, nal)
+  val nauth = tx[31]
+  val (ig0, floor, alOk) = intrinsicGas(cdata, isCreate, al, nal)
+  val ig = ig0 +% (if (ttype == 4u64) { nauth *% 25000u64 } else { 0u64 })
+  if (ttype == 4u64 && (fork < FORK_PRAGUE || isCreate || nauth == 0u64 || nauth > 0xFFFF_FFFFu64)) {
+    out[0] = TX_AUTH; return TX_AUTH
+  }
   if (!alOk) { out[0] = TX_HOST; out[1] = ST_HOST_INPUT; return TX_HOST }
   if (gasLimit < ig || (fork >= FORK_PRAGUE && gasLimit < floor)) { out[0] = TX_INTRINSIC; return TX_INTRINSIC }
   if (gasLimit > envWord(env, ENV_GASLIMIT).w0 && fits64(envWord(env, ENV_GASLIMIT))) { out[0] = TX_BLOCK_GAS; return TX_BLOCK_GAS }
@@ -941,6 +1017,12 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
     p = p + 5u64 + ns * 4u64
   }
   if (!ok[0]) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
+  // ---- EIP-7702 authorizations (their refund counts whatever the execution does) ----
+  var authRefund = 0u64
+  if (ttype == 4u64) {
+    authRefund = setDelegation(auths, nauth, envWord(env, ENV_CHAINID), at, ct, ca, ja, jr)
+    if (authRefund == T_FULL) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
+  }
   // ---- the message ----
   val gas = gasLimit - ig
   if (cdata.len > inb.len) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
@@ -1010,7 +1092,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   // ---- refund and fees ----
   val used = gasLimit -% gasLeft
   val rc = res[R_REFUND]
-  val refundCounter = if (status <= ST_RETURN && (rc >> 63) == 0u64) { rc } else { 0u64 }
+  val refundCounter = (if (status <= ST_RETURN && (rc >> 63) == 0u64) { rc } else { 0u64 }) +% authRefund
   val refund = if (refundCounter < used / 5u64) { refundCounter } else { used / 5u64 }
   var final = used - refund
   if (fork >= FORK_PRAGUE && final < floor) { final = floor }

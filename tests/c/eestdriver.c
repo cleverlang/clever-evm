@@ -5,6 +5,7 @@
 //     accounts  `;`-separated addr,balance,nonce,code,storage (storage `k:v.k:v` or `-`)
 //     tx        type,gaslimit,create,nonce,sender,to,value,maxfee,prio,maxblobfee (hex)
 //     accesslist `;`-separated addr:slot.slot or `-`; blobhashes `.`-separated or `-`
+//     auths     `;`-separated chainid,address,nonce,yparity,r,s (hex) or `-` (EIP-7702)
 // Prints `TX root logshash` (TX the clever_evm_transact result: 0 executed, 1.. invalid),
 // `unsupported` or `host N`.
 #include "clever_evm.h"
@@ -19,7 +20,7 @@ enum {
   REC_W = 9 * 70000, KB_B = 32 * 70000, VB_B = 140 * 70000, KO_W = 70001, FR_W = 4096, WS_B = 1 << 20
 };
 
-static uint64_t *at, *st, *tt, *ct, *ja, *jr, *fs, *ss, *logs, stk[4096], env[4 * 4200], bh[4 * 256], txw[32],
+static uint64_t *auth, *at, *st, *tt, *ct, *ja, *jr, *fs, *ss, *logs, stk[4096], env[4 * 4200], bh[4 * 256], txw[32],
     *al, out[16], *rec, *ko, *vo, fr[FR_W], root[4];
 static uint8_t *ca, *mem, *inb, *rd, *ldata, *buf, *cdata, *kb, *vb, *ws, *lr;
 
@@ -111,8 +112,8 @@ static void puth(const uint64_t *w) { for (int l = 3; l >= 0; l--) printf("%016l
 
 static void run_line(char *line) {
   line[strcspn(line, "\r\n")] = 0;
-  char *part[7];
-  if (split(line, '|', part, 7) < 7) { printf("host input\n"); return; }
+  char *part[8];
+  if (split(line, '|', part, 8) < 8) { printf("host input\n"); return; }
   uint64_t fork = strtoull(part[0], NULL, 10);
   // tables sized for this test: the prestate plus what the gas can add (a new account
   // costs at least 2600 gas when cold, a new slot 2100, a new transient slot 100), at most
@@ -233,8 +234,18 @@ static void run_line(char *line) {
   }
   env[4 * 15] = nb;
   txw[28] = nb;
+  uint64_t nau = 0;
+  if (strcmp(part[7], "-") != 0) {
+    for (char *a = strtok(part[7], ";"); a; a = strtok(NULL, ";")) {
+      char *f[6];
+      if (split(a, ',', f, 6) < 6) continue;
+      for (int i = 0; i < 6; i++) wordz(f[i], auth + 24 * nau + 4 * i);
+      nau++;
+    }
+  }
+  txw[31] = nau;
   jr[0] = 0;
-  uint64_t r = clever_evm_transact(fork, txw, 32, cdata, dl, al, ap, env, sizeof env / 8, bh, 4 * 256, at, atw,
+  uint64_t r = clever_evm_transact(fork, txw, 32, cdata, dl, al, ap, auth, nau * 24, env, sizeof env / 8, bh, 4 * 256, at, atw,
                                    st, stw, tt, ttw, ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W,
                                    stk, mem, MEM_B, inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
   if (r == 64) {
@@ -259,7 +270,7 @@ int main(void) {
   logs = malloc(LOG_W * 8); ca = malloc(CA_B); mem = malloc(MEM_B); inb = malloc(INB_B); rd = malloc(RD_B);
   ldata = malloc(LD_B); buf = malloc(1 << 24); cdata = malloc(1 << 24); al = malloc(8 << 20);
   rec = malloc(REC_W * 8); ko = malloc(KO_W * 8); vo = malloc(KO_W * 8); kb = malloc(KB_B); vb = malloc(VB_B);
-  ws = malloc(WS_B); lr = malloc(1);
+  ws = malloc(WS_B); lr = malloc(1); auth = malloc(24 * 8 * 4096);
   static char line[1 << 26];
   while (fgets(line, sizeof line, stdin)) { run_line(line); fflush(stdout); }
   return 0;
