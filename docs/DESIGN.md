@@ -128,8 +128,11 @@ src/laws.clv     kernel-proved laws; src/tested.clv the property-tested ones
   wasm --direct`), and RV32IM. For RV32IM, `clever wasm-c` emits 32-bit C with no
   `__int128`; with its wasm32-only `#error` guard removed, it builds for
   `--target=riscv32-unknown-elf -march=rv32im`. The object is pure RV32IM (no compressed
-  or CSR instructions) and needs only compiler-rt's `__udivdi3`/`__umoddi3`. It has not
-  yet been run inside clever-zkvm.
+  or CSR instructions) and needs only `__udivdi3`/`__umoddi3`. `tools/build_rv32.sh` builds a
+  clever-zkvm guest around it (tests/rv32/guest.c, its own linker script for 3 MB of code,
+  the buffers in zero-initialised memory above 0x10000000). `tools/run_rv32.sh` runs that
+  guest in clever-zkvm's RV32IM executor: the guest runs one transaction plus its state root
+  in about 370,000 cycles, with the native build's gas and state root.
 
 ## 4. Status codes
 
@@ -193,4 +196,4 @@ Every buffer can be sized from the gas limit G so that no host status can occur:
 | ASan/UBSan, both Wasm builds | in the gate (tests/run.sh) |
 | laws | 34 kernel laws over U256 (moved to `proof by simp`; the full prove run is pending) and gas; 7 tested laws (division family); none yet for RLP, MPT, CALL gas |
 | benchmarks | single-frame kernels and transaction-level suites vs revm; see BENCHMARKS.md |
-| RV32IM | builds (see Targets); not yet run in clever-zkvm |
+| RV32IM | runs in clever-zkvm's executor, same results as native (tools/run_rv32.sh) |

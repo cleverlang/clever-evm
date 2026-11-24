@@ -62,6 +62,8 @@ part_build() {
   tools/build_test.sh > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; fail "build (clever c --require-noabort, drivers, oracles)"; }
   tools/build_wasm.sh > "$OUT/wasm.log" 2>&1 || { cat "$OUT/wasm.log"; fail "wasm build"; }
   sed 's/^/   /' "$OUT/wasm.log"
+  tools/build_rv32.sh > "$OUT/rv32.log" 2>&1 || { cat "$OUT/rv32.log"; fail "rv32 build"; }
+  run tools/run_rv32.sh
   echo "   $(grep -c '^export fun' src/api.clv) exports @noabort(strict), proven (--require-noabort); no trap site (C, Wasm)"
 }
 part_diff() {
