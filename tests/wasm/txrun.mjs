@@ -85,29 +85,9 @@ function initEnv() {
   set(8, BigInt("0x" + "55".repeat(32))); set(9, 1n << 40n); set(10, 1n); set(11, 7n); set(12, 1n);
 }
 
-function runLine(line) {
-  const [accs, txs] = line.split("|");
-  ex.clever_evm_table_init(A.at, B(AT_W));
-  ex.clever_evm_table_init(A.st, B(ST_W));
-  ex.clever_evm_table_init(A.tt, B(TT_W));
-  ex.clever_evm_code_init(A.ct, B(CT_W));
-  for (const a of accs.split(";")) {
-    if (!a) continue;
-    const f = a.split(",");
-    wordAt(f[0], A.w1);
-    wordAt(f[1], A.w2);
-    const cl = unhex(f[3], A.buf);
-    if (!ex.clever_evm_account_put(A.at, B(AT_W), A.ct, B(CT_W), A.ca, B(1 << 22), A.ja, B(1 << 17), A.w1, 4n, A.w2, 4n,
-                                   BigInt(f[2]), A.buf, B(cl))) return "host load";
-    if (f[4] !== "-") {
-      for (const kv of f[4].split(".")) {
-        const [k, v] = kv.split(":");
-        wordAt(k, A.w2);
-        wordAt(v, A.w3);
-        ex.clever_evm_storage_put(A.at, B(AT_W), A.st, B(ST_W), A.w1, 4n, A.w2, 4n, A.w3, 4n);
-      }
-    }
-  }
+const ROLLBACK = !!process.env.CLEVER_TX_ROLLBACK;
+
+function runTx(txs, fork) {
   const t = txs.split(",");
   const m = u64(), tw = A.tx / 8;
   for (let i = 0; i < 32; i++) m[tw + i] = 0n;
@@ -120,17 +100,20 @@ function runLine(line) {
   m[tw + 30] = 1n;
   const dl = unhex(t[4], A.cdata);
   u64()[A.jr / 8] = 0n;
-  initEnv();
   canaries();
-  const r = BigInt.asUintN(64, ex.clever_evm_transact(0n, A.tx, 32n, A.cdata, B(dl), A.al, 0n, A.al, 0n, A.env, 256n, A.bh, 1024n,
+  let r = 0n;
+  for (let pass = 0; pass < (ROLLBACK ? 2 : 1); pass++) {
+  if (pass === 1) ex.clever_evm_rollback(A.at, B(AT_W), A.st, B(ST_W), A.tt, B(TT_W), A.jr, B(1 << 20));
+  r = BigInt.asUintN(64, ex.clever_evm_transact(fork, A.tx, 32n, A.cdata, B(dl), A.al, 0n, A.al, 0n, A.env, 256n, A.bh, 1024n,
     A.at, B(AT_W), A.st, B(ST_W), A.tt, B(TT_W), A.ct, B(CT_W), A.ca, B(1 << 22), A.ja, B(1 << 17), A.jr, B(1 << 20),
     A.fs, B(48 * 1030), A.ss, B(1 << 20), A.stk, A.mem, B(1 << 24), A.inb, B(1 << 24), A.rd, B(1 << 24),
     A.logs, B(24 * 4096), A.ldata, B(1 << 20), A.out, 16n));
+  }
   const bad = checkCanaries();
-  if (bad) return `canary ${bad}`;
+  if (bad) return { text: `canary ${bad}`, stop: true };
   const o = u64().subarray(A.out / 8, A.out / 8 + 16);
-  if (r === 64n) return o[1] === 68n ? "unsupported" : `host ${o[1]}`;
-  if (r !== 0n) return `invalid ${r}`;
+  if (r === 64n) return { text: o[1] === 68n ? "unsupported" : `host ${o[1]}`, stop: true };
+  if (r !== 0n) return { text: `invalid ${r}`, stop: false };
   const s = o[1];
   let head;
   if (s <= 1n) {
@@ -152,6 +135,44 @@ function runLine(line) {
   } else {
     head = `halt ${o[2]} - 0`;
   }
+  return { text: head, stop: false };
+}
+
+function runLine(line0) {
+  let fork = 0n;
+  let line = line0;
+  if (line.startsWith("P!")) { fork = 1n; line = line.slice(2); }
+  const parts = line.split("|");
+  const accs = parts[0];
+  ex.clever_evm_table_init(A.at, B(AT_W));
+  ex.clever_evm_table_init(A.st, B(ST_W));
+  ex.clever_evm_table_init(A.tt, B(TT_W));
+  ex.clever_evm_code_init(A.ct, B(CT_W));
+  for (const a of accs.split(";")) {
+    if (!a) continue;
+    const f = a.split(",");
+    wordAt(f[0], A.w1);
+    wordAt(f[1], A.w2);
+    const cl = unhex(f[3], A.buf);
+    if (!ex.clever_evm_account_put(A.at, B(AT_W), A.ct, B(CT_W), A.ca, B(1 << 22), A.ja, B(1 << 17), A.w1, 4n, A.w2, 4n,
+                                   BigInt(f[2]), A.buf, B(cl))) return "host load";
+    if (f[4] !== "-") {
+      for (const kv of f[4].split(".")) {
+        const [k, v] = kv.split(":");
+        wordAt(k, A.w2);
+        wordAt(v, A.w3);
+        ex.clever_evm_storage_put(A.at, B(AT_W), A.st, B(ST_W), A.w1, 4n, A.w2, 4n, A.w3, 4n);
+      }
+    }
+  }
+  const heads = [];
+  initEnv();
+  for (const txs of parts.slice(1)) {
+    const h = runTx(txs, fork);
+    heads.push(h.text);
+    if (h.stop) return heads.join(" ; ");
+  }
+  const head = heads.join(" ; ");
   // the post state
   const q = u64();
   const at = A.at / 8, st = A.st / 8, ct = A.ct / 8;

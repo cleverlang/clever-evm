@@ -167,7 +167,12 @@ fn addr(s: &str) -> Address {
 /// `class gas_used output logs | post` with post the nonempty accounts, sorted:
 /// `addr:balance:nonce:codehash:k=v.k=v`.
 fn run_tx(line: &str) -> String {
-    let (accs, txs) = line.split_once('|').unwrap();
+    // `P!` in front: Prague; more `|`-separated transactions run in order on the same state
+    let (spec, line) = match line.strip_prefix("P!") {
+        Some(rest) => (SpecId::PRAGUE, rest),
+        None => (SpecId::CANCUN, line),
+    };
+    let (accs, txs_all) = line.split_once('|').unwrap();
     let mut db = CacheDB::<EmptyDB>::default();
     for a in accs.split(';').filter(|a| !a.is_empty()) {
         let f: Vec<&str> = a.split(',').collect();
@@ -183,16 +188,20 @@ fn run_tx(line: &str) -> String {
             }
         }
     }
+    let mut c = cfg();
+    c.spec = spec;
+    let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(c).build_mainnet();
+    let mut heads: Vec<String> = vec![];
+    for txs in txs_all.split('|') {
     let t: Vec<&str> = txs.split(',').collect();
     let data = hexd(t[4]);
     let mut txe = tx(&data, t[3].parse().unwrap());
     txe.caller = addr(t[0]);
     txe.kind = if t[1] == "-" { TxKind::Create } else { TxKind::Call(addr(t[1])) };
     txe.value = word(t[2]);
-    let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(cfg()).build_mainnet();
     let r = match evm.transact_commit(txe) {
         Ok(r) => r,
-        Err(e) => return format!("invalid {:?}", e).replace(' ', "_"),
+        Err(e) => { heads.push(format!("invalid {:?}", e).replace(' ', "_")); continue }
     };
     let head = match r {
         ExecutionResult::Success { gas_used, logs, output, .. } => {
@@ -210,6 +219,9 @@ fn run_tx(line: &str) -> String {
         ExecutionResult::Revert { gas_used, output } => format!("revert {} {} 0", gas_used, hexe(&output)),
         ExecutionResult::Halt { gas_used, .. } => format!("halt {} - 0", gas_used),
     };
+    heads.push(head);
+    }
+    let head = heads.join(" ; ");
     let db = &evm.ctx.journaled_state.database;
     let mut post: Vec<String> = vec![];
     let mut keys: Vec<&Address> = db.cache.accounts.keys().collect();

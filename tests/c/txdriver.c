@@ -79,7 +79,70 @@ static int cmp_slot(const void *x, const void *y) {
   return 0;
 }
 
+static int rollback_mode;
+
+// one transaction (`sender,to,value,gas,data`) on the loaded state; prints its head
+static int run_tx(char *txs, uint64_t fork) {
+  char *t[5];
+  int n = 0;
+  for (char *p = txs; n < 5; n++) {
+    t[n] = p;
+    char *c = strchr(p, ',');
+    if (!c) { n++; break; }
+    *c = 0;
+    p = c + 1;
+  }
+  memset(txw, 0, sizeof txw);
+  txw[0] = 0;
+  txw[1] = strtoull(t[3], NULL, 10);
+  txw[2] = strcmp(t[1], "-") == 0;
+  word(t[0], strlen(t[0]), txw + 4);
+  if (!txw[2]) word(t[1], strlen(t[1]), txw + 8);
+  word(t[2], strlen(t[2]), txw + 12);
+  txw[16] = 10;              // gas price
+  txw[30] = 1;               // the oracle disables the nonce check
+  size_t dl = unhex(t[4], strlen(t[4]), cdata);
+  uint64_t r = 0;
+  for (int pass = 0; pass < (rollback_mode ? 2 : 1); pass++) {
+    if (pass == 1) clever_evm_rollback(at, AT_W, st, ST_W, tt, TT_W, jr, JR_W);
+    r = clever_evm_transact(fork, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, AT_W, st, ST_W, tt, TT_W,
+                            ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W, stk, mem, MEM_B,
+                            inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
+  }
+  if (r == 64) {
+    if (out[1] == 68) printf("unsupported"); else printf("host %llu", (unsigned long long)out[1]);
+    return 1;
+  }
+  if (r != 0) { printf("invalid %llu", (unsigned long long)r); return 0; }
+  uint64_t s = out[1];
+  if (s <= 1) {
+    printf("ok %llu ", (unsigned long long)out[2]);
+    puthex(rd, out[4]);
+    printf(" %llu", (unsigned long long)out[5]);
+    for (uint64_t i = 0; i < out[5]; i++) {
+      const uint64_t *l = logs + 24 * i;
+      printf(" ");
+      if (l[1] == 0) printf("-");
+      for (uint64_t k = 0; k < l[1]; k++) {
+        if (k) printf(".");
+        for (int q = 3; q >= 0; q--) printf("%016llx", (unsigned long long)l[4 + 4 * k + q]);
+      }
+      printf("/");
+      puthex(ldata + l[2], l[3]);
+    }
+  } else if (s == 2) {
+    printf("revert %llu ", (unsigned long long)out[2]);
+    puthex(rd, out[4]);
+    printf(" 0");
+  } else {
+    printf("halt %llu - 0", (unsigned long long)out[2]);
+  }
+  return 0;
+}
+
 static void run_line(char *line) {
+  uint64_t fork = 0;
+  if (line[0] == 'P' && line[1] == '!') { fork = 1; line += 2; }
   char *bar = strchr(line, '|');
   if (!bar) return;
   *bar = 0;
@@ -121,57 +184,15 @@ static void run_line(char *line) {
       }
     }
   }
-  // the transaction
-  char *t[5];
-  int n = 0;
-  for (char *p = txs; n < 5; n++) {
-    t[n] = p;
-    char *c = strchr(p, ',');
-    if (!c) { n++; break; }
-    *c = 0;
-    p = c + 1;
-  }
-  memset(txw, 0, sizeof txw);
-  txw[0] = 0;
-  txw[1] = strtoull(t[3], NULL, 10);
-  txw[2] = strcmp(t[1], "-") == 0;
-  word(t[0], strlen(t[0]), txw + 4);
-  if (!txw[2]) word(t[1], strlen(t[1]), txw + 8);
-  word(t[2], strlen(t[2]), txw + 12);
-  txw[16] = 10;              // gas price
-  txw[30] = 1;               // the oracle disables the nonce check
-  size_t dl = unhex(t[4], strlen(t[4]), cdata);
-  jr[0] = 0;
-  uint64_t r = clever_evm_transact(0, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, AT_W, st, ST_W, tt, TT_W,
-                                   ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W, stk, mem, MEM_B,
-                                   inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
-  if (r == 64) {
-    if (out[1] == 68) printf("unsupported\n"); else printf("host %llu\n", (unsigned long long)out[1]);
-    return;
-  }
-  if (r != 0) { printf("invalid %llu\n", (unsigned long long)r); return; }
-  uint64_t s = out[1];
-  if (s <= 1) {
-    printf("ok %llu ", (unsigned long long)out[2]);
-    puthex(rd, out[4]);
-    printf(" %llu", (unsigned long long)out[5]);
-    for (uint64_t i = 0; i < out[5]; i++) {
-      const uint64_t *l = logs + 24 * i;
-      printf(" ");
-      if (l[1] == 0) printf("-");
-      for (uint64_t k = 0; k < l[1]; k++) {
-        if (k) printf(".");
-        for (int q = 3; q >= 0; q--) printf("%016llx", (unsigned long long)l[4 + 4 * k + q]);
-      }
-      printf("/");
-      puthex(ldata + l[2], l[3]);
-    }
-  } else if (s == 2) {
-    printf("revert %llu ", (unsigned long long)out[2]);
-    puthex(rd, out[4]);
-    printf(" 0");
-  } else {
-    printf("halt %llu - 0", (unsigned long long)out[2]);
+  // the transactions, in order, on the same state
+  int first = 1;
+  for (char *tx = txs; tx;) {
+    char *nb = strchr(tx, '|');
+    if (nb) *nb = 0;
+    if (!first) printf(" ; ");
+    first = 0;
+    if (run_tx(tx, fork)) { printf("\n"); return; }
+    tx = nb ? nb + 1 : NULL;
   }
   printf(" |");
   // post state: existing nonempty accounts, sorted
@@ -227,6 +248,7 @@ int main(void) {
   logs = malloc(LOG_W * 8); ca = malloc(CA_B); mem = malloc(MEM_B); inb = malloc(INB_B); rd = malloc(RD_B);
   ldata = malloc(LD_B); buf = malloc(1 << 22); cdata = malloc(1 << 22);
   init_env();
+  rollback_mode = getenv("CLEVER_TX_ROLLBACK") != NULL;
   static char line[1 << 23];
   while (fgets(line, sizeof line, stdin)) run_line(line);
   return 0;

@@ -120,7 +120,8 @@ def main():
         if f[0] == "host":
             ok = False
         elif exc:
-            ok = f[0] != "0"
+            # rejected, and the state untouched: the fixture's root is the prestate's
+            ok = f[0] != "0" and "0x" + f[1] == root
         else:
             ok = f[0] == "0" and "0x" + f[1] == root and "0x" + f[2] == logs
         if ok:

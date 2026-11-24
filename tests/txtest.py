@@ -20,11 +20,15 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import difftest as dt  # noqa: E402
+import blsgen  # noqa: E402
+
+PRAGUE = False     # set by --fork prague: the EIP-2537 precompiles join the targets
 
 REVM = os.path.join(ROOT, "ref", "revm", "target", "release", "revmref")
 OURS = os.path.join(ROOT, "out", "test", "txdriver")
 
 SENDER = "20" * 20
+MULTI = 1          # set by --multi N: up to N transactions in a row on the same state
 CONTRACTS = ["a1" * 20, "b2" * 20, "c3" * 20, "d4" * 20]
 ABSENT = ["e5" * 20, "f6" * 20]
 
@@ -157,6 +161,8 @@ def enc_g1(pt):
 
 def precompile_input(r, a):
     w = lambda v: v.to_bytes(32, "big")
+    if a >= 0x0b:
+        return blsgen.bls_input(r, a)
     k = r.random()
     if k < 0.25:
         return bytes(r.getrandbits(8) for _ in range(r.choice([0, 1, 31, 32, 64, 96, 128, 160, 192, 213, r.randint(0, 300)])))
@@ -205,8 +211,12 @@ def precompile_input(r, a):
     return bytes(r.getrandbits(8) for _ in range(r.choice([0, 32, 64, 100])))
 
 
+def precompile_addrs():
+    return list(range(1, 11)) + (list(range(0x0b, 0x12)) * 2 if PRAGUE else [])
+
+
 def precompile_snippet(r):
-    a = r.choice([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    a = r.choice(precompile_addrs())
     data = precompile_input(r, a)
     out = []
     for i in range(0, len(data), 32):
@@ -216,7 +226,7 @@ def precompile_snippet(r):
                 out += push(b) + push(0x200 + i + j) + [0x53]
         else:
             out += push(int.from_bytes(chunk, "big")) + push(0x200 + i) + [0x52]
-    ret_len = r.choice([0, 32, 64])
+    ret_len = r.choice([0, 32, 64, 128, 256])
     out += push(ret_len) + push(0x100) + push(len(data)) + push(0x200)
     op = r.choice([0xFA, 0xF1])
     if op == 0xF1:
@@ -287,7 +297,7 @@ def gen_case(r):
     gas = r.choice([21000, 60000, 300000, 3000000, r.randint(21000, 200000)])
     if r.random() < 0.2:
         # a precompile called directly: its output and gas are the transaction's
-        a = r.choice([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        a = r.choice(precompile_addrs())
         data = precompile_input(r, a)
         to = f"{a:040x}"
         gas = r.choice([21000 + 16 * len(data) + 3000, 60000, 200000, 1000000])
@@ -297,7 +307,13 @@ def gen_case(r):
     else:
         to = r.choice(CONTRACTS + [ABSENT[0], "00" * 19 + "04"])
     value = r.choice([0, 0, 1, 10 ** 18])
-    return ";".join(accs) + f"|{SENDER},{to},{value:x},{gas},{data.hex() or '-'}"
+    line = ";".join(accs) + f"|{SENDER},{to},{value:x},{gas},{data.hex() or '-'}"
+    for _ in range(MULTI - 1 if MULTI > 1 else 0):
+        if r.random() < 0.6:
+            to2 = r.choice(CONTRACTS + [ABSENT[0]])
+            d2 = bytes(r.getrandbits(8) for _ in range(r.choice([0, 4, 36])))
+            line += f"|{SENDER},{to2},{r.choice([0, 1]):x},{r.choice([60000, 300000, 3000000])},{d2.hex() or '-'}"
+    return ("P!" if PRAGUE else "") + line
 
 
 def norm(line, case):
@@ -307,7 +323,9 @@ def norm(line, case):
     # a successful creation: revm reports the deployed code as the output (not consensus
     # data; the post-state's code hash covers it)
     f = line.split(" ")
-    if case.split("|")[1].split(",")[1] == "-" and f[0] == "ok":
+    body = case[2:] if case.startswith("P!") else case
+    txs = body.split("|")[1:]
+    if len(txs) == 1 and txs[0].split(",")[1] == "-" and f[0] == "ok":
         f[2] = "-"
     return " ".join(f)
 
@@ -318,7 +336,12 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep")
     ap.add_argument("--driver", default=OURS, help="the C driver, or a .wasm module (run by tests/wasm/txrun.mjs)")
+    ap.add_argument("--fork", default="cancun", choices=["cancun", "prague"])
+    ap.add_argument("--multi", type=int, default=1)
     a = ap.parse_args()
+    global PRAGUE, MULTI
+    PRAGUE = a.fork == "prague"
+    MULTI = a.multi
     r = random.Random(a.seed)
     cases = [gen_case(r) for _ in range(a.n)]
     text = "\n".join(cases) + "\n"
@@ -337,7 +360,7 @@ def main():
             bad.append((c, x, y))
         cl = norm(y, c).split()[0]
         classes[cl] = classes.get(cl, 0) + 1
-    print(f"txtest {os.path.basename(a.driver)} seed {a.seed}: {a.n} transactions, {len(bad)} disagreements, {skipped} unsupported, "
+    print(f"txtest {os.path.basename(a.driver)} {a.fork}{' x' + str(a.multi) if a.multi > 1 else ''} seed {a.seed}: {a.n} transactions, {len(bad)} disagreements, {skipped} unsupported, "
           + ", ".join(f"{k} {v}" for k, v in sorted(classes.items())))
     if a.keep and bad:
         with open(a.keep, "w") as f:

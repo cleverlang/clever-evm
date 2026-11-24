@@ -67,15 +67,20 @@ part_build() {
   echo "   $(grep -c '^export fun' src/api.clv) exports @noabort(strict), proven (--require-noabort); no trap site (C, Wasm)"
 }
 part_diff() {
-  if [[ $full == 1 ]]; then seeds="1 2 3"; nd=50000; nt=20000; nr=50000; else seeds=1; nd=20000; nt=5000; nr=20000; fi
+  if [[ $full == 1 ]]; then seeds="1 2 3"; nd=50000; nt=20000; np=10000; nr=50000; else seeds=1; nd=20000; nt=5000; np=3000; nr=20000; fi
   for seed in $seeds; do
     for v in "" -san; do
       run python3 -I tests/difftest.py --n $nd --seed $seed --driver out/test/driver$v
       run python3 -I tests/txtest.py --n $nt --seed $seed --driver out/test/txdriver$v
+      run python3 -I tests/txtest.py --n $np --seed $seed --fork prague --driver out/test/txdriver$v
       run python3 -I tests/trietest.py --n $nr --seed $seed --driver out/test/trie$v
     done
+    # several transactions on one state; each transaction run, rolled back and run again
+    run python3 -I tests/txtest.py --n $np --seed $seed --multi 3 --driver out/test/txdriver
+    CLEVER_TX_ROLLBACK=1 run python3 -I tests/txtest.py --n $np --seed $seed --fork prague --multi 2 --driver out/test/txdriver-san
     for w in out/wasm/clever_evm.wasm out/wasm/clever_evm.direct.wasm; do
       run python3 -I tests/txtest.py --n $nt --seed $seed --driver $w
+      run python3 -I tests/txtest.py --n $np --seed $seed --fork prague --multi 2 --driver $w
     done
   done
 }

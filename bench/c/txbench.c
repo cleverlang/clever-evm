@@ -34,7 +34,7 @@ static void word(const char *s, size_t n, uint64_t w[4]) {
     w[0] = (w[0] << 4) | d;
   }
 }
-static void putword(const uint64_t w[4]) {
+static __attribute__((unused)) void putword(const uint64_t w[4]) {
   int started = 0;
   for (int l = 3; l >= 0; l--) {
     if (!started) {
@@ -44,7 +44,7 @@ static void putword(const uint64_t w[4]) {
     } else printf("%016llx", (unsigned long long)w[l]);
   }
 }
-static void puthex(const uint8_t *b, uint64_t n) {
+static __attribute__((unused)) void puthex(const uint8_t *b, uint64_t n) {
   if (n == 0) { printf("-"); return; }
   for (uint64_t i = 0; i < n; i++) printf("%02x", b[i]);
 }
@@ -69,12 +69,12 @@ static void init_env(void) {
 }
 
 typedef struct { uint64_t a[4]; const uint64_t *e; } Ent;
-static int cmp_addr(const void *x, const void *y) {
+static __attribute__((unused)) int cmp_addr(const void *x, const void *y) {
   const Ent *a = x, *b = y;
   for (int l = 3; l >= 0; l--) if (a->a[l] != b->a[l]) return a->a[l] < b->a[l] ? -1 : 1;
   return 0;
 }
-static int cmp_slot(const void *x, const void *y) {
+static __attribute__((unused)) int cmp_slot(const void *x, const void *y) {
   const uint64_t *a = *(const uint64_t *const *)x, *b = *(const uint64_t *const *)y;
   for (int l = 5; l >= 2; l--) if (a[l] != b[l]) return a[l] < b[l] ? -1 : 1;
   return 0;

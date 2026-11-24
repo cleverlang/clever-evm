@@ -1575,62 +1575,7 @@ module MontField(N: U32, M: Array<U64, N>) {
   }
 }
 
-// ---------------------------------------------------------------------------------------
-// Test instances, one per shape: N = 4 (secp256k1, P-256, 2^255 - 19, P-224, Pasta's p and
-// BLS12-381's r), 6 (P-384 and BLS12-381's p), 7 (Ed448's p), 8 (2^512 - 569) and 9 (P-521).
-// The exports take and return plain integers (tests/models/crypto/montfield_ref.py).
-
-instance TK256 = MontField(4, [0xFFFFFFFEFFFFFC2F, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0xFFFFFFFFFFFFFFFF])
-instance TP256 = MontField(4, [0xFFFFFFFFFFFFFFFF, 0x00000000FFFFFFFF, 0x0000000000000000,
-  0xFFFFFFFF00000001])
-instance TF25519 = MontField(4, [0xFFFFFFFFFFFFFFED, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0x7FFFFFFFFFFFFFFF])
-instance TP224 = MontField(4, [0x0000000000000001, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFF,
-  0x00000000FFFFFFFF])
-instance TPastaP = MontField(4, [0x992D30ED00000001, 0x224698FC094CF91B, 0x0000000000000000,
-  0x4000000000000000])
-instance TBlsR = MontField(4, [0xFFFFFFFF00000001, 0x53BDA402FFFE5BFE, 0x3339D80809A1D805,
-  0x73EDA753299D7D48])
-instance TP384 = MontField(6, [0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFE,
-  0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF])
-instance TBlsP = MontField(6, [0xB9FEFFFFFFFFAAAB, 0x1EABFFFEB153FFFF, 0x6730D2A0F6B0F624,
-  0x64774B84F38512BF, 0x4B1BA7B6434BACD7, 0x1A0111EA397FE69A])
-instance TEd448P = MontField(7, [0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0xFFFFFFFEFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF])
-instance TG512 = MontField(8, [0xFFFFFFFFFFFFFDC7, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0xFFFFFFFFFFFFFFFF])
-instance TP521 = MontField(9, [0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
-  0xFFFFFFFFFFFFFFFF, 0x00000000000001FF])
-
-export fun k256_op(op: U32, a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> =
-  TK256.testOp(op, a, b)
-export fun p256_op(op: U32, a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> =
-  TP256.testOp(op, a, b)
-export fun f25519_op(op: U32, a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> =
-  TF25519.testOp(op, a, b)
-export fun p224_op(op: U32, a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> =
-  TP224.testOp(op, a, b)
-export fun pastap_op(op: U32, a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> =
-  TPastaP.testOp(op, a, b)
-export fun blsr_op(op: U32, a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> =
-  TBlsR.testOp(op, a, b)
-export fun p384_op(op: U32, a: Array<U64, 6>, b: Array<U64, 6>): Array<U64, 6> =
-  TP384.testOp(op, a, b)
-export fun blsp_op(op: U32, a: Array<U64, 6>, b: Array<U64, 6>): Array<U64, 6> =
-  TBlsP.testOp(op, a, b)
-export fun ed448p_op(op: U32, a: Array<U64, 7>, b: Array<U64, 7>): Array<U64, 7> =
-  TEd448P.testOp(op, a, b)
-export fun g512_op(op: U32, a: Array<U64, 8>, b: Array<U64, 8>): Array<U64, 8> =
-  TG512.testOp(op, a, b)
-export fun p521_op(op: U32, a: Array<U64, 9>, b: Array<U64, 9>): Array<U64, 9> =
-  TP521.testOp(op, a, b)
-
-// Constants the compiler derives, for the model: [BITS, L, BATCHES, S] of two instances.
-export fun p384_shape(): Array<U32, 4> = [TP384.BITS, TP384.L, TP384.BATCHES, TP384.S]
-export fun p224_shape(): Array<U32, 4> = [TP224.BITS, TP224.L, TP224.BATCHES, TP224.S]
+// (clever-evm: the library's test instances and their exports are left out)
 
 // ---- laws ----------------------------------------------------------------------------
 
