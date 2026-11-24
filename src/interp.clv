@@ -102,11 +102,6 @@ fun envWord(env: &Slice<U64>, i: U64): U256 {
 
 // ---- memory ----
 
-inline fun words(n: U64): U64 = (n >> 5) +% (if ((n & 31u64) != 0u64) { 1u64 } else { 0u64 })
-
-// memory gas of `w` words: 3w + w^2 / 512 (w < 2^28, so w^2 fits)
-inline fun memGas(w: U64): U64 = (w *% 3u64) +% ((w *% w) >> 9)
-
 // grows memory to cover [off, off + len): (status, gas left, msize). len = 0 never grows.
 fun memExpand(mem: &mut Slice<U8>, msize: U64, gas: U64, off: U256, len: U256): (U64, U64, U64) {
   if (isZero(len)) { return (0u64, gas, msize) }

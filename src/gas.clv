@@ -1,0 +1,10 @@
+package evm
+
+// Memory gas (Yellow Paper Appendix H, execution-specs gas.py): the pure functions the
+// interpreter charges with and src/laws.clv states laws about.
+
+inline fun words(n: U64): U64 = (n >> 5) +% (if ((n & 31u64) != 0u64) { 1u64 } else { 0u64 })
+
+// memory gas of `w` words: 3w + w^2 / 512 (w < 2^28, so w^2 fits)
+inline fun memGas(w: U64): U64 = (w *% 3u64) +% ((w *% w) >> 9)
+

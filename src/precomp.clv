@@ -5,8 +5,8 @@ package evm
 // length): PC_OK; PC_FAIL (an exceptional halt: all the call's gas is consumed); or
 // PC_UNSUPPORTED (not implemented here: the transaction stops with ST_UNSUPPORTED).
 //   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x05 modexp
-//   0x06 ecadd   0x07 ecmul   0x08 ecpairing (alt_bn128)   0x09 blake2f
-// The others (KZG point evaluation, BLS12-381) are
+//   0x06 ecadd   0x07 ecmul   0x08 ecpairing (alt_bn128)   0x09 blake2f   0x0a KZG point evaluation
+// The BLS12-381 precompiles of EIP-2537 (0x0b .. 0x11, Prague) are
 // PC_UNSUPPORTED for now.
 
 const PC_OK: U64 = 0u64
@@ -472,6 +472,23 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
       out.sub(0u64, 32u64).fill(0u8)
       out[31] = r.truncU8()
       (PC_OK, c, 32u64)
+    }
+    10u64 -> {
+      // EIP-4844 point evaluation: versioned hash, z, y, commitment, proof
+      if (n != 192u64 || gas < 50000u64 || out.len < 64u64) { return (PC_FAIL, gas, 0u64) }
+      var h: Array<U8, 32> = [0u8; 32]
+      sha256Of(src.sub(96u64, 48u64), 48u64, h)
+      h[0] = 0x01u8
+      for (i in 0u64 until 32u64) { if (h[i] != src[i]) { return (PC_FAIL, gas, 0u64) } }
+      val (ok, good) = kzgVerify(src)
+      if (!ok || !good) { return (PC_FAIL, gas, 0u64) }
+      out.sub(0u64, 64u64).fill(0u8)
+      out[30] = 0x10u8                       // FIELD_ELEMENTS_PER_BLOB = 4096
+      out.storeBe64(32u64, 0x73eda753299d7d48u64)
+      out.storeBe64(40u64, 0x3339d80809a1d805u64)
+      out.storeBe64(48u64, 0x53bda402fffe5bfeu64)
+      out.storeBe64(56u64, 0xffffffff00000001u64)
+      (PC_OK, 50000u64, 64u64)
     }
     9u64 -> {
       if (n != 213u64) { return (PC_FAIL, gas, 0u64) }

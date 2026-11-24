@@ -1,0 +1,146 @@
+package evm
+
+// EIP-4844 point evaluation (precompile 0x0a): KZG over BLS12-381 with the Ethereum
+// ceremony's [tau]_2 (c-kzg 2.1.8 trusted_setup.txt, the second G2 point).
+
+const KZG_TAU_G2: Array<U8, 96> = [
+  0xb5, 0xbf, 0xd7, 0xdd, 0x8c, 0xde, 0xb1, 0x28, 0x84, 0x3b, 0xc2, 0x87, 0x23, 0x0a, 0xf3, 0x89,
+  0x26, 0x18, 0x70, 0x75, 0xcb, 0xfb, 0xef, 0xa8, 0x10, 0x09, 0xa2, 0xce, 0x61, 0x5a, 0xc5, 0x3d,
+  0x29, 0x14, 0xe5, 0x87, 0x0c, 0xb4, 0x52, 0xd2, 0xaf, 0xaa, 0xab, 0x24, 0xf3, 0x49, 0x9f, 0x72,
+  0x18, 0x5c, 0xbf, 0xee, 0x53, 0x49, 0x27, 0x14, 0x73, 0x44, 0x29, 0xb7, 0xb3, 0x86, 0x08, 0xe2,
+  0x39, 0x26, 0xc9, 0x11, 0xcc, 0xec, 0xea, 0xc9, 0xa3, 0x68, 0x51, 0x47, 0x7b, 0xa4, 0xc6, 0x0b,
+  0x08, 0x70, 0x41, 0xde, 0x62, 0x10, 0x00, 0xed, 0xc9, 0x8e, 0xda, 0xda, 0x20, 0xc1, 0xde, 0xf2]
+
+// a field element of Fp from 48 big-endian bytes at b[o ..] with the top three bits masked
+// off when `flags`; canonical or not ok
+fun blsFpAt(b: &Slice<U8>, o: U64, flags: Bool): Bls12Fp.Checked {
+  var x: Array<U8, 48> = [0u8; 48]
+  for (i in 0u64 until 48u64) {
+    val q = o +% i
+    x[i] = if (q < b.len) { b[q] } else { 0u8 }
+  }
+  if (flags) { x[0] = x[0] & 0x1Fu8 }
+  Bls12Fp.fromBytes(x)
+}
+
+// a > b as plain integers (both in Montgomery form)
+fun blsFpGreater(a: Array<U64, 6>, b: Array<U64, 6>): Bool {
+  val x = Bls12Fp.fromMont(a)
+  val y = Bls12Fp.fromMont(b)
+  for (t in 0u64 until 6u64) {
+    val i = 5u64 - t
+    if (x[i] != y[i]) { return x[i] > y[i] }
+  }
+  false
+}
+
+// a compressed G1 point (Zcash format, 48 bytes at b[o ..]): flags 0x80 compressed, 0x40
+// infinity, 0x20 the larger y; on the curve and in the order-r subgroup, or not ok
+fun blsG1Decompress(b: &Slice<U8>, o: U64): (Bool, Bls12G1.Point) {
+  if (o > b.len || b.len - o < 48u64) { return (false, Bls12G1.IDENTITY) }
+  val f = b[o]
+  if ((f & 0x80u8) == 0u8) { return (false, Bls12G1.IDENTITY) }
+  if ((f & 0x40u8) != 0u8) {
+    // the identity: no sign bit, every other bit zero
+    if ((f & 0x3Fu8) != 0u8) { return (false, Bls12G1.IDENTITY) }
+    for (i in 1u64 until 48u64) { if (b[o + i] != 0u8) { return (false, Bls12G1.IDENTITY) } }
+    return (true, Bls12G1.IDENTITY)
+  }
+  val x = blsFpAt(b, o, true)
+  if (!x.ok) { return (false, Bls12G1.IDENTITY) }
+  val rhs = Bls12Fp.add(Bls12Fp.mul(Bls12Fp.sq(x.v), x.v), Bls12G1.BM)
+  val r = Bls12Fp.sqrt(rhs)
+  if (!r.ok) { return (false, Bls12G1.IDENTITY) }
+  val ny = Bls12Fp.neg(r.v)
+  val larger = (f & 0x20u8) != 0u8
+  val y = if (blsFpGreater(r.v, ny) == larger) { r.v } else { ny }
+  val p = Bls12G1.fromAffine(x.v, y)
+  if (!Bls12G1.isIdentity(Bls12G1.mulPlain(p, Bls12Fr.M))) { return (false, Bls12G1.IDENTITY) }
+  (true, p)
+}
+
+// a compressed G2 point (96 bytes: x.c1 with the flags, then x.c0); the larger y compares
+// c1 first, then c0; on the twist and in the subgroup, or not ok
+fun blsG2Decompress(b: &Slice<U8>, o: U64): (Bool, Bls12G2.Point) {
+  if (o > b.len || b.len - o < 96u64) { return (false, Bls12G2.IDENTITY) }
+  val f = b[o]
+  if ((f & 0x80u8) == 0u8) { return (false, Bls12G2.IDENTITY) }
+  if ((f & 0x40u8) != 0u8) {
+    if ((f & 0x3Fu8) != 0u8) { return (false, Bls12G2.IDENTITY) }
+    for (i in 1u64 until 96u64) { if (b[o + i] != 0u8) { return (false, Bls12G2.IDENTITY) } }
+    return (true, Bls12G2.IDENTITY)
+  }
+  val x1 = blsFpAt(b, o, true)
+  val x0 = blsFpAt(b, o +% 48u64, false)
+  if (!x1.ok || !x0.ok) { return (false, Bls12G2.IDENTITY) }
+  val x = Bls12Fp2.join(x0.v, x1.v)
+  val rhs = Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.sq(x), x), Bls12G2.BM)
+  val r = Bls12Fp2.sqrt(rhs)
+  if (!r.ok) { return (false, Bls12G2.IDENTITY) }
+  val ny = Bls12Fp2.neg(r.v)
+  val c1 = Bls12Fp2.c1(r.v)
+  val n1 = Bls12Fp2.c1(ny)
+  val rGreater = if (Bls12Fp.eq(c1, n1)) { blsFpGreater(Bls12Fp2.c0(r.v), Bls12Fp2.c0(ny)) } else { blsFpGreater(c1, n1) }
+  val larger = (f & 0x20u8) != 0u8
+  val y = if (rGreater == larger) { r.v } else { ny }
+  val q = Bls12G2.fromAffine(x, y)
+  if (!Bls12G2.isIdentity(Bls12G2.mulPlain(q, Bls12Fr.M))) { return (false, Bls12G2.IDENTITY) }
+  (true, q)
+}
+
+// 32 big-endian bytes at b[o ..] as a scalar below r, or not ok
+fun blsFrAt(b: &Slice<U8>, o: U64): (Bool, Array<U64, 4>) {
+  var x: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    val q = o +% i
+    x[i] = if (q < b.len) { b[q] } else { 0u8 }
+  }
+  val c = Bls12Fr.fromBytes(x)
+  (c.ok, Bls12Fr.fromMont(c.v))
+}
+
+// (r - k) mod r for k < r
+fun blsNegScalar(k: Array<U64, 4>): Array<U64, 4> {
+  var z = true
+  for (i in 0u64 until 4u64) { if (k[i] != 0u64) { z = false } }
+  var d: Array<U64, 4> = [0u64; 4]
+  if (z) { return d }
+  var bo = false
+  for (i in 0u64 until 4u64) {
+    val (v, o) = subBorrow(Bls12Fr.M[i], k[i], bo)
+    d[i] = v
+    bo = o
+  }
+  d
+}
+
+// the pairing-product check of verify_kzg_proof_impl: e(C - [y] G1, -G2) e(pi, [tau - z] G2)
+// == 1; `ok` false for an invalid encoding
+fun kzgVerify(src: &Slice<U8>): (Bool, Bool) {
+  if (src.len < 192u64) { return (false, false) }
+  val (oz, z) = blsFrAt(src, 32u64)
+  val (oy, y) = blsFrAt(src, 64u64)
+  val (oc, c) = blsG1Decompress(src, 96u64)
+  val (op, pi) = blsG1Decompress(src, 144u64)
+  if (!oz || !oy || !oc || !op) { return (false, false) }
+  var tb: Array<U8, 96> = [0u8; 96]
+  for (i in 0u64 until 96u64) { tb[i] = KZG_TAU_G2[i] }
+  val (ot, tau) = blsG2Decompress(tb, 0u64)
+  if (!ot) { return (false, false) }
+  val pMinusY = Bls12G1.add(c, Bls12G1.mulPlain(Bls12G1.G, blsNegScalar(y)))
+  val xMinusZ = Bls12G2.add(tau, Bls12G2.mulPlain(Bls12G2.G, blsNegScalar(z)))
+  val g2n = Bls12G2.Point(Bls12G2.G.x, Bls12Fp2.neg(Bls12G2.G.y), Bls12G2.G.z)
+  val a = blsMillerAffine(pMinusY, g2n)
+  val b = blsMillerAffine(pi, xMinusZ)
+  val e = blsFinalExp(Bls12Fp12.mul(a, b))
+  (true, Bls12Fp12.eq(e, Bls12Fp12.ONE))
+}
+
+// the Miller loop of (P, Q), one when either is the identity
+fun blsMillerAffine(p: Bls12G1.Point, q: Bls12G2.Point): Array<U64, 72> {
+  val a = Bls12G1.toAffine(p)
+  val b = Bls12G2.toAffine(q)
+  if (!a.ok || !b.ok) { return Bls12Fp12.ONE }
+  blsMillerLoop(a.p.x, a.p.y, b.p.x, b.p.y)
+}
+
