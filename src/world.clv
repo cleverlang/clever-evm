@@ -522,7 +522,10 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
         var outN = 0u64
         if (pre) {
           if (io > inb.len || inb.len - io < il) { return ST_HOST_WS }
-          val (pst, pcost, pout) = runPrecompile(to.w0, cx[CX_FORK], inb.sub(io, il), il, childGas, rd)
+          val sst = cx[CX_SSTOP]
+          if (sst > ss.len) { return ST_HOST_WS }
+          val (pst, pcost, pout) = runPrecompile(to.w0, cx[CX_FORK], inb.sub(io, il), il, childGas, rd,
+                                                 ss.sub(sst, ss.len - sst))
           if (pst == PC_UNSUPPORTED) { return ST_UNSUPPORTED }
           if (pst == PC_FAIL || pcost > childGas) {
             good = false
@@ -1071,7 +1074,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
     if (!enterEffects(at, FK_CALL, sb, tb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
     if (!noPre && isPrecompile(to, cx[CX_NPRE])) {
       // a precompile at the top level
-      val (pst, pcost, pout) = runPrecompile(to.w0, fork, cdata, cdata.len, gas, rd)
+      val (pst, pcost, pout) = runPrecompile(to.w0, fork, cdata, cdata.len, gas, rd, ss)
       if (pst == PC_UNSUPPORTED) { out[0] = TX_HOST; out[1] = ST_UNSUPPORTED; return TX_HOST }
       if (pst == PC_FAIL || pcost > gas) {
         jRevert(st, tt, at, jr, fw(fs, 0u64, FR_JMARK))

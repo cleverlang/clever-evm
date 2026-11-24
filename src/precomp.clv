@@ -4,8 +4,8 @@ package evm
 // data src[0 .. n), the output written to out. Each returns (status, gas used, output
 // length): PC_OK; PC_FAIL (an exceptional halt: all the call's gas is consumed); or
 // PC_UNSUPPORTED (not implemented here: the transaction stops with ST_UNSUPPORTED).
-//   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x09 blake2f
-// The others (modexp, the alt_bn128 group, KZG point evaluation, BLS12-381) are
+//   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x05 modexp   0x09 blake2f
+// The others (the alt_bn128 group, KZG point evaluation, BLS12-381) are
 // PC_UNSUPPORTED for now.
 
 const PC_OK: U64 = 0u64
@@ -340,7 +340,8 @@ fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
 // ---- dispatch ----
 
 // precompile `addr` on src[0 .. n) with `gas`; the output goes to out
-fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>): (U64, U64, U64) {
+fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>,
+                  ws: &mut Slice<U64>): (U64, U64, U64) {
   if (n > src.len) { return (PC_FAIL, gas, 0u64) }
   val w = words(n)
   when (addr) {
@@ -367,6 +368,7 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
       if (n > 0u64) { out.sub(0u64, n).copyFrom(src.sub(0u64, n)) }
       (PC_OK, c, n)
     }
+    5u64 -> modexp(src, n, gas, out, ws)
     9u64 -> {
       if (n != 213u64) { return (PC_FAIL, gas, 0u64) }
       val rounds = (src[0].toU64() << 24) | (src[1].toU64() << 16) | (src[2].toU64() << 8) | src[3].toU64()
@@ -377,4 +379,252 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
     }
     else -> (PC_UNSUPPORTED, 0u64, 0u64)
   }
+}
+
+// ---- 0x05 modexp (EIP-198, gas EIP-2565) ----
+//
+// Arbitrary-length integers as little-endian 64-bit limbs in a scratch slice `ws`. The work
+// is quadratic in the modulus length per exponent bit, which the gas formula bounds (about
+// a dozen limb operations per unit of gas).
+
+// the big-endian bytes src[o .. o + n) (zero beyond the input) as limbs into w[at .. at + l)
+fun bnLoad(src: &Slice<U8>, n: U64, o: U64, len: U64, w: &mut Slice<U64>, at: U64, l: U64) {
+  for (i in 0u64 until l) { wrw(w, at +% i, 0u64) }
+  for (k in 0u64 until len) {
+    // byte k from the end is bits 8k .. 8k + 8
+    val bi = o +% len -% 1u64 -% k
+    val b = if (bi >= o && bi < n) { inByte(src, n, bi) } else { 0u8 }
+    if (b != 0u8) {
+      val li = at +% (k >> 3)
+      wrw(w, li, rdw(w, li) | (b.toU64() << ((k & 7u64) << 3)))
+    }
+    if ((k >> 3) >= l) { break }
+  }
+}
+
+// the number of significant limbs of w[at .. at + l)
+fun bnLen(w: &Slice<U64>, at: U64, l: U64): U64 {
+  var n = l
+  for (t in 0u64 until l) {
+    if (n == 0u64 || rdw(w, at +% n -% 1u64) != 0u64) { break }
+    n = n -% 1u64
+  }
+  n
+}
+
+// w[o .. o + an + bn) = w[a .. a + an) * w[b .. b + bn)
+fun bnMul(w: &mut Slice<U64>, a: U64, an: U64, b: U64, bn: U64, o: U64) {
+  for (i in 0u64 until an +% bn) { wrw(w, o +% i, 0u64) }
+  for (i in 0u64 until an) {
+    val ai = rdw(w, a +% i)
+    var carry = 0u64
+    if (ai != 0u64) {
+      for (j in 0u64 until bn) {
+        val k = o +% i +% j
+        val p = mulWide(ai, rdw(w, b +% j)) +% rdw(w, k).toU128() +% carry.toU128()
+        wrw(w, k, lo64(p))
+        carry = hi64(p)
+      }
+    }
+    wrw(w, o +% i +% bn, carry)
+  }
+}
+
+// w[u .. u + un) mod w[v .. v + vn) (vn >= 1, the top limb of v nonzero, un >= vn), left in
+// w[u .. u + vn); w[u + un] must exist (one spare limb), w[vs .. vs + vn) is scratch for the
+// normalized divisor. Knuth TAOCP vol. 2 4.3.1 Algorithm D (remainder only).
+fun bnMod(w: &mut Slice<U64>, u: U64, un: U64, v: U64, vn: U64, vs: U64) {
+  if (vn == 0u64 || un < vn) { return }
+  val top = rdw(w, v +% vn -% 1u64)
+  if (top == 0u64) { return }
+  if (vn == 1u64) {
+    var rem = 0u64
+    for (t in 0u64 until un) {
+      val (_, rr) = div128by64(rem, rdw(w, u +% un -% 1u64 -% t), top)
+      rem = rr
+    }
+    for (i in 0u64 until un) { wrw(w, u +% i, 0u64) }
+    wrw(w, u, rem)
+    return
+  }
+  val s = clz(top)
+  val rs = (64u64 -% s) & 63u64
+  // normalize v into vs and u in place (u gets a top limb at u + un)
+  for (t in 0u64 until vn) {
+    val i = vn -% 1u64 -% t
+    val lower = if (i == 0u64 || s == 0u64) { 0u64 } else { rdw(w, v +% i -% 1u64) >> rs }
+    wrw(w, vs +% i, (rdw(w, v +% i) << (s & 63u64)) | lower)
+  }
+  wrw(w, u +% un, if (s == 0u64) { 0u64 } else { rdw(w, u +% un -% 1u64) >> rs })
+  for (t in 0u64 until un) {
+    val i = un -% 1u64 -% t
+    val lower = if (i == 0u64 || s == 0u64) { 0u64 } else { rdw(w, u +% i -% 1u64) >> rs }
+    wrw(w, u +% i, (rdw(w, u +% i) << (s & 63u64)) | lower)
+  }
+  val vt = rdw(w, vs +% vn -% 1u64)
+  val vs2 = rdw(w, vs +% vn -% 2u64)
+  for (t in 0u64 until un -% vn +% 1u64) {
+    val j = un -% vn -% t
+    val ujn = rdw(w, u +% j +% vn)
+    val ujn1 = rdw(w, u +% j +% vn -% 1u64)
+    val ujn2 = rdw(w, u +% j +% vn -% 2u64)
+    var qhat = 0u64
+    var rhat = 0u64
+    var rhatBig = false
+    if (ujn >= vt) {
+      qhat = 0xFFFF_FFFF_FFFF_FFFFu64
+      val (rh, c) = addCarry(ujn1, vt, false)
+      rhat = rh
+      rhatBig = c
+    } else {
+      val (qq, rr) = div128by64(ujn, ujn1, vt)
+      qhat = qq
+      rhat = rr
+    }
+    for (k in 0u64 until 2u64) {
+      if (rhatBig) { break }
+      val p = mulWide(qhat, vs2)
+      if (hi64(p) > rhat || (hi64(p) == rhat && lo64(p) > ujn2)) {
+        qhat = qhat -% 1u64
+        val (rh, c) = addCarry(rhat, vt, false)
+        rhat = rh
+        rhatBig = c
+      } else { break }
+    }
+    var borrow = 0u64
+    var carry = 0u64
+    for (i in 0u64 until vn) {
+      val p = mulWide(qhat, rdw(w, vs +% i)) +% carry.toU128()
+      carry = hi64(p)
+      val idx = u +% j +% i
+      val (d1, b1) = subBorrow(rdw(w, idx), lo64(p), false)
+      val (d2, b2) = subBorrow(d1, borrow, false)
+      wrw(w, idx, d2)
+      borrow = (if (b1) { 1u64 } else { 0u64 }) +% (if (b2) { 1u64 } else { 0u64 })
+    }
+    val tidx = u +% j +% vn
+    val (d3, b3) = subBorrow(rdw(w, tidx), carry, false)
+    val (d4, b4) = subBorrow(d3, borrow, false)
+    wrw(w, tidx, d4)
+    if (b3 || b4) {
+      var c = false
+      for (i in 0u64 until vn) {
+        val idx = u +% j +% i
+        val (s1, c1) = addCarry(rdw(w, idx), rdw(w, vs +% i), c)
+        wrw(w, idx, s1)
+        c = c1
+      }
+      wrw(w, tidx, rdw(w, tidx) +% (if (c) { 1u64 } else { 0u64 }))
+    }
+  }
+  // unnormalize the remainder w[u .. u + vn) >> s
+  for (i in 0u64 until vn) {
+    val upper = if (s == 0u64) { 0u64 } else { rdw(w, u +% i +% 1u64) << rs }
+    wrw(w, u +% i, (rdw(w, u +% i) >> (s & 63u64)) | upper)
+  }
+  for (i in vn until un +% 1u64) { wrw(w, u +% i, 0u64) }
+}
+
+// the EIP-2565 gas of a modexp with these lengths and exponent head (its first 32 bytes);
+// 0xFFFF_FFFF_FFFF_FFFF when it does not fit 64 bits
+fun modexpGas(blen: U256, elen: U256, mlen: U256, head: U256): U64 {
+  val big = 0xFFFF_FFFF_FFFF_FFFFu64
+  if (!fits64(blen) || !fits64(mlen) || blen.w0 > 0xFFFF_FFFFu64 || mlen.w0 > 0xFFFF_FFFFu64) { return big }
+  val x = if (blen.w0 > mlen.w0) { blen.w0 } else { mlen.w0 }
+  val wd = (x +% 7u64) >> 3
+  val mc = wd *% wd                                  // < 2^58
+  // no multiplication work: the minimum, whatever the exponent's length
+  if (mc == 0u64) { return 200u64 }
+  if (!fits64(elen) || elen.w0 > 0xFFFF_FFFFu64) { return big }
+  val hb = bitLen256(head)
+  var it = 0u64
+  if (elen.w0 <= 32u64) {
+    it = if (hb == 0u64) { 0u64 } else { hb -% 1u64 }
+  } else {
+    it = ((elen.w0 -% 32u64) << 3) +% (if (hb == 0u64) { 0u64 } else { hb -% 1u64 })
+  }
+  if (it == 0u64) { it = 1u64 }
+  // mc * it / 3, saturating
+  val p = mulWide(mc, it)
+  if (hi64(p) != 0u64) { return big }
+  val g = lo64(p) / 3u64
+  if (g < 200u64) { 200u64 } else { g }
+}
+
+// (status, gas, output length) of modexp on src[0 .. n); ws is scratch
+fun modexp(src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>, ws: &mut Slice<U64>): (U64, U64, U64) {
+  val blen = loadPadded(src.sub(0u64, if (n < src.len) { n } else { src.len }), z256())
+  val elen = loadPadded(src.sub(0u64, if (n < src.len) { n } else { src.len }), u256(32u64))
+  val mlen = loadPadded(src.sub(0u64, if (n < src.len) { n } else { src.len }), u256(64u64))
+  // the exponent head: the first min(elen, 32) bytes after the base
+  var head = z256()
+  if (fits64(blen) && blen.w0 <= 0xFFFF_FFFFu64 && fits64(elen)) {
+    val eo = 96u64 +% blen.w0
+    val hl = if (elen.w0 < 32u64) { elen.w0 } else { 32u64 }
+    var hw: Array<U8, 32> = [0u8; 32]
+    for (i in 0u64 until 32u64) {
+      if (i >= hl) { break }
+      hw[(32u64 -% hl +% i) & 31u64] = inByte(src, n, eo +% i)
+    }
+    head = U256(hw.loadBe64(24u64), hw.loadBe64(16u64), hw.loadBe64(8u64), hw.loadBe64(0u64))
+  }
+  val g = modexpGas(blen, elen, mlen, head)
+  if (g > gas) { return (PC_FAIL, gas, 0u64) }
+  val ml = mlen.w0
+  if (ml == 0u64) { return (PC_OK, g, 0u64) }
+  if (ml > out.len) { return (PC_UNSUPPORTED, 0u64, 0u64) }
+  val bl = blen.w0
+  val el = elen.w0
+  // limbs: L for the modulus and the base reduced by it
+  val ln = (ml +% 7u64) >> 3
+  val lb = (bl +% 7u64) >> 3
+  val ll = if (lb > ln) { lb } else { ln }
+  // scratch: M [0, L), B [L, 2L + 1) (2L+1 for its reduction), R [3L, 4L), T [4L, 6L + 2), V [7L, 8L)
+  val need = ll *% 8u64 +% 8u64
+  if (ll > 0x10_0000u64 || need > ws.len) { return (PC_UNSUPPORTED, 0u64, 0u64) }
+  val oM = 0u64
+  val oB = ll
+  val oR = 3u64 *% ll
+  val oT = 4u64 *% ll
+  val oV = 7u64 *% ll
+  bnLoad(src, n, 96u64 +% bl +% el, ml, ws, oM, ll)
+  bnLoad(src, n, 96u64, bl, ws, oB, ll)
+  val mn = bnLen(ws, oM, ll)
+  out.sub(0u64, ml).fill(0u8)
+  if (mn == 0u64) { return (PC_OK, g, ml) }        // modulus 0: the result is 0
+  // B mod M
+  val bnl = bnLen(ws, oB, ll)
+  if (bnl >= mn) { bnMod(ws, oB, bnl, oM, mn, oV) }
+  // R = 1 mod M
+  for (i in 0u64 until mn) { wrw(ws, oR +% i, 0u64) }
+  wrw(ws, oR, 1u64)
+  if (mn == 1u64 && rdw(ws, oM) == 1u64) { wrw(ws, oR, 0u64) }
+  // square and multiply over the exponent bits, most significant first
+  val eo = 96u64 +% bl
+  var started = false
+  for (k in 0u64 until el) {
+    val byte = inByte(src, n, eo +% k)
+    for (j in 0u64 until 8u64) {
+      val bit = (byte >> (7u64 - j).truncU8()) & 1u8
+      if (started) {
+        bnMul(ws, oR, mn, oR, mn, oT)
+        bnMod(ws, oT, 2u64 *% mn, oM, mn, oV)
+        for (i in 0u64 until mn) { wrw(ws, oR +% i, rdw(ws, oT +% i)) }
+      }
+      if (bit == 1u8) {
+        started = true
+        bnMul(ws, oR, mn, oB, mn, oT)
+        bnMod(ws, oT, 2u64 *% mn, oM, mn, oV)
+        for (i in 0u64 until mn) { wrw(ws, oR +% i, rdw(ws, oT +% i)) }
+      }
+    }
+  }
+  // the result, big-endian, ml bytes
+  for (k in 0u64 until ml) {
+    val li = k >> 3
+    if (li >= mn) { break }
+    val byte = (rdw(ws, oR +% li) >> ((k & 7u64) << 3)).truncU8()
+    out[ml - 1u64 - k] = byte
+  }
+  (PC_OK, g, ml)
 }
