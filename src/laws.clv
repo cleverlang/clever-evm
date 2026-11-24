@@ -10,6 +10,68 @@ inline fun w(a: U64, b: U64, c: U64, d: U64): U256 = U256(a, b, c, d)
 
 // ---- ADD / SUB: the ring Z / 2^256 ----
 
+
+// ---- helpers for the RLP and trie laws: the shipped functions on small fixed buffers ----
+
+fun rlpStatusOf2(b0: U8, b1: U8): U64 {
+  var a: Array<U8, 2> = [b0, b1]
+  val (s, _, _, _) = rlpHeader(a, 0u64)
+  s
+}
+
+fun rlpStatusOf3(b0: U8, b1: U8, b2: U8): U64 {
+  var a: Array<U8, 3> = [b0, b1, b2]
+  val (s, _, _, _) = rlpHeader(a, 0u64)
+  s
+}
+
+fun rlpSingle(b: U8): Bool {
+  var a: Array<U8, 1> = [b]
+  val (s, isList, off, n) = rlpHeader(a, 0u64)
+  s == RLP_OK && !isList && off == 0u64 && n == 1u64
+}
+
+// encode the 2-byte string [x, y], then decode its header: the payload is where it should be
+fun rlpRoundtrip2(x: U8, y: U8): Bool {
+  var src: Array<U8, 2> = [x, y]
+  var out: Array<U8, 8> = [0u8; 8]
+  val e = rlpPutString(out, 0u64, src, 0u64, 2u64)
+  val (s, isList, off, n) = rlpHeader(out, 0u64)
+  e == 3u64 && s == RLP_OK && !isList && off == 1u64 && n == 2u64 && out[1] == x && out[2] == y
+}
+
+// a list header for a payload of n < 56 bytes, decoded back
+fun rlpListRoundtrip(n: U64): Bool {
+  var out: Array<U8, 64> = [0u8; 64]
+  val e = rlpPutHeader(out, 0u64, n, 0xC0u64)
+  val (s, isList, off, m) = rlpHeader(out, 0u64)
+  e == 1u64 && s == RLP_OK && isList && off == 1u64 && m == n
+}
+
+// a string header for a payload of 56 <= n < 256 bytes (the long form), decoded back
+fun rlpLongRoundtrip(n: U64): Bool {
+  var out: Array<U8, 260> = [0u8; 260]
+  val e = rlpPutHeader(out, 0u64, n, 0x80u64)
+  val (s, isList, off, m) = rlpHeader(out, 0u64)
+  e == 2u64 && out[0] == 0xB8u8 && s == RLP_OK && !isList && off == 2u64 && m == n
+}
+
+// every list length below 56 and every long string length 56 .. 255
+fun allListRoundtrips(): Bool {
+  for (n in 0u64 until 56u64) { if (!rlpListRoundtrip(n)) { return false } }
+  true
+}
+fun allLongRoundtrips(): Bool {
+  for (n in 56u64 until 256u64) { if (!rlpLongRoundtrip(n)) { return false } }
+  true
+}
+
+fun nibbleOf(b: U8, d: U64): U64 {
+  var k: Array<U8, 1> = [b]
+  var o: Array<U64, 2> = [0u64, 1u64]
+  nibble(k, o, 0u64, d)
+}
+
 law add_comm(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   eq256(add256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), add256(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
   proof by simp
@@ -217,3 +279,43 @@ law belen_thresholds(n: U64):
 
 law belen_zero(n: U64): (beLen(n) == 0u64) == (n == 0u64)
   proof by bv
+
+// ---- RLP: canonical items decode, non-canonical ones are rejected, encodings roundtrip ----
+
+// a byte below 0x80 is its own encoding
+law rlp_single_byte(b: U8): if (b < 0x80u8) { rlpSingle(b) } else { true }
+  proof by simp
+
+// ... and wrapping it as 0x81 b is rejected
+law rlp_wrapped_byte_rejected(b: U8): if (b < 0x80u8) { rlpStatusOf2(0x81u8, b) == RLP_NONCANON_BYTE } else { true }
+  proof by simp
+
+// a length below 56 in the long form is rejected
+law rlp_long_form_short_rejected(n: U8): if (n < 56u8) { rlpStatusOf2(0xB8u8, n) == RLP_NONCANON_LEN } else { true }
+  proof by simp
+
+// a long-form length with a leading zero byte is rejected
+law rlp_leading_zero_rejected(x: U8): rlpStatusOf3(0xB9u8, 0u8, x) == RLP_NONCANON_LEN
+  proof by simp
+
+// a header that promises more bytes than there are is rejected
+law rlp_truncated_rejected(x: U8): rlpStatusOf2(0x82u8, x) == RLP_TRUNCATED
+  proof by simp
+
+law rlp_string_roundtrip(x: U8, y: U8): rlpRoundtrip2(x, y)
+  proof by simp
+
+// list headers for every payload length below 56, string headers for 56 .. 255 (the long
+// form): encode, decode, get the length back (checked case by case by the kernel)
+law rlp_list_header_roundtrip(): allListRoundtrips()
+  proof by decide
+
+law rlp_long_header_roundtrip(): allLongRoundtrips()
+  proof by decide
+
+// ---- the trie's nibbles ----
+
+// nibble 0 of a byte is its high half, nibble 1 its low half, nibble 2 (past the key) zero
+law mpt_nibbles(b: U8): nibbleOf(b, 0u64) == (b >> 4).toU64() && nibbleOf(b, 1u64) == (b & 15u8).toU64()
+    && nibbleOf(b, 2u64) == 0u64
+  proof by simp

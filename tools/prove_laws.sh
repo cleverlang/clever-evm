@@ -16,7 +16,7 @@ for n in "${names[@]}"; do
   d=out/lawrun/$n
   rm -rf "$d"
   mkdir -p "$d"
-  for f in u256 optable gas pure; do ln -s "$here/src/$f.clv" "$d/$f.clv"; done
+  for f in u256 optable gas pure state rlp mpt keccak; do ln -s "$here/src/$f.clv" "$d/$f.clv"; done
   printf '[package]\nname = "evm"\n' > "$d/clever.toml"
   python3 -I tools/law_extract.py "$n" > "$d/laws.clv"
   out=$(PROVE_MAX_MB=${PROVE_MAX_MB:-3000} timeout "${LAW_TIMEOUT:-300}" tools/prove.sh "$d/laws.clv" "$d/proofs.json" 2>&1)
