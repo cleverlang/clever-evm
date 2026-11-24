@@ -72,6 +72,22 @@ fun nibbleOf(b: U8, d: U64): U64 {
   nibble(k, o, 0u64, d)
 }
 
+
+
+// the table property of optab_stack_room, over all 256 entries
+fun optabStackRoom(): Bool {
+  for (op in 0u64 until 256u64) {
+    val t = OPTAB[op]
+    if (((t >> 40) & 1u64) == 1u64) {
+      val need = (t >> 16) & 0xFFu64
+      val limit = (t >> 24) & 0x7FFu64
+      val pushes = (t >> 44) & 0x1Fu64
+      if (need > limit || limit > 1024u64 || limit - need + pushes > 1024u64) { return false }
+    }
+  }
+  true
+}
+
 law add_comm(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   eq256(add256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), add256(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
   proof by simp
@@ -224,14 +240,7 @@ law words_ceil(n: U64):
   if (n < 0x1_0000_0000u64) { words(n) * 32u64 >= n && words(n) * 32u64 < n + 32u64 } else { true }
   proof by bv
 
-// ---- the opcode table: every defined opcode's stack bounds are consistent ----
 
-// a defined opcode's overflow limit is at most 1024 and at least its pops
-law optab_bounds(op: U8):
-  if ((OPTAB[op.toU64()] >> 40) == 0u64) { true }
-  else { ((OPTAB[op.toU64()] >> 24) & 0x7FFu64) <= 1024u64
-         && ((OPTAB[op.toU64()] >> 16) & 0xFFu64) <= ((OPTAB[op.toU64()] >> 24) & 0x7FFu64) }
-  proof by simp
 
 // ---- SSTORE gas and refunds (EIP-2200, EIP-2929, EIP-3529) ----
 
@@ -319,3 +328,33 @@ law rlp_long_header_roundtrip(): allLongRoundtrips()
 law mpt_nibbles(b: U8): nibbleOf(b, 0u64) == (b >> 4).toU64() && nibbleOf(b, 1u64) == (b & 15u8).toU64()
     && nibbleOf(b, 2u64) == 0u64
   proof by simp
+
+// ---- stack height (the loop's check: need <= sp <= limit, one unsigned compare) ----
+
+// (1) the table: for every defined opcode, need <= limit and limit - need + pushes <= 1024
+law optab_stack_room(): optabStackRoom()
+  proof by decide
+
+// (2) the loop's check: with (1), an opcode that passes `sp - need <= limit - need` (one
+// unsigned compare) has its items and leaves between 0 and 1024 of them
+law stack_check_sound(sp: U64, need: U64, limit: U64, pushes: U64):
+  if (limit > 1024u64 || pushes > 32u64 || need > limit || limit - need + pushes > 1024u64
+      || sp -% need > limit -% need) { true }
+  else { sp >= need && sp - need + pushes <= 1024u64 }
+  proof by bv
+
+// ---- memory gas (the expansion the interpreter charges) ----
+
+
+// memory never shrinks, and an access inside 2^32 bytes is covered in whole words
+law mem_size_covers(ms: U64, o: U64, l: U64):
+  if (ms > 0x2_0000_0000u64 || (ms & 31u64) != 0u64 || o > MAX_MEM || l > MAX_MEM || l == 0u64) { true }
+  else { memSizeFor(ms, o, l) >= ms && (memSizeFor(ms, o, l) & 31u64) == 0u64 && memSizeFor(ms, o, l) >= o + l }
+  proof by bv
+
+// growing never costs less than nothing: the charge is the exact difference of the cost
+// function, which is monotone (memgas_mono), so it cannot underflow
+law mem_cost_exact(ms: U64, sz: U64):
+  if (ms > sz || sz > 0x2_0000_0000u64) { true }
+  else { memCostFor(ms, sz) == memGas(sz >> 5) - memGas(ms >> 5) }
+  proof by bv(timeout = 600)

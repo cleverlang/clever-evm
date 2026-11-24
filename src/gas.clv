@@ -8,3 +8,24 @@ inline fun words(n: U64): U64 = (n >> 5) +% (if ((n & 31u64) != 0u64) { 1u64 } e
 // memory gas of `w` words: 3w + w^2 / 512 (w < 2^28, so w^2 fits)
 inline fun memGas(w: U64): U64 = (w *% 3u64) +% ((w *% w) >> 9)
 
+
+// offsets and lengths beyond 32 bits are out of gas
+const MAX_MEM: U64 = 0xFFFF_FFFFu64
+
+// the memory size covering [off, off + len) from msize (off, len < 2^32, len > 0)
+inline fun memSizeFor(msize: U64, off: U64, len: U64): U64 {
+  val end = off +% len
+  if (end <= msize) { msize } else { words(end) << 5u32 }
+}
+
+// the gas of growing memory from msize to size bytes
+inline fun memCostFor(msize: U64, size: U64): U64 = memGas(size >> 5) -% memGas(msize >> 5)
+
+// the memory size covering [off, off + len) from msize, and its gas: (status, size, cost);
+// nothing changes (len = 0: msize, 0)
+fun memNeed(msize: U64, off: U256, len: U256): (U64, U64, U64) {
+  if (isZero(len)) { return (0u64, msize, 0u64) }
+  if (!fits64(off) || !fits64(len) || off.w0 > MAX_MEM || len.w0 > MAX_MEM) { return (16u64, msize, 0u64) }
+  val ns = memSizeFor(msize, off.w0, len.w0)
+  (0u64, ns, memCostFor(msize, ns))
+}

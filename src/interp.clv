@@ -75,7 +75,6 @@ const R_LEN: U64 = 16u64
 
 const STACK_LIMBS: U64 = 4096u64
 const LOG_ENT: U64 = 24u64
-const MAX_MEM: U64 = 0xFFFF_FFFFu64   // offsets/lengths beyond 32 bits are out of gas
 
 // ---- stack ----
 
@@ -115,17 +114,6 @@ fun memExpand(mem: &mut Slice<U8>, msize: U64, gas: U64, off: U256, len: U256): 
   if (ns > mem.len || msize > ns) { return (ST_HOST_MEM, gas, msize) }
   mem.sub(msize, ns - msize).fill(0u8)
   (0u64, gas -% cost, ns)
-}
-
-// the memory size covering [off, off + len) from msize, and its gas: (status, size, cost);
-// nothing changes (len = 0: msize, 0)
-fun memNeed(msize: U64, off: U256, len: U256): (U64, U64, U64) {
-  if (isZero(len)) { return (0u64, msize, 0u64) }
-  if (!fits64(off) || !fits64(len) || off.w0 > MAX_MEM || len.w0 > MAX_MEM) { return (ST_OOG, msize, 0u64) }
-  val end = off.w0 +% len.w0
-  if (end <= msize) { return (0u64, msize, 0u64) }
-  val nw = words(end)
-  (0u64, nw << 5u32, memGas(nw) -% memGas(msize >> 5))
 }
 
 // grows memory from msize to ns bytes (zero-filled); false when the arena is too small
