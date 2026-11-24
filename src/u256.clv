@@ -194,12 +194,43 @@ inline fun limbCount(a: U256): U64 =
   if (a.w3 != 0u64) { 4u64 } else if (a.w2 != 0u64) { 3u64 } else if (a.w1 != 0u64) { 2u64 }
   else if (a.w0 != 0u64) { 1u64 } else { 0u64 }
 
-// (hi:lo) / d for d != 0 and hi < d: the quotient fits 64 bits; returns (q, r)
-inline fun div128by64(hi: U64, lo: U64, d: U64): (U64, U64) {
-  if (d == 0u64) { return (0u64, 0u64) }
-  val n = (hi.toU128() << 64u32) | lo.toU128()
-  val dd = d.toU128()
-  (lo64(n / dd), lo64(n % dd))
+// (hi:lo) / d for d != 0 and hi < d: the quotient fits 64 bits; returns (q, r). Hacker's
+// Delight divlu (2-by-1 division with 32-bit digits): the divisor is normalized, each
+// quotient digit estimated from a 64/32 division and corrected at most twice. No 128-bit
+// division (it would be a library call); any other input gives some value, no trap.
+fun div128by64(hi: U64, lo: U64, d: U64): (U64, U64) {
+  if (d == 0u64 || hi >= d) { return (0u64, 0u64) }
+  if (hi == 0u64) { return (lo / d, lo % d) }
+  val s = clz(d)
+  val v = d << (s & 63u64)
+  val vn1 = v >> 32
+  val vn0 = v & 0xFFFF_FFFFu64
+  val un32 = if (s == 0u64) { hi } else { (hi << (s & 63u64)) | (lo >> ((64u64 -% s) & 63u64)) }
+  val un10 = lo << (s & 63u64)
+  val un1 = un10 >> 32
+  val un0 = un10 & 0xFFFF_FFFFu64
+  if (vn1 == 0u64) { return (0u64, 0u64) }
+  var q1 = un32 / vn1
+  var rhat = un32 -% q1 *% vn1
+  for (k in 0u64 until 2u64) {
+    if (q1 >= 0x1_0000_0000u64 || q1 *% vn0 > ((rhat << 32) | un1)) {
+      q1 = q1 -% 1u64
+      rhat = rhat +% vn1
+      if (rhat >= 0x1_0000_0000u64) { break }
+    } else { break }
+  }
+  val un21 = ((un32 << 32) | un1) -% q1 *% v
+  var q0 = un21 / vn1
+  rhat = un21 -% q0 *% vn1
+  for (k in 0u64 until 2u64) {
+    if (q0 >= 0x1_0000_0000u64 || q0 *% vn0 > ((rhat << 32) | un0)) {
+      q0 = q0 -% 1u64
+      rhat = rhat +% vn1
+      if (rhat >= 0x1_0000_0000u64) { break }
+    } else { break }
+  }
+  val r = (((un21 << 32) | un0) -% q0 *% v) >> (s & 63u64)
+  ((q1 << 32) +% q0, r)
 }
 
 // u / v and u % v over an 8-limb dividend u[0..un) and a 4-limb divisor with vn limbs
@@ -330,15 +361,6 @@ fun divmod256(a: U256, b: U256): (U256, U256) {
     val d = b.w0
     if (d == 0u64) { return (z256(), z256()) }
     return (u256(a.w0 / d), u256(a.w0 % d))
-  }
-  if ((a.w2 | a.w3) == 0u64) {
-    // both fit 128 bits
-    val x = (a.w1.toU128() << 64u32) | a.w0.toU128()
-    val y = (b.w1.toU128() << 64u32) | b.w0.toU128()
-    if (y == 0u128) { return (z256(), z256()) }
-    val qq = x / y
-    val rr = x % y
-    return (U256(lo64(qq), hi64(qq), 0u64, 0u64), U256(lo64(rr), hi64(rr), 0u64, 0u64))
   }
   var u: Array<U64, 8> = [a.w0, a.w1, a.w2, a.w3, 0u64, 0u64, 0u64, 0u64]
   val v: Array<U64, 4> = [b.w0, b.w1, b.w2, b.w3]

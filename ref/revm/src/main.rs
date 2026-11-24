@@ -234,6 +234,60 @@ fn run_tx(line: &str) -> String {
     format!("{} | {}", head, post.join(" "))
 }
 
+/// `txbench LINE_FILE ITERS`: times ITERS `transact` calls of the case in LINE_FILE (the
+/// `tx` format) against the same CacheDB (state changes are discarded, as each iteration
+/// starts from the prestate). Prints `ns_per_tx gas_used status`.
+fn txbench(path: &str, iters: u64) {
+    let line = std::fs::read_to_string(path).unwrap();
+    let line = line.trim();
+    let (accs, txs) = line.split_once('|').unwrap();
+    let mut db = CacheDB::<EmptyDB>::default();
+    for a in accs.split(';').filter(|a| !a.is_empty()) {
+        let f: Vec<&str> = a.split(',').collect();
+        let bc = Bytecode::new_raw(Bytes::from(hexd(f[3])));
+        db.insert_account_info(
+            addr(f[0]),
+            AccountInfo { balance: word(f[1]), nonce: f[2].parse().unwrap(), code_hash: bc.hash_slow(), code: Some(bc) },
+        );
+        if f[4] != "-" {
+            for kv in f[4].split('.') {
+                let (k, v) = kv.split_once(':').unwrap();
+                db.insert_account_storage(addr(f[0]), word(k), word(v)).unwrap();
+            }
+        }
+    }
+    let t: Vec<&str> = txs.split(',').collect();
+    let data = hexd(t[4]);
+    let gas: u64 = t[3].parse().unwrap();
+    let mk = || {
+        let mut txe = tx(&data, gas);
+        txe.caller = addr(t[0]);
+        txe.kind = if t[1] == "-" { TxKind::Create } else { TxKind::Call(addr(t[1])) };
+        txe.value = word(t[2]);
+        txe
+    };
+    let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(cfg()).build_mainnet();
+    let mut used = 0u64;
+    let mut status = String::new();
+    for _ in 0..(iters / 10).max(1) {
+        let r = evm.transact(mk()).unwrap();
+        std::hint::black_box(&r);
+    }
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let r = evm.transact(mk()).unwrap();
+        used = r.result.gas_used();
+        status = match r.result {
+            ExecutionResult::Success { .. } => "ok".into(),
+            ExecutionResult::Revert { .. } => "revert".into(),
+            ExecutionResult::Halt { .. } => "halt".into(),
+        };
+        std::hint::black_box(&r.state);
+    }
+    let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+    println!("{:.1} {} {}", ns, used, status);
+}
+
 fn bench(code: &str, data: &str, iters: u64, storage: &str) {
     let code = hexd(code);
     let data = hexd(data);
@@ -287,6 +341,7 @@ fn main() {
                 writeln!(out, "{}", run_tx(line.trim())).unwrap();
             }
         }
+        Some("txbench") => txbench(&args[2], args[3].parse().unwrap()),
         Some("bench") => {
             let storage = args.get(5).map(|s| s.as_str()).unwrap_or("-");
             bench(&args[2], &args[3], args[4].parse().unwrap(), storage)
