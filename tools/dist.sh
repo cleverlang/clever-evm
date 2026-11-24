@@ -9,6 +9,6 @@ d=${1:-dist}
 mkdir -p "$d"
 tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_evm.c" > /dev/null
 tools/clever.sh header src/api.clv -o "$d/clever_evm.h"
-tools/clever.sh wasm src/api.clv -o "$d/clever_evm.wasm"
-tools/clever.sh wasm src/api.clv --direct -o "$d/clever_evm.direct.wasm"
+tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_evm.wasm"
+tools/clever.sh wasm src/api.clv --direct --require-noabort -o "$d/clever_evm.direct.wasm"
 echo "dist: $d"

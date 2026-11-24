@@ -271,7 +271,9 @@ fn txbench(path: &str, iters: u64) {
     let t: Vec<&str> = txs.split(',').collect();
     let data = hexd(t[4]);
     let gas: u64 = t[3].parse().unwrap();
-    let mk = || {
+    // the transaction is built once, outside the timed loop (as bench/c/txbench.c parses
+    // its case once); each iteration passes a clone, since `transact` takes it by value
+    let base_tx = {
         let mut txe = tx(&data, gas);
         txe.caller = addr(t[0]);
         txe.kind = if t[1] == "-" { TxKind::Create } else { TxKind::Call(addr(t[1])) };
@@ -280,19 +282,19 @@ fn txbench(path: &str, iters: u64) {
     };
     let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(cfg()).build_mainnet();
     let mut used = 0u64;
-    let mut status = String::new();
+    let mut status: &'static str = "";
     for _ in 0..(iters / 10).max(1) {
-        let r = evm.transact(mk()).unwrap();
+        let r = evm.transact(base_tx.clone()).unwrap();
         std::hint::black_box(&r);
     }
     let t0 = Instant::now();
     for _ in 0..iters {
-        let r = evm.transact(mk()).unwrap();
+        let r = evm.transact(base_tx.clone()).unwrap();
         used = r.result.gas_used();
         status = match r.result {
-            ExecutionResult::Success { .. } => "ok".into(),
-            ExecutionResult::Revert { .. } => "revert".into(),
-            ExecutionResult::Halt { .. } => "halt".into(),
+            ExecutionResult::Success { .. } => "ok",
+            ExecutionResult::Revert { .. } => "revert",
+            ExecutionResult::Halt { .. } => "halt",
         };
         std::hint::black_box(&r.state);
     }
