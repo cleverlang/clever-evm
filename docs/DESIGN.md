@@ -195,5 +195,5 @@ Every buffer can be sized from the gas limit G so that no host status can occur:
 | differential vs revm / alloy | single frames, transactions, RLP and tries: 0 disagreements in every run so far |
 | ASan/UBSan, both Wasm builds | in the gate (tests/run.sh) |
 | laws | 59 proven, each on its own (tools/prove_laws.sh) over the shipped u256/gas/pure/rlp/mpt code: ring and order laws for ADD/SUB/MUL/LT/SLT, bitwise, SHL/SHR/SAR, BYTE, SIGNEXTEND, DIV/SDIV/MOD/SMOD/ADDMOD/MULMOD by zero, EXP^0; SSTORE gas and refunds; EIP-150 call gas; memory size and cost (monotone, no underflow: Lean); stack height (opcode table by decide + the check by bv); RLP canonical decoding, rejections and roundtrips; trie nibbles. 11 by Lean's kernel, the rest by Clever's. Negative controls for every tactic. **Tested, not proven**: Euclid for DIV/MOD/SDIV/SMOD, ADDMOD/MULMOD reduction, EXP stepping (7 tested laws) |
-| benchmarks | BENCHMARKS.md: 10 wins, 1 tie, 10 losses against revm 27.1.0 / alloy-trie (losses: multi-limb division, ecrecover, the trie builder) |
+| benchmarks | BENCHMARKS.md: 7 wins, 4 ties, 10 losses against revm 27.1.0 / alloy-trie (losses: multi-limb division, ecrecover, the trie builder) |
 | RV32IM | runs in clever-zkvm's executor, same results as native (tools/run_rv32.sh) |

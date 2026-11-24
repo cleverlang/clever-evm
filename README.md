@@ -15,7 +15,7 @@ Wasm builds, and it runs unchanged inside clever-zkvm's RV32IM executor.
 | Official vectors | execution-spec-tests v5.4.0 state tests, Cancun + Prague: **35,716 pass, 0 fail, 0 skip** (`tests/eest.py`) |
 | Differential | Against revm 27.1.0 and alloy-rlp / alloy-trie, under ASan/UBSan and in both Wasm builds. Single frames, whole transactions with the full post-state (Cancun and Prague, with precompile inputs), several transactions on one state, rollback-then-rerun, RLP items and trie roots. 0 disagreements in every run |
 | zkVM | `tools/build_rv32.sh` + `tools/run_rv32.sh`: RV32IM only, 793k instructions. A transaction and its state root take about 370k cycles in clever-zkvm's executor, with the native build's gas and root |
-| Speed | See [BENCHMARKS.md](BENCHMARKS.md), which lists every case, the losses included: 10 wins, 1 tie, 10 losses against revm / alloy-trie on an M5 Max |
+| Speed | See [BENCHMARKS.md](BENCHMARKS.md), which lists every case, the losses included: 7 wins, 4 ties, 10 losses against revm / alloy-trie on an M5 Max |
 
 Start with [docs/DESIGN.md](docs/DESIGN.md) for the architecture, the status codes, the
 buffer sizing rules and the status table.
