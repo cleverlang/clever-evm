@@ -1,0 +1,49 @@
+package evm
+
+// Keccak-256 (the original Keccak padding 0x01 .. 0x80, rate 136 bytes, not FIPS 202
+// SHA3-256) over a window of a byte slice, on the prelude intrinsic `keccakP1600`, which
+// the C target runs on the Armv8.2 SHA-3 instructions where it has them. The digest is
+// returned as the EVM word whose big-endian bytes it is.
+
+const KECCAK_RATE: U64 = 136u64
+
+// XOR the 17 little-endian lanes at src[off .. off + 136) into s (the caller guarantees
+// off + 136 <= src.len; a shorter slice reads zeros)
+inline fun kAbsorbBlock(s: &mut Array<U64, 25>, src: &Slice<U8>, off: U64) {
+  if (off > src.len || src.len - off < KECCAK_RATE) { return }
+  for (i in 0u64 until 17u64) { s[i] = s[i] ^ src.loadLe64(off + (i << 3)) }
+}
+
+// Keccak-256 of src[off .. off + len); bytes beyond src.len read as zero
+fun keccak256Of(src: &Slice<U8>, off: U64, len: U64): U256 {
+  var s: Array<U64, 25> = [0u64; 25]
+  var pos = off
+  var left = len
+  val full = len / KECCAK_RATE
+  for (k in 0u64 until full) {
+    if (pos <= src.len && src.len - pos >= KECCAK_RATE) {
+      kAbsorbBlock(s, src, pos)
+    } else {
+      var blk: Array<U8, 136> = [0u8; 136]
+      for (j in 0u64 until KECCAK_RATE) {
+        val q = pos +% j
+        if (q < src.len) { blk[j] = src[q] }
+      }
+      for (i in 0u64 until 17u64) { s[i] = s[i] ^ blk.loadLe64(i << 3) }
+    }
+    keccakP1600(s)
+    pos = pos +% KECCAK_RATE
+    left = left -% KECCAK_RATE
+  }
+  var last: Array<U8, 136> = [0u8; 136]
+  for (j in 0u64 until KECCAK_RATE) {
+    if (j >= left) { break }
+    val q = pos +% j
+    if (q < src.len) { last[j] = src[q] }
+  }
+  if (left < KECCAK_RATE) { last[left] = last[left] ^ 0x01u8 }
+  last[135] = last[135] ^ 0x80u8
+  for (i in 0u64 until 17u64) { s[i] = s[i] ^ last.loadLe64(i << 3) }
+  keccakP1600(s)
+  U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+}

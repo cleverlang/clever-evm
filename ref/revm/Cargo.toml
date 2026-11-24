@@ -1,0 +1,17 @@
+[package]
+name = "revmref"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "revmref"
+path = "src/main.rs"
+
+[dependencies]
+revm = { version = "=27.1.0", default-features = false, features = ["std", "secp256k1", "blst", "c-kzg"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

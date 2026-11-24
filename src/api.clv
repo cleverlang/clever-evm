@@ -1,0 +1,39 @@
+package evm
+
+// The exports (C ABI and Wasm). Every one is @noabort(strict): it returns on every input,
+// and a buffer that is too small is a host status, never a trap.
+
+// code analysis: see evmAnalyze (src/interp.clv)
+@noabort(strict)
+export fun clever_evm_analyze(code: &Slice<U8>, cpad: &mut Slice<U8>, jd: &mut Slice<U64>): U64 =
+  evmAnalyze(code, cpad, jd)
+
+// one frame of execution: see evmRunFrame (src/interp.clv)
+@noabort(strict)
+export fun clever_evm_run(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>,
+                          gas: U64, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>,
+                          tt: &mut Slice<U64>, logs: &mut Slice<U64>, ldata: &mut Slice<U8>,
+                          res: &mut Slice<U64>): U64 =
+  evmRunFrame(cpad, jd, input, env, gas, stk, mem, st, tt, logs, ldata, res)
+
+// an empty slot table over all of t; returns its capacity (0 when t is too small)
+@noabort(strict)
+export fun clever_evm_table_init(t: &mut Slice<U64>): U64 = tInit(t)
+
+// loads slot (acct, k) = v (current and original, cold); false when the table is full
+@noabort(strict)
+export fun clever_evm_table_put(t: &mut Slice<U64>, acct: U64, k: &Slice<U64>, v: &Slice<U64>): Bool {
+  if (k.len < 4u64 || v.len < 4u64) { return false }
+  tPut(t, acct, U256(k[0], k[1], k[2], k[3]), U256(v[0], v[1], v[2], v[3]))
+}
+
+// keccak-256 of b, as 4 limbs (the digest read as a big-endian word) into out
+@noabort(strict)
+export fun clever_evm_keccak256(b: &Slice<U8>, out: &mut Slice<U64>) {
+  if (out.len < 4u64) { return }
+  val h = keccak256Of(b, 0u64, b.len)
+  out[0] = h.w0
+  out[1] = h.w1
+  out[2] = h.w2
+  out[3] = h.w3
+}

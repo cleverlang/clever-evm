@@ -1,0 +1,118 @@
+package evm
+
+// Slot tables in host workspaces: open addressing with linear probing over a power-of-two
+// number of 16-word entries. One table format serves persistent storage (current value,
+// original value at the start of the transaction, warm bit) and transient storage
+// (EIP-1153; the original field unused).
+//
+//   t[0]        capacity in entries (a power of two, at least 1)
+//   t[1]        entries in use
+//   t[2 .. 8)   reserved
+//   entry e at t[8 + 16e ..]:
+//     +0        flags: bit 0 used, bit 1 warm (EIP-2929 accessed_storage_keys)
+//     +1        account index (the account table's slot, or 0 for a single-account run)
+//     +2 .. 6   key, 4 limbs
+//     +6 .. 10  current value
+//     +10 .. 14 original value (the value at the start of the transaction)
+//     +14, +15  reserved
+// A slot that is not in the table is zero, cold, original zero. The table never shrinks:
+// a lookup inserts (as cold) when asked to, and returns T_FULL when every entry is used.
+
+const T_HDR: U64 = 8u64
+const T_ENT: U64 = 16u64
+const T_FULL: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+const T_USED: U64 = 1u64
+const T_WARM: U64 = 2u64
+
+// capacity of a well-formed table, else 0
+fun tCap(t: &Slice<U64>): U64 {
+  if (t.len < T_HDR + T_ENT) { return 0u64 }
+  val cap = t[0]
+  if (cap == 0u64 || (cap & (cap -% 1u64)) != 0u64) { return 0u64 }
+  if (cap > (t.len - T_HDR) / T_ENT) { return 0u64 }
+  cap
+}
+
+// empties a table over all of t: the largest power-of-two capacity that fits; returns it
+fun tInit(t: &mut Slice<U64>): U64 {
+  if (t.len < T_HDR + T_ENT) { return 0u64 }
+  val most = (t.len - T_HDR) / T_ENT
+  var cap = 1u64
+  for (k in 0u64 until 63u64) {
+    if (cap > most / 2u64) { break }
+    cap = cap << 1u32
+  }
+  t.fill(0u64)
+  t[0] = cap
+  cap
+}
+
+inline fun mix64(x: U64): U64 {
+  val a = (x ^ (x >> 33)) *% 0xff51afd7ed558ccdu64
+  val b = (a ^ (a >> 33)) *% 0xc4ceb9fe1a85ec53u64
+  b ^ (b >> 33)
+}
+
+inline fun slotHash(acct: U64, k: U256): U64 =
+  mix64(k.w0 ^ mix64(k.w1 ^ mix64(k.w2 ^ mix64(k.w3 ^ (acct *% 0x9E3779B97F4A7C15u64)))))
+
+// the entry base of (acct, k), inserting it (cold, zero) when `insert`; 0 when absent and
+// not inserted, T_FULL when the table is full or malformed
+fun tFind(t: &mut Slice<U64>, acct: U64, k: U256, insert: Bool): U64 {
+  val cap = tCap(t)
+  if (cap == 0u64 || t.len < T_ENT) { return T_FULL }
+  val mask = cap -% 1u64
+  var i = slotHash(acct, k) & mask
+  for (probe in 0u64 until cap) {
+    val b = T_HDR +% (i << 4)
+    if (b > t.len - T_ENT) { return T_FULL }
+    val fl = t[b]
+    if ((fl & T_USED) == 0u64) {
+      if (!insert) { return 0u64 }
+      t[b] = T_USED
+      t[b + 1u64] = acct
+      t[b + 2u64] = k.w0
+      t[b + 3u64] = k.w1
+      t[b + 4u64] = k.w2
+      t[b + 5u64] = k.w3
+      for (j in 6u64 until 16u64) { t[b + j] = 0u64 }
+      t[1] = t[1] +% 1u64
+      return b
+    }
+    if (t[b + 1u64] == acct && t[b + 2u64] == k.w0 && t[b + 3u64] == k.w1
+        && t[b + 4u64] == k.w2 && t[b + 5u64] == k.w3) {
+      return b
+    }
+    i = (i +% 1u64) & mask
+  }
+  T_FULL
+}
+
+// the 4-limb word at t[b + o .. b + o + 4) (zero when out of range)
+fun tWord(t: &Slice<U64>, b: U64, o: U64): U256 {
+  val p = b +% o
+  if (p > t.len || t.len - p < 4u64) { return U256_ZERO }
+  U256(t[p], t[p + 1u64], t[p + 2u64], t[p + 3u64])
+}
+
+fun tSetWord(t: &mut Slice<U64>, b: U64, o: U64, v: U256) {
+  val p = b +% o
+  if (p > t.len || t.len - p < 4u64) { return }
+  t[p] = v.w0
+  t[p + 1u64] = v.w1
+  t[p + 2u64] = v.w2
+  t[p + 3u64] = v.w3
+}
+
+fun tFlags(t: &Slice<U64>, b: U64): U64 = if (b < t.len) { t[b] } else { 0u64 }
+
+fun tSetFlags(t: &mut Slice<U64>, b: U64, f: U64) { if (b < t.len) { t[b] = f } }
+
+// host loading: (acct, k) = v as both current and original value, cold
+fun tPut(t: &mut Slice<U64>, acct: U64, k: U256, v: U256): Bool {
+  val b = tFind(t, acct, k, true)
+  if (b == T_FULL) { return false }
+  tSetWord(t, b, 6u64, v)
+  tSetWord(t, b, 10u64, v)
+  true
+}
