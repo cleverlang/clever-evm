@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# The gate: everything that must hold before a commit.
+#
+#   tests/run.sh            the fast tier
+#   tests/run.sh --full     more cases: 3 seeds of each differential suite under ASan/UBSan
+#                           (150,000 single-frame programs, 60,000 transactions, 150,000 RLP
+#                           items and 15,000 tries), EEST under ASan/UBSan, tested laws --n 20000
+#
+#  1. obligations: `clever check`; the opcode table is what tools/gen_tables.py makes; every
+#     law of src/laws.clv proven by the kernel (none failed); the tested laws of
+#     src/tested.clv pass and are exactly tests/tested_laws.txt; every export
+#     `@noabort(strict)` and `clever c --require-noabort` proves them; no trap site in C or
+#     Wasm (tools/sites.py), no trap call in the emitted C, no `unsafe` in src/
+#  2. wasm: both builds (tools/build_wasm.sh) pass wasm-validate
+#  3. differential, against revm 27.1.0 and alloy-rlp / alloy-trie: tests/difftest.py
+#     (single frames), tests/txtest.py (transactions with calls, creates, full post-state),
+#     tests/trietest.py (strict RLP, trie roots); at -O2, under ASan/UBSan, and the
+#     transaction suite in both Wasm builds
+#  4. EEST: tests/eest.py, the execution-spec-tests v5.4.0 state tests for Cancun and
+#     Prague: no failure (skips are reported with their reasons)
+#  5. dist/ is what tools/dist.sh makes of the sources now, and builds and runs on its own
+#     with -Wall -Werror (tests/c/smoke.c)
+#
+# Needs clang, node, python3, cargo (offline), wabt, deps/ (tools/fetch_deps.sh,
+# tools/fetch_fixtures.sh). Heavy steps take the host lock (tools/heavy.sh): never run this
+# script itself under tools/heavy.sh. CLEVER_TV=strict throughout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CLEVER_TV=strict
+C=tools/clever.sh
+OUT=out/test
+mkdir -p "$OUT"
+full=0; part=""
+while [[ $# -gt 0 ]]; do
+  case $1 in --full) full=1 ;; --part) part=$2; shift ;; *) echo "usage: tests/run.sh [--full]"; exit 2 ;; esac
+  shift
+done
+fail() { echo "FAIL: $*"; exit 1; }
+step() { echo "== $*"; }
+run() { "$@" | sed 's/^/   /'; [[ ${PIPESTATUS[0]} == 0 ]] || fail "$*"; }
+F=$([[ $full == 1 ]] && echo --full || true)
+
+# ---- the parts, each run under one hold of the host lock ----
+part_proofs() {
+  tools/prove.sh src/laws.clv "$OUT/laws.proofs.json" > "$OUT/laws.log" 2>&1 \
+    || { grep -E '^(FAILED|failed)' "$OUT/laws.log" | head; fail "clever prove src/laws.clv"; }
+  grep -Eq '^(FAILED|failed|unproven)' "$OUT/laws.log" && { grep -E '^(FAILED|failed|unproven)' "$OUT/laws.log"; fail "a law is not proven"; }
+  laws=$(grep -c '^proven' "$OUT/laws.log" || true)
+  [[ $laws == $(grep -c '^law ' src/laws.clv) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clv)"
+  tn=$([[ $full == 1 ]] && echo 20000 || echo 2000)
+  $C test src/tested.clv --n $tn > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
+  grep -q ", 0 failed, 0 untested" "$OUT/tested.log" || { cat "$OUT/tested.log"; fail "a tested law fails"; }
+  echo "   $laws laws proven by the kernel, $(grep -c . tests/tested_laws.txt) tested (--n $tn)"
+}
+part_build() {
+  for t in c wasm; do
+    s=$(python3 -I tools/sites.py src/api.clv --target $t 2>&1 | grep -c '^src/' || true)
+    [[ $s == 0 ]] || { python3 -I tools/sites.py src/api.clv --target $t; fail "trap sites left ($t)"; }
+  done
+  tools/build_test.sh > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; fail "build (clever c --require-noabort, drivers, oracles)"; }
+  tools/build_wasm.sh > "$OUT/wasm.log" 2>&1 || { cat "$OUT/wasm.log"; fail "wasm build"; }
+  sed 's/^/   /' "$OUT/wasm.log"
+  echo "   $(grep -c '^export fun' src/api.clv) exports @noabort(strict), proven (--require-noabort); no trap site (C, Wasm)"
+}
+part_diff() {
+  if [[ $full == 1 ]]; then seeds="1 2 3"; nd=50000; nt=20000; nr=50000; else seeds=1; nd=20000; nt=5000; nr=20000; fi
+  for seed in $seeds; do
+    for v in "" -san; do
+      run python3 -I tests/difftest.py --n $nd --seed $seed --driver out/test/driver$v
+      run python3 -I tests/txtest.py --n $nt --seed $seed --driver out/test/txdriver$v
+      run python3 -I tests/trietest.py --n $nr --seed $seed --driver out/test/trie$v
+    done
+    for w in out/wasm/clever_evm.wasm out/wasm/clever_evm.direct.wasm; do
+      run python3 -I tests/txtest.py --n $nt --seed $seed --driver $w
+    done
+  done
+}
+part_eest() {
+  run python3 -I tests/eest.py --fails "$OUT/eest_fails.txt" --json "$OUT/eest.json"
+  if [[ $full == 1 ]]; then run python3 -I tests/eest.py --driver out/test/eestdriver-san --fails "$OUT/eest_san_fails.txt"; fi
+  tools/dist.sh "$OUT/dist" > /dev/null
+  for f in clever_evm.c clever_evm.h clever_evm.wasm clever_evm.direct.wasm; do
+    cmp -s "$OUT/dist/$f" "dist/$f" || fail "dist/$f differs from what the sources and this compiler give: run tools/dist.sh"
+  done
+  clang -std=c11 -O2 -Wall -Werror -Idist tests/c/smoke.c dist/clever_evm.c -o "$OUT/smoke" 2> "$OUT/smoke-cc.log" \
+    || { cat "$OUT/smoke-cc.log"; fail "dist/clever_evm.c does not build cleanly with tests/c/smoke.c"; }
+  run "$OUT/smoke"
+}
+if [[ -n $part ]]; then "part_$part"; exit 0; fi
+
+[[ -x deps/clever/clever ]] || fail "deps/clever is missing: run tools/fetch_deps.sh"
+[[ -d deps/fixtures/v5.4.0/fixtures/state_tests ]] || fail "deps/fixtures is missing: run tools/fetch_fixtures.sh"
+step "obligations"
+$C check src/api.clv > /dev/null
+python3 -I tools/gen_tables.py --check > "$OUT/tables.log" || { cat "$OUT/tables.log"; fail "src/optable.clv is stale"; }
+grep -E '^law' src/tested.clv | sed -E 's/^law ([a-z0-9_]+).*/\1/' | diff -u tests/tested_laws.txt - || fail "tests/tested_laws.txt is not the laws of src/tested.clv"
+[[ $(grep -c '^@noabort(strict)$' src/api.clv) == $(grep -c '^export fun' src/api.clv) ]] || fail "an export is not @noabort(strict)"
+if grep -nE '\bunsafe\b' src/*.clv | grep -vE '^[^:]+:[0-9]+:\s*//'; then fail "unsafe in src/"; fi
+tools/heavy.sh tests/run.sh --part proofs $F || exit 1
+step "build, trap sites, wasm"
+tools/heavy.sh tests/run.sh --part build $F || exit 1
+[[ $(grep -v '^ \*' out/c/clever_evm.c | grep -c '__builtin_trap()' || true) == 0 ]] || fail "a trap call in the emitted C"
+step "differential (revm 27.1.0, alloy-rlp, alloy-trie; -O2, ASan/UBSan, both Wasm builds)"
+tools/heavy.sh tests/run.sh --part diff $F || exit 1
+step "EEST state tests, dist/"
+tools/heavy.sh tests/run.sh --part eest $F || exit 1
+echo "== ok"

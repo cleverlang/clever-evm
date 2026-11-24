@@ -181,11 +181,14 @@ def main():
     ap.add_argument("--n", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep")
+    ap.add_argument("--driver", default=OURS, help="the C driver, or a .wasm module (run by tests/wasm/txrun.mjs)")
     a = ap.parse_args()
     r = random.Random(a.seed)
     cases = [gen_case(r) for _ in range(a.n)]
     text = "\n".join(cases) + "\n"
-    ours = dt.run([OURS], text)
+    cmd = (["node", "--no-maglev", os.path.join(ROOT, "tests", "wasm", "txrun.mjs"), a.driver]
+           if a.driver.endswith(".wasm") else [a.driver])
+    ours = dt.run(cmd, text)
     ref = dt.run([REVM, "tx"], text)
     if len(ours) != len(cases) or len(ref) != len(cases):
         raise SystemExit(f"line counts: cases {len(cases)} clever {len(ours)} revm {len(ref)}")
@@ -198,7 +201,7 @@ def main():
             bad.append((c, x, y))
         cl = norm(y, c).split()[0]
         classes[cl] = classes.get(cl, 0) + 1
-    print(f"txtest seed {a.seed}: {a.n} transactions, {len(bad)} disagreements, {skipped} unsupported, "
+    print(f"txtest {os.path.basename(a.driver)} seed {a.seed}: {a.n} transactions, {len(bad)} disagreements, {skipped} unsupported, "
           + ", ".join(f"{k} {v}" for k, v in sorted(classes.items())))
     if a.keep and bad:
         with open(a.keep, "w") as f:

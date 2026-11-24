@@ -84,6 +84,7 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--fails")
     ap.add_argument("--json")
+    ap.add_argument("--driver", default=DRIVER)
     a = ap.parse_args()
     forks = list(FORKS) if a.fork == "all" else [a.fork]
     cases = []      # (file, name, fork, index, expect_exception, root, logs, line)
@@ -102,7 +103,7 @@ def main():
                     cases.append((rel, name, fork, k, "expectException" in p, p["hash"], p["logs"],
                                   line_for(t, fork, p)))
     text = "\n".join(c[-1] for c in cases) + "\n"
-    out = subprocess.run([DRIVER], input=text, capture_output=True, text=True).stdout.splitlines()
+    out = subprocess.run([a.driver], input=text, capture_output=True, text=True).stdout.splitlines()
     if len(out) != len(cases):
         raise SystemExit(f"driver printed {len(out)} lines for {len(cases)} tests")
     passed, failed, fails = 0, 0, []

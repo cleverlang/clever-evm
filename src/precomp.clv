@@ -1,0 +1,359 @@
+package evm
+
+// The precompiled contracts (execution-specs vm/precompiled_contracts/): run on the call
+// data src[0 .. n), the output written to out. Each returns (status, gas used, output
+// length): PC_OK; PC_FAIL (an exceptional halt: all the call's gas is consumed); or
+// PC_UNSUPPORTED (not implemented here: the transaction stops with ST_UNSUPPORTED).
+//   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x09 blake2f
+// The others (modexp, the alt_bn128 group, KZG point evaluation, BLS12-381) are
+// PC_UNSUPPORTED for now.
+
+const PC_OK: U64 = 0u64
+const PC_FAIL: U64 = 1u64
+const PC_UNSUPPORTED: U64 = 2u64
+
+instance K256Fp = MontField(4, [0xFFFFFFFEFFFFFC2F, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
+  0xFFFFFFFFFFFFFFFF])
+instance K256Fn = MontField(4, [0xBFD25E8CD0364141, 0xBAAEDCE6AF48A03B, 0xFFFFFFFFFFFFFFFE,
+  0xFFFFFFFFFFFFFFFF])
+instance Secp256k1 = ShortWeierstrass(K256Fp, K256Fn,
+  [0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+  [0x0000000000000007, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000],
+  [0x59F2815B16F81798, 0x029BFCDB2DCE28D9, 0x55A06295CE870B07, 0x79BE667EF9DCBBAC],
+  [0x9C47D08FFB10D4B8, 0xFD17B448A6855419, 0x5DA4FBFC0E1108A8, 0x483ADA7726A3C465],
+  [0xC1396C28719501EE, 0x9CF0497512F58995, 0x6E64479EAC3434E9, 0x7AE96A2B657C0710],
+  [0xDF02967C1B23BD72, 0x122E22EA20816678, 0xA5261C028812645A, 0x5363AD4CC05C30E0],
+  [0x6F547FA90ABFE4C3, 0xE4437ED6010E8828, 0x0000000000000000, 0x0000000000000000],
+  [0xD765CDA83DB1562C, 0x8A280AC50774346D, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF],
+  [0xE893209A45DBB031, 0x3DAA8A1471E8CA7F, 0xE86C90E49284EB15, 0x3086D221A7D46BCD],
+  [0x1571B4AE8AC47F71, 0x221208AC9DF506C6, 0x6F547FA90ABFE4C4, 0xE4437ED6010E8828])
+
+// byte i of src[0 .. n), zero beyond n (call data is right-padded with zeros)
+inline fun inByte(src: &Slice<U8>, n: U64, i: U64): U8 = if (i < n && i < src.len) { src[i] } else { 0u8 }
+
+// ---- 0x01 ecrecover ----
+
+// the 20-byte address of the signer of hash h with (v, r, s), left-padded to 32 bytes in
+// out; (true, 32), or (false, 0) for an invalid signature (an empty output, not a failure)
+fun ecrecover(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  var h: Array<U8, 32> = [0u8; 32]
+  var r: Array<U8, 32> = [0u8; 32]
+  var s: Array<U8, 32> = [0u8; 32]
+  var vhi = 0u8
+  for (i in 0u64 until 32u64) {
+    h[i] = inByte(src, n, i)
+    r[i] = inByte(src, n, 64u64 + i)
+    s[i] = inByte(src, n, 96u64 + i)
+    if (i < 31u64) { vhi = vhi | inByte(src, n, 32u64 + i) }
+  }
+  val v = inByte(src, n, 63u64)
+  if (vhi != 0u8 || (v != 27u8 && v != 28u8)) { return false }
+  val rr = K256Fn.fromBytes(r)
+  val ss = K256Fn.fromBytes(s)
+  if (!rr.ok || !ss.ok || K256Fn.isZero(rr.v) || K256Fn.isZero(ss.v)) { return false }
+  var comp: Array<U8, 65> = [0u8; 65]
+  comp[0] = if (v == 28u8) { 3u8 } else { 2u8 }
+  for (i in 0u64 until 32u64) { comp[1u64 + i] = r[i] }
+  val rp = Secp256k1.decode(comp, 33u32)
+  if (!rp.ok) { return false }
+  var ei: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 32u64) {
+    val k = 31u64 - i
+    ei[(k >> 3) & 3u64] = ei[(k >> 3) & 3u64] | (h[i].toU64() << ((k & 7u64) << 3))
+  }
+  val em = K256Fn.toMont(Secp256k1.reduceToScalar(ei))
+  val ri = K256Fn.inv(rr.v)
+  val u1 = K256Fn.fromMont(K256Fn.mul(K256Fn.neg(em), ri))
+  val u2 = K256Fn.fromMont(K256Fn.mul(ss.v, ri))
+  val q = Secp256k1.mul2(Secp256k1.G, u1, rp.p, u2)
+  var enc: Array<U8, 65> = [0u8; 65]
+  if (!Secp256k1.encode(enc, q)) { return false }
+  val a = keccak256Of(enc, 1u64, 64u64)
+  if (out.len < 32u64) { return false }
+  putBe32(out, 0u64, toAddr(a))
+  true
+}
+
+// ---- 0x02 sha256 (the Armv8 SHA-256 instructions where the C target has them) ----
+
+private const SHA256_K: Array<U32, 64> = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+fun sha256Compress(st: &mut Array<U32, 8>, blk: &Array<U8, 64>) {
+  val abcd0 = Vec<U32, 4>.load(st, 0)
+  val efgh0 = Vec<U32, 4>.load(st, 4)
+  var abcd = abcd0
+  var efgh = efgh0
+  var w0 = Vec<U32, 4>.loadBe(blk, 0)
+  var w1 = Vec<U32, 4>.loadBe(blk, 16)
+  var w2 = Vec<U32, 4>.loadBe(blk, 32)
+  var w3 = Vec<U32, 4>.loadBe(blk, 48)
+  for (i in 0u64 until 4u64) {
+    val t = 16u64 * i
+    val (abcd1, efgh1) = sha256Rounds4(abcd, efgh, w0 +% Vec<U32, 4>.load(SHA256_K, t))
+    val (abcd2, efgh2) = sha256Rounds4(abcd1, efgh1, w1 +% Vec<U32, 4>.load(SHA256_K, t + 4u64))
+    val (abcd3, efgh3) = sha256Rounds4(abcd2, efgh2, w2 +% Vec<U32, 4>.load(SHA256_K, t + 8u64))
+    val (abcd4, efgh4) = sha256Rounds4(abcd3, efgh3, w3 +% Vec<U32, 4>.load(SHA256_K, t + 12u64))
+    abcd = abcd4
+    efgh = efgh4
+    if (i < 3u64) {
+      w0 = sha256Sched4(w0, w1, w2, w3)
+      w1 = sha256Sched4(w1, w2, w3, w0)
+      w2 = sha256Sched4(w2, w3, w0, w1)
+      w3 = sha256Sched4(w3, w0, w1, w2)
+    }
+  }
+  (abcd0 +% abcd).store(st, 0)
+  (efgh0 +% efgh).store(st, 4)
+}
+
+fun sha256Of(src: &Slice<U8>, n: U64, out: &mut Slice<U8>) {
+  var st: Array<U32, 8> = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32,
+                           0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+  val full = n >> 6
+  var blk: Array<U8, 64> = [0u8; 64]
+  for (b in 0u64 until full) {
+    val o = b << 6
+    if (o > src.len || src.len - o < 64u64) { break }
+    blk.sub(0u64, 64u64).copyFrom(src.sub(o, 64u64))
+    sha256Compress(st, blk)
+  }
+  // the tail and the padding: one or two blocks
+  var last: Array<U8, 128> = [0u8; 128]
+  val t = n & 63u64
+  for (i in 0u64 until 64u64) {
+    if (i >= t) { break }
+    last[i] = inByte(src, n, (full << 6) +% i)
+  }
+  last[t & 63u64] = 0x80u8
+  val nb = if (t < 56u64) { 1u64 } else { 2u64 }
+  last.storeBe64((nb << 6) - 8u64, n << 3)
+  blk.sub(0u64, 64u64).copyFrom(last.sub(0u64, 64u64))
+  sha256Compress(st, blk)
+  if (nb == 2u64) {
+    blk.sub(0u64, 64u64).copyFrom(last.sub(64u64, 64u64))
+    sha256Compress(st, blk)
+  }
+  if (out.len < 32u64) { return }
+  for (i in 0u64 until 8u64) {
+    val w = st[i]
+    out[i << 2] = (w >> 24).truncU8()
+    out[(i << 2) + 1u64] = (w >> 16).truncU8()
+    out[(i << 2) + 2u64] = (w >> 8).truncU8()
+    out[(i << 2) + 3u64] = w.truncU8()
+  }
+}
+
+// ---- 0x03 ripemd160 ----
+
+private const RMD_R: Array<U8, 80> = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
+  3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
+  1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
+  4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13]
+private const RMD_RP: Array<U8, 80> = [
+  5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
+  6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
+  15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
+  8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
+  12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11]
+private const RMD_S: Array<U8, 80> = [
+  11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
+  7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
+  11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
+  11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
+  9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6]
+private const RMD_SP: Array<U8, 80> = [
+  8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
+  9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
+  9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
+  15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
+  8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11]
+private const RMD_K: Array<U32, 5> = [0x00000000u32, 0x5A827999u32, 0x6ED9EBA1u32, 0x8F1BBCDCu32, 0xA953FD4Eu32]
+private const RMD_KP: Array<U32, 5> = [0x50A28BE6u32, 0x5C4DD124u32, 0x6D703EF3u32, 0x7A6D76E9u32, 0x00000000u32]
+
+inline fun rmdF(j: U64, x: U32, y: U32, z: U32): U32 =
+  if (j < 16u64) { x ^ y ^ z } else if (j < 32u64) { (x & y) | (~x & z) }
+  else if (j < 48u64) { (x | ~y) ^ z } else if (j < 64u64) { (x & z) | (y & ~z) } else { x ^ (y | ~z) }
+
+fun rmdCompress(h: &mut Array<U32, 5>, blk: &Array<U8, 64>) {
+  var x: Array<U32, 16> = [0u32; 16]
+  for (i in 0u64 until 16u64) { x[i] = blk.loadLe32(i << 2) }
+  var a = h[0]
+  var b = h[1]
+  var c = h[2]
+  var d = h[3]
+  var e = h[4]
+  var ap = h[0]
+  var bp = h[1]
+  var cp = h[2]
+  var dp = h[3]
+  var ep = h[4]
+  for (j in 0u64 until 80u64) {
+    val g = (j >> 4) % 5u64
+    val t = rotl(a +% rmdF(j, b, c, d) +% x[RMD_R[j].toU64() & 15u64] +% RMD_K[g], RMD_S[j].toU32()) +% e
+    a = e
+    e = d
+    d = rotl(c, 10u32)
+    c = b
+    b = t
+    val tp = rotl(ap +% rmdF(79u64 - j, bp, cp, dp) +% x[RMD_RP[j].toU64() & 15u64] +% RMD_KP[g], RMD_SP[j].toU32()) +% ep
+    ap = ep
+    ep = dp
+    dp = rotl(cp, 10u32)
+    cp = bp
+    bp = tp
+  }
+  val t = h[1] +% c +% dp
+  h[1] = h[2] +% d +% ep
+  h[2] = h[3] +% e +% ap
+  h[3] = h[4] +% a +% bp
+  h[4] = h[0] +% b +% cp
+  h[0] = t
+}
+
+// the 20-byte digest, left-padded to 32 bytes
+fun ripemd160Of(src: &Slice<U8>, n: U64, out: &mut Slice<U8>) {
+  var h: Array<U32, 5> = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
+  val full = n >> 6
+  var blk: Array<U8, 64> = [0u8; 64]
+  for (b in 0u64 until full) {
+    val o = b << 6
+    if (o > src.len || src.len - o < 64u64) { break }
+    blk.sub(0u64, 64u64).copyFrom(src.sub(o, 64u64))
+    rmdCompress(h, blk)
+  }
+  var last: Array<U8, 128> = [0u8; 128]
+  val t = n & 63u64
+  for (i in 0u64 until 64u64) {
+    if (i >= t) { break }
+    last[i] = inByte(src, n, (full << 6) +% i)
+  }
+  last[t & 63u64] = 0x80u8
+  val nb = if (t < 56u64) { 1u64 } else { 2u64 }
+  last.storeLe64((nb << 6) - 8u64, n << 3)
+  blk.sub(0u64, 64u64).copyFrom(last.sub(0u64, 64u64))
+  rmdCompress(h, blk)
+  if (nb == 2u64) {
+    blk.sub(0u64, 64u64).copyFrom(last.sub(64u64, 64u64))
+    rmdCompress(h, blk)
+  }
+  if (out.len < 32u64) { return }
+  out.sub(0u64, 12u64).fill(0u8)
+  for (i in 0u64 until 5u64) { out.storeLe32(12u64 + (i << 2), h[i]) }
+}
+
+// ---- 0x09 blake2f (EIP-152) ----
+
+private const B2_IV: Array<U64, 8> = [
+  0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+  0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]
+private const B2_SIGMA: Array<U8, 160> = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+  11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+  7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+  9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+  2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+  12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+  13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+  6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+  10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
+
+inline fun b2mix(v: &mut Array<U64, 16>, a: U64, b: U64, c: U64, d: U64, x: U64, y: U64) {
+  val ia = a & 15u64
+  val ib = b & 15u64
+  val ic = c & 15u64
+  val id = d & 15u64
+  v[ia] = v[ia] +% v[ib] +% x
+  v[id] = rotr(v[id] ^ v[ia], 32u32)
+  v[ic] = v[ic] +% v[id]
+  v[ib] = rotr(v[ib] ^ v[ic], 24u32)
+  v[ia] = v[ia] +% v[ib] +% y
+  v[id] = rotr(v[id] ^ v[ia], 16u32)
+  v[ic] = v[ic] +% v[id]
+  v[ib] = rotr(v[ib] ^ v[ic], 63u32)
+}
+
+// input: rounds (4 bytes BE), h (8 x u64 LE), m (16 x u64 LE), t (2 x u64 LE), f (1 byte)
+fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
+  if (src.len < 213u64 || out.len < 64u64) { return }
+  var h: Array<U64, 8> = [0u64; 8]
+  var m: Array<U64, 16> = [0u64; 16]
+  for (i in 0u64 until 8u64) { h[i] = src.loadLe64(4u64 + (i << 3)) }
+  for (i in 0u64 until 16u64) { m[i] = src.loadLe64(68u64 + (i << 3)) }
+  val t0 = src.loadLe64(196u64)
+  val t1 = src.loadLe64(204u64)
+  val last = src[212] == 1u8
+  var v: Array<U64, 16> = [0u64; 16]
+  for (i in 0u64 until 8u64) {
+    v[i] = h[i]
+    v[i + 8u64] = B2_IV[i]
+  }
+  v[12] = v[12] ^ t0
+  v[13] = v[13] ^ t1
+  if (last) { v[14] = ~v[14] }
+  for (r in 0u64 until rounds) {
+    val s = (r % 10u64) << 4
+    b2mix(v, 0u64, 4u64, 8u64, 12u64, m[B2_SIGMA[s].toU64() & 15u64], m[B2_SIGMA[s + 1u64].toU64() & 15u64])
+    b2mix(v, 1u64, 5u64, 9u64, 13u64, m[B2_SIGMA[s + 2u64].toU64() & 15u64], m[B2_SIGMA[s + 3u64].toU64() & 15u64])
+    b2mix(v, 2u64, 6u64, 10u64, 14u64, m[B2_SIGMA[s + 4u64].toU64() & 15u64], m[B2_SIGMA[s + 5u64].toU64() & 15u64])
+    b2mix(v, 3u64, 7u64, 11u64, 15u64, m[B2_SIGMA[s + 6u64].toU64() & 15u64], m[B2_SIGMA[s + 7u64].toU64() & 15u64])
+    b2mix(v, 0u64, 5u64, 10u64, 15u64, m[B2_SIGMA[s + 8u64].toU64() & 15u64], m[B2_SIGMA[s + 9u64].toU64() & 15u64])
+    b2mix(v, 1u64, 6u64, 11u64, 12u64, m[B2_SIGMA[s + 10u64].toU64() & 15u64], m[B2_SIGMA[s + 11u64].toU64() & 15u64])
+    b2mix(v, 2u64, 7u64, 8u64, 13u64, m[B2_SIGMA[s + 12u64].toU64() & 15u64], m[B2_SIGMA[s + 13u64].toU64() & 15u64])
+    b2mix(v, 3u64, 4u64, 9u64, 14u64, m[B2_SIGMA[s + 14u64].toU64() & 15u64], m[B2_SIGMA[s + 15u64].toU64() & 15u64])
+  }
+  for (i in 0u64 until 8u64) { out.storeLe64(i << 3, h[i] ^ v[i] ^ v[i + 8u64]) }
+}
+
+// ---- dispatch ----
+
+// precompile `addr` on src[0 .. n) with `gas`; the output goes to out
+fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>): (U64, U64, U64) {
+  if (n > src.len) { return (PC_FAIL, gas, 0u64) }
+  val w = words(n)
+  when (addr) {
+    1u64 -> {
+      if (gas < 3000u64) { return (PC_FAIL, gas, 0u64) }
+      val ok = ecrecover(src, n, out)
+      (PC_OK, 3000u64, if (ok) { 32u64 } else { 0u64 })
+    }
+    2u64 -> {
+      val c = 60u64 +% w *% 12u64
+      if (gas < c || out.len < 32u64) { return (PC_FAIL, gas, 0u64) }
+      sha256Of(src, n, out)
+      (PC_OK, c, 32u64)
+    }
+    3u64 -> {
+      val c = 600u64 +% w *% 120u64
+      if (gas < c || out.len < 32u64) { return (PC_FAIL, gas, 0u64) }
+      ripemd160Of(src, n, out)
+      (PC_OK, c, 32u64)
+    }
+    4u64 -> {
+      val c = 15u64 +% w *% 3u64
+      if (gas < c || out.len < n) { return (PC_FAIL, gas, 0u64) }
+      if (n > 0u64) { out.sub(0u64, n).copyFrom(src.sub(0u64, n)) }
+      (PC_OK, c, n)
+    }
+    9u64 -> {
+      if (n != 213u64) { return (PC_FAIL, gas, 0u64) }
+      val rounds = (src[0].toU64() << 24) | (src[1].toU64() << 16) | (src[2].toU64() << 8) | src[3].toU64()
+      if (src[212] > 1u8) { return (PC_FAIL, gas, 0u64) }
+      if (gas < rounds || out.len < 64u64) { return (PC_FAIL, gas, 0u64) }
+      blake2f(src, rounds, out)
+      (PC_OK, rounds, 64u64)
+    }
+    else -> (PC_UNSUPPORTED, 0u64, 0u64)
+  }
+}

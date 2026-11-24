@@ -521,15 +521,14 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
         var good = true
         var outN = 0u64
         if (pre) {
-          if (to.w0 != 4u64) { return ST_UNSUPPORTED }
-          // identity: 15 + 3 per word
-          val pg = 15u64 +% words(il) *% 3u64
-          if (childGas < pg || il > rd.len) {
+          if (io > inb.len || inb.len - io < il) { return ST_HOST_WS }
+          val (pst, pcost, pout) = runPrecompile(to.w0, cx[CX_FORK], inb.sub(io, il), il, childGas, rd)
+          if (pst == PC_UNSUPPORTED) { return ST_UNSUPPORTED }
+          if (pst == PC_FAIL || pcost > childGas) {
             good = false
           } else {
-            if (il > 0u64 && io <= inb.len && inb.len - io >= il) { rd.sub(0u64, il).copyFrom(inb.sub(io, il)) }
-            outN = il
-            wrw(res, R_GAS, rdw(res, R_GAS) +% (childGas - pg))
+            outN = pout
+            wrw(res, R_GAS, rdw(res, R_GAS) +% (childGas - pcost))
           }
         } else {
           wrw(res, R_GAS, rdw(res, R_GAS) +% childGas)
@@ -984,23 +983,20 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
         noPre = true
       }
     }
-    if (!noPre && isPrecompile(to, cx[CX_NPRE]) && to.w0 != 4u64) {
-      out[0] = TX_HOST; out[1] = ST_UNSUPPORTED; return TX_HOST
-    }
     initFrame(fs, 0u64, FK_CALL, codeId, tb, to, sender, value, false, 0u64, 0u64, cdata.len, 0u64, 0u64,
               0u64, jCount(jr), res, gas)
     cx[CX_FRAMES] = 1u64
     if (!enterEffects(at, FK_CALL, sb, tb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
     if (!noPre && isPrecompile(to, cx[CX_NPRE])) {
-      // identity at the top level
-      val pg = 15u64 +% words(cdata.len) *% 3u64
-      if (gas < pg || cdata.len > rd.len) {
+      // a precompile at the top level
+      val (pst, pcost, pout) = runPrecompile(to.w0, fork, cdata, cdata.len, gas, rd)
+      if (pst == PC_UNSUPPORTED) { out[0] = TX_HOST; out[1] = ST_UNSUPPORTED; return TX_HOST }
+      if (pst == PC_FAIL || pcost > gas) {
         jRevert(st, tt, at, jr, fw(fs, 0u64, FR_JMARK))
         status = ST_OOG
       } else {
-        rd.sub(0u64, cdata.len).copyFrom(cdata)
-        res[R_GAS] = gas - pg
-        res[R_RDLEN] = cdata.len
+        res[R_GAS] = gas - pcost
+        res[R_RDLEN] = pout
         status = ST_RETURN
       }
     } else {

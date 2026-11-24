@@ -133,18 +133,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--driver", default=OURS)
     a = ap.parse_args()
     r = random.Random(a.seed)
     rc = rlp_cases(r, a.n)
     t = "\n".join(rc) + "\n"
-    bad_r = compare("rlp", rc, run([OURS, "rlp"], t), run([REF, "rlp"], t))
+    bad_r = compare("rlp", rc, run([a.driver, "rlp"], t), run([REF, "rlp"], t))
     ok = sum(1 for x in run([REF, "rlp"], t) if x == "ok")
     mc = [mpt_case(r) for _ in range(max(1, a.n // 10))]
     # an empty key is only legal alone; the generator's empty-key strings are "-" keys
     mc = [c for c in mc if ":-" not in c and not c.startswith("-:") and ",-:" not in c]
     t = "\n".join(mc) + "\n"
-    bad_m = compare("mpt", mc, run([OURS, "mpt"], t), run([REF, "mpt"], t))
-    print(f"trietest seed {a.seed}: rlp {len(rc)} cases ({ok} canonical), {len(bad_r)} disagreements; "
+    bad_m = compare("mpt", mc, run([a.driver, "mpt"], t), run([REF, "mpt"], t))
+    print(f"trietest {os.path.basename(a.driver)} seed {a.seed}: rlp {len(rc)} cases ({ok} canonical), {len(bad_r)} disagreements; "
           f"mpt {len(mc)} tries, {len(bad_m)} disagreements")
     for c, x, y in (bad_r + bad_m)[:5]:
         print(f"case   {c[:300]}\n  clever {x}\n  ref    {y}")

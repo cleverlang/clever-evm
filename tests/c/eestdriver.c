@@ -114,9 +114,30 @@ static void run_line(char *line) {
   char *part[7];
   if (split(line, '|', part, 7) < 7) { printf("host input\n"); return; }
   uint64_t fork = strtoull(part[0], NULL, 10);
-  clever_evm_table_init(at, AT_W);
-  clever_evm_table_init(st, ST_W);
-  clever_evm_table_init(tt, TT_W);
+  // tables sized for this test: the prestate plus what the gas can add (a new account
+  // costs at least 2600 gas when cold, a new slot 2100, a new transient slot 100), at most
+  // half full
+  uint64_t gl;
+  {
+    char tmp[64];
+    const char *g = strchr(part[3], ',');
+    size_t n = g ? strcspn(g + 1, ",") : 0;
+    if (n > 60) n = 60;
+    memcpy(tmp, g ? g + 1 : "0", n);
+    tmp[n] = 0;
+    gl = strtoull(tmp, NULL, 16);
+  }
+  uint64_t items = 64;
+  for (const char *c = part[2]; *c; c++) items += (*c == ';' || *c == '.' || *c == ':');
+  uint64_t na = items + gl / 2000, nt = 64 + gl / 90;
+  uint64_t ac = 64, sc = 64, tc = 64;
+  while (ac < 2 * na && 8 + 16 * ac * 2 <= AT_W) ac *= 2;
+  while (sc < 2 * na && 8 + 16 * sc * 2 <= ST_W) sc *= 2;
+  while (tc < 2 * nt && 8 + 16 * tc * 2 <= TT_W) tc *= 2;
+  uint64_t atw = 8 + 16 * ac, stw = 8 + 16 * sc, ttw = 8 + 16 * tc;
+  clever_evm_table_init(at, atw);
+  clever_evm_table_init(st, stw);
+  clever_evm_table_init(tt, ttw);
   clever_evm_code_init(ct, CT_W);
   // env
   char *e[7];
@@ -138,7 +159,7 @@ static void run_line(char *line) {
     wordz(f[0], ad);
     wordz(f[1], bal);
     size_t cl = unhex(f[3], strlen(f[3]), buf);
-    if (!clever_evm_account_put(at, AT_W, ct, CT_W, ca, CA_B, ja, JA_W, ad, 4, bal, 4, strtoull(f[2], NULL, 16), buf, cl)) {
+    if (!clever_evm_account_put(at, atw, ct, CT_W, ca, CA_B, ja, JA_W, ad, 4, bal, 4, strtoull(f[2], NULL, 16), buf, cl)) {
       printf("host load\n");
       return;
     }
@@ -151,7 +172,7 @@ static void run_line(char *line) {
         uint64_t k[4], v[4];
         wordz(kv, k);
         wordz(colon + 1, v);
-        clever_evm_storage_put(at, AT_W, st, ST_W, ad, 4, k, 4, v, 4);
+        clever_evm_storage_put(at, atw, st, stw, ad, 4, k, 4, v, 4);
         kv = dot ? dot + 1 : NULL;
       }
     }
@@ -213,14 +234,14 @@ static void run_line(char *line) {
   env[4 * 15] = nb;
   txw[28] = nb;
   jr[0] = 0;
-  uint64_t r = clever_evm_transact(fork, txw, 32, cdata, dl, al, ap, env, sizeof env / 8, bh, 4 * 256, at, AT_W,
-                                   st, ST_W, tt, TT_W, ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W,
+  uint64_t r = clever_evm_transact(fork, txw, 32, cdata, dl, al, ap, env, sizeof env / 8, bh, 4 * 256, at, atw,
+                                   st, stw, tt, ttw, ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W,
                                    stk, mem, MEM_B, inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
   if (r == 64) {
     if (out[1] == 68) printf("unsupported\n"); else printf("host %llu\n", (unsigned long long)out[1]);
     return;
   }
-  uint64_t s = clever_evm_state_root(at, AT_W, st, ST_W, ct, CT_W, rec, REC_W, kb, KB_B, vb, VB_B, ko, KO_W, vo,
+  uint64_t s = clever_evm_state_root(at, atw, st, stw, ct, CT_W, rec, REC_W, kb, KB_B, vb, VB_B, ko, KO_W, vo,
                                      KO_W, fr, FR_W, ws, WS_B, root, 4);
   if (s != 0) { printf("host root %llu\n", (unsigned long long)s); return; }
   uint64_t lh[4];
