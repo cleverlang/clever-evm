@@ -322,12 +322,16 @@ def norm(line, case):
         return "invalid"
     # a successful creation: revm reports the deployed code as the output (not consensus
     # data; the post-state's code hash covers it)
-    f = line.split(" ")
     body = case[2:] if case.startswith("P!") else case
     txs = body.split("|")[1:]
-    if len(txs) == 1 and txs[0].split(",")[1] == "-" and f[0] == "ok":
-        f[2] = "-"
-    return " ".join(f)
+    head, sep, post = line.partition(" | ")
+    heads = head.split(" ; ")
+    for i, h in enumerate(heads):
+        f = h.split(" ")
+        if i < len(txs) and txs[i].split(",")[1] == "-" and f[0] == "ok":
+            f[2] = "-"
+        heads[i] = " ".join(f)
+    return " ; ".join(heads) + sep + post
 
 
 def main():
