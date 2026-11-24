@@ -45,6 +45,8 @@ def main():
     out.append("- Both engines run the same transaction from the same prestate (bench/cases.py), and before "
                "any timing the outcome, gas used, output, logs and the whole post-state must be identical "
                "(tests/txtest.py's comparison). Every timed run checks gas and status again.")
+    out.append("- revm's transaction is built once, outside the timed loop, and cloned per iteration "
+               "(`transact` takes it by value), as the Clever driver parses its case once.")
     out.append("- clever-evm undoes each transaction with `clever_evm_rollback` (its journal, backwards), "
                "inside the timed loop: the counterpart of revm discarding its state diff.")
     out.append("- Each engine runs 5 times, alternating which goes first; each run times enough "
@@ -80,7 +82,8 @@ def main():
                "secp256k1-specific implementation like libsecp256k1 (2.5x slower); the trie builder is 20% "
                "slower than alloy-trie's HashBuilder; KECCAK256 and 256-bit MUL/MOD loops are within 5-9%.")
     out.append("- These numbers come from one run on one machine and move by a few percent between runs. "
-               "Raw medians and every round are in out/bench/*.json.")
+               f"Raw medians and every round are in {os.path.relpath(os.path.abspath(sys.argv[1]), ROOT)} "
+               f"(clever-evm {commit}).")
     print("\n".join(out))
 
 
