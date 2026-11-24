@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes BENCHMARKS.md from a bench/txrun.py result file (out/bench/tx_*.json).
 
-    python3 -I bench/write_md.py out/bench/tx_r2.json > BENCHMARKS.md
+    python3 -I bench/write_md.py out/bench/tx_r2.json [COMMIT_MEASURED] > BENCHMARKS.md
 """
 import json
 import os
@@ -26,7 +26,7 @@ def verdict(x):
 def main():
     rows = json.load(open(sys.argv[1]))
     cpu = sh("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor()
-    commit = sh("git", "-C", ROOT, "rev-parse", "--short", "HEAD")
+    commit = sys.argv[2] if len(sys.argv) > 2 else sh("git", "-C", ROOT, "rev-parse", "--short", "HEAD")
     pin = open(os.path.join(ROOT, "deps", "clever", "COMMIT")).read().split()[0]
     wins = sum(1 for r in rows if r["speedup"] > 1.03)
     losses = sum(1 for r in rows if r["speedup"] < 0.97)
@@ -70,6 +70,15 @@ def main():
                "with no `unsafe`, and with the same buffers on C, Wasm and RV32IM. Those guarantees cost "
                "some speed (bounds that cannot be discharged become branches); the losses above include "
                "that cost.")
+    out.append("- evmone was not built or measured: revm is the only EVM baseline here.")
+    out.append("- The small rows (erc20 transfer, the swap, swap_math: 1 to 6 us) measure per-transaction "
+               "overhead (validation, warm-up of the precompile addresses, gas purchase and refund, the "
+               "end-of-transaction work; on our side the rollback too) as much as interpretation.")
+    out.append("- Where it loses: 256-bit division by a multi-limb divisor (divmod256, sha1_divs, and the "
+               "MULMOD-heavy weierstrudel) goes through the general Knuth loop over fixed arrays, where ruint is "
+               "much tighter; ecrecover runs on the generic MontField/ShortWeierstrass curve kit, not on a "
+               "secp256k1-specific implementation like libsecp256k1 (2.5x slower); the trie builder is 20% "
+               "slower than alloy-trie's HashBuilder; KECCAK256 and 256-bit MUL/MOD loops are within 5-9%.")
     out.append("- These numbers come from one run on one machine and move by a few percent between runs. "
                "Raw medians and every round are in out/bench/*.json.")
     print("\n".join(out))
