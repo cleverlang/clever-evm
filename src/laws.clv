@@ -243,6 +243,42 @@ law mod_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(mod256(w(a0, a1, a2, a3
     unfold «evm::mod256» «evm::divmod256» «evm::isZero» «evm::z256» w
     simp
 
+// SDIV, SMOD, ADDMOD and MULMOD by zero give zero; EXP with exponent 0 gives 1
+law sdiv_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(sdiv256(w(a0, a1, a2, a3), z256()))
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::sdiv256» «evm::div256» «evm::divmod256» «evm::isZero» «evm::abs256» «evm::isNeg» «evm::neg256» «evm::sub256» w
+    unfold «evm::z256»
+    by_cases h : a3 >>> 63 = 0 <;> simp [h]
+
+law smod_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(smod256(w(a0, a1, a2, a3), z256()))
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::smod256» «evm::mod256» «evm::divmod256» «evm::isZero» «evm::abs256» «evm::isNeg» «evm::neg256» «evm::sub256» w
+    unfold «evm::z256»
+    by_cases h : a3 >>> 63 = 0 <;> simp [h]
+
+law addmod_zero(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
+  isZero(addmod256(w(a0, a1, a2, a3), w(b0, b1, b2, b3), z256()))
+  proof by lean:
+    intro a0 a1 a2 a3 b0 b1 b2 b3
+    unfold «evm::addmod256» «evm::isZero» «evm::z256» w
+    simp
+
+law mulmod_zero(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
+  isZero(mulmod256(w(a0, a1, a2, a3), w(b0, b1, b2, b3), z256()))
+  proof by lean:
+    intro a0 a1 a2 a3 b0 b1 b2 b3
+    unfold «evm::mulmod256» «evm::isZero» «evm::z256» w
+    simp
+
+law exp_zero(a0: U64, a1: U64, a2: U64, a3: U64): eq256(exp256(w(a0, a1, a2, a3), z256()), u256(1u64))
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::exp256» «evm::eq256» «evm::u256» «evm::z256» «evm::bitLen256» w
+    simp
+    refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩ <;> rfl
+
 // ---- gas ----
 
 // the memory cost is monotone in the size (sizes below 2^27 words: 4 GiB, the engine's cap)

@@ -48,11 +48,12 @@ part_proofs() {
   laws=$(grep -c '^proven' "$OUT/laws.log" || true)
   [[ $laws == $(grep -c '^law ' src/laws.clv) ]] || fail "$laws laws proven of $(grep -c '^law ' src/laws.clv)"
   $C prove tests/neg/false_law.clv > "$OUT/neg.log" 2>&1
-  grep -q '^FAILED *neg_add_is_sub' "$OUT/neg.log" || { cat "$OUT/neg.log"; fail "the negative control law was not rejected"; }
+  [[ $(grep -c '^FAILED' "$OUT/neg.log") == $(grep -c '^law ' tests/neg/false_law.clv) ]] && ! grep -q '^proven' "$OUT/neg.log" \
+    || { cat "$OUT/neg.log"; fail "a negative-control law was not rejected"; }
   tn=$([[ $full == 1 ]] && echo 20000 || echo 2000)
   $C test tests/laws/tested.clv --n $tn > "$OUT/tested.log" 2>&1 || { cat "$OUT/tested.log"; fail "a tested law fails"; }
   grep -q ", 0 failed, 0 untested" "$OUT/tested.log" || { cat "$OUT/tested.log"; fail "a tested law fails"; }
-  echo "   $laws laws proven by the kernel (each alone), the negative control rejected; $(grep -c . tests/tested_laws.txt) tested (--n $tn)"
+  echo "   $laws laws proven by the kernel (each alone), the $(grep -c '^law ' tests/neg/false_law.clv) negative controls (simp, bv, decide, lean) rejected; $(grep -c . tests/tested_laws.txt) tested (--n $tn)"
 }
 part_build() {
   for t in c wasm; do
