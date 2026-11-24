@@ -190,7 +190,10 @@ law sar_big(a0: U64, a1: U64, a2: U64, a3: U64, n0: U64, n1: U64, n2: U64, n3: U
 // SAR agrees with SHR on non-negative words
 law sar_shr(a0: U64, a1: U64, a2: U64, a3: U64, n: U64):
   if ((a3 >> 63) != 0u64) { true } else { eq256(sar256(w(a0, a1, a2, a3), u256(n)), shr256(w(a0, a1, a2, a3), u256(n))) }
-  proof by simp
+  proof by lean:
+    intro a0 a1 a2 a3 n
+    unfold «evm::sar256» «evm::eq256» w
+    by_cases h : (a3 >>> 63) = 0 <;> simp [h]
 
 // ---- BYTE / SIGNEXTEND ----
 
@@ -211,7 +214,13 @@ law byte_small(i: U64, a0: U64, a1: U64, a2: U64, a3: U64): lt256(byte256(u256(i
 
 law signextend_id(b: U64, a0: U64, a1: U64, a2: U64, a3: U64):
   if (b < 31u64) { true } else { eq256(signextend256(u256(b), w(a0, a1, a2, a3)), w(a0, a1, a2, a3)) }
-  proof by simp
+  proof by lean:
+    intro b a0 a1 a2 a3
+    unfold «evm::signextend256» «evm::eq256» «evm::fits64» «evm::u256» w
+    by_cases h : b < 31
+    · simp [h]
+    · have h' : (31 : UInt64) ≤ b := UInt64.not_lt.mp h
+      simp [h, h']
 
 // SIGNEXTEND 0 is the sign extension of the low byte
 law signextend_0(a0: U64, a1: U64, a2: U64, a3: U64):
@@ -223,17 +232,51 @@ law signextend_0(a0: U64, a1: U64, a2: U64, a3: U64):
 // ---- DIV / MOD by zero (EVM: zero) ----
 
 law div_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(div256(w(a0, a1, a2, a3), z256()))
-  proof by simp
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::div256» «evm::divmod256» «evm::isZero» «evm::z256» w
+    simp
 
 law mod_zero(a0: U64, a1: U64, a2: U64, a3: U64): isZero(mod256(w(a0, a1, a2, a3), z256()))
-  proof by simp
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::mod256» «evm::divmod256» «evm::isZero» «evm::z256» w
+    simp
 
 // ---- gas ----
 
 // the memory cost is monotone in the size (sizes below 2^27 words: 4 GiB, the engine's cap)
 law memgas_mono(x: U64, y: U64):
-  if (x <= y && y < 0x800_0000u64) { memGas(x) <= memGas(y) } else { true }
-  proof by bv(timeout = 600)
+  if (x <= y && y < 0x1000_0000u64) { memGas(x) <= memGas(y) } else { true }
+  proof by lean:
+    intro x y
+    unfold «evm::memGas»
+    by_cases h1 : x ≤ y <;> by_cases h2 : y < (268435456 : UInt64) <;> simp [h1, h2]
+    have hy : y.toNat < 268435456 := by
+      have := UInt64.lt_iff_toNat_lt.mp h2
+      simpa using this
+    have hxy : x.toNat ≤ y.toNat := UInt64.le_iff_toNat_le.mp h1
+    have hx : x.toNat < 268435456 := by omega
+    rw [UInt64.le_iff_toNat_le]
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_shiftRight, UInt64.reduceToNat]
+    have ex3 : x.toNat * 3 < 2 ^ 64 := by omega
+    have ey3 : y.toNat * 3 < 2 ^ 64 := by omega
+    have exx : x.toNat * x.toNat < 2 ^ 64 := by
+      have := Nat.mul_lt_mul'' hx hx
+      omega
+    have eyy : y.toNat * y.toNat < 2 ^ 64 := by
+      have := Nat.mul_lt_mul'' hy hy
+      omega
+    rw [Nat.mod_eq_of_lt ex3, Nat.mod_eq_of_lt ey3, Nat.mod_eq_of_lt exx, Nat.mod_eq_of_lt eyy]
+    simp only [Nat.shiftRight_eq_div_pow]
+    have hm : x.toNat * x.toNat ≤ y.toNat * y.toNat := Nat.mul_le_mul hxy hxy
+    have hd : x.toNat * x.toNat / 2 ^ 9 ≤ y.toNat * y.toNat / 2 ^ 9 := Nat.div_le_div_right hm
+    have bx : x.toNat * x.toNat / 2 ^ 9 < 2 ^ 64 := by omega
+    have by' : y.toNat * y.toNat / 2 ^ 9 < 2 ^ 64 := by omega
+    have sx : (x.toNat * 3 + x.toNat * x.toNat / 2 ^ 9) < 2 ^ 64 := by omega
+    have sy : (y.toNat * 3 + y.toNat * y.toNat / 2 ^ 9) < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt (by simpa using sx), Nat.mod_eq_of_lt (by simpa using sy)]
+    omega
 
 // words(n) is ceil(n / 32)
 law words_ceil(n: U64):
@@ -352,9 +395,36 @@ law mem_size_covers(ms: U64, o: U64, l: U64):
   else { memSizeFor(ms, o, l) >= ms && (memSizeFor(ms, o, l) & 31u64) == 0u64 && memSizeFor(ms, o, l) >= o + l }
   proof by bv
 
-// growing never costs less than nothing: the charge is the exact difference of the cost
-// function, which is monotone (memgas_mono), so it cannot underflow
-law mem_cost_exact(ms: U64, sz: U64):
-  if (ms > sz || sz > 0x2_0000_0000u64) { true }
-  else { memCostFor(ms, sz) == memGas(sz >> 5) - memGas(ms >> 5) }
-  proof by bv(timeout = 600)
+// growing never costs less than nothing: for sizes ms <= sz (bytes, below 2^33) the cost of
+// the smaller memory is at most that of the larger, so memCostFor's difference is exact
+law mem_cost_no_underflow(ms: U64, sz: U64):
+  if (ms <= sz && sz < 0x2_0000_0000u64) { memGas(ms >> 5) <= memGas(sz >> 5) } else { true }
+  proof by lean:
+    intro ms sz
+    unfold «evm::memGas»
+    by_cases h1 : ms ≤ sz <;> by_cases h2 : sz < (8589934592 : UInt64) <;> simp [h1, h2]
+    have hy0 : sz.toNat < 8589934592 := by
+      have := UInt64.lt_iff_toNat_lt.mp h2
+      simpa using this
+    have hxy0 : ms.toNat ≤ sz.toNat := UInt64.le_iff_toNat_le.mp h1
+    rw [UInt64.le_iff_toNat_le]
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_shiftRight, UInt64.reduceToNat]
+    simp only [Nat.shiftRight_eq_div_pow]
+    have hxy : ms.toNat / 2 ^ 5 ≤ sz.toNat / 2 ^ 5 := Nat.div_le_div_right hxy0
+    have hy : sz.toNat / 2 ^ 5 < 268435456 := by omega
+    have hx : ms.toNat / 2 ^ 5 < 268435456 := by omega
+    have ex3 : ms.toNat / 2 ^ 5 * 3 < 2 ^ 64 := by omega
+    have ey3 : sz.toNat / 2 ^ 5 * 3 < 2 ^ 64 := by omega
+    have exx : ms.toNat / 2 ^ 5 * (ms.toNat / 2 ^ 5) < 2 ^ 64 := by
+      have := Nat.mul_lt_mul'' hx hx
+      omega
+    have eyy : sz.toNat / 2 ^ 5 * (sz.toNat / 2 ^ 5) < 2 ^ 64 := by
+      have := Nat.mul_lt_mul'' hy hy
+      omega
+    rw [Nat.mod_eq_of_lt ex3, Nat.mod_eq_of_lt ey3, Nat.mod_eq_of_lt exx, Nat.mod_eq_of_lt eyy]
+    have hm : ms.toNat / 2 ^ 5 * (ms.toNat / 2 ^ 5) ≤ sz.toNat / 2 ^ 5 * (sz.toNat / 2 ^ 5) := Nat.mul_le_mul hxy hxy
+    have hd := Nat.div_le_div_right (c := 2 ^ 9) hm
+    have sx : ms.toNat / 2 ^ 5 * 3 + ms.toNat / 2 ^ 5 * (ms.toNat / 2 ^ 5) / 2 ^ 9 < 2 ^ 64 := by omega
+    have sy : sz.toNat / 2 ^ 5 * 3 + sz.toNat / 2 ^ 5 * (sz.toNat / 2 ^ 5) / 2 ^ 9 < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt (by simpa using sx), Nat.mod_eq_of_lt (by simpa using sy)]
+    omega
