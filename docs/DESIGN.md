@@ -57,40 +57,112 @@ src/laws.clv     kernel-proved laws; src/tested.clv the property-tested ones
 
 ## 3. Interpreter
 
-- **Stack.** A frame's stack is a 4096-limb window of the workspace (1024 words x 4
-  limbs, word k at limbs 4k .. 4k+3, little-endian limbs). The loop checks
-  `stk.len >= 4096` once on entry. Every access is `stk[(4*i + k) & 4095]`, so the bounds
-  check is discharged by the fact engine for free. Stack height is validated once per
-  opcode from a 256-entry table (`need`, `maxBefore`), as evmone's baseline interpreter
-  does. After that check the masks never actually wrap.
+- **Stack.** The running frame's stack is an `Array<U64, 4096>` (1024 words x 4 limbs,
+  word k at limbs 4k .. 4k+3, little-endian limbs), so `stk[((i & 1023) << 2) + k]` needs
+  no fact at all. (A `Slice` window with masked indices was tried first: the fact engine
+  ran out of budget on the big loop and kept 84 trap sites.) Stack height is checked once
+  per opcode from the 256-entry table (`need`, `limit`), as one unsigned compare. A
+  suspended frame's items are saved to the stack-save area and restored on return: a
+  call copies the caller's `sp` words, nothing else.
+- **Dispatch.** One `when` over the opcode, every opcode an arm (PUSH1..32, DUP, SWAP and
+  LOG as multi-label arms), which clang turns into one jump table. The hot opcodes are
+  inline in the loop. The cold ones (LOG, KECCAK256, copies, storage, RETURN/REVERT, EXP,
+  the environment) are in `coldOp`, out of line, called from two sites so clang keeps it
+  out of the loop's registers. The frame state travels through a 16-word array.
 - **Code.** Analysis copies the code into the code arena with 33 zero bytes of padding
   (as revm's `LegacyAnalyzedBytecode` does) and builds a JUMPDEST bitmap. PUSH1..PUSH32
-  then read fixed windows with `loadBe64` without a per-byte bound. Analysis is cached
-  per code hash in the state tables. Benchmarks analyze once on both sides.
+  then read fixed windows with `loadBe64` without a per-byte bound. A code entry is made
+  once per code (when the host loads an account, or when CREATE deposits).
 - **Gas.** `U64` gas left, static cost from the opcode table, dynamic costs computed with
-  overflow-safe arithmetic (any size above 2^32 is out of gas before it is squared).
+  overflow-safe arithmetic (any offset or size above 2^32 is out of gas before it is
+  squared). CALL computes its memory cost without growing memory, charges, then grows.
 - **Memory.** One shared byte arena for all frames (revm `SharedMemory`): a frame owns
-  `[base, base + msize)`. Expansion zero-fills.
-- **Calls (planned).** An explicit frame stack in the workspace, with no recursion. The
-  child's stack window and memory base follow the parent's. The journal records every
-  state write (account fields, storage, transient storage, logs count, warm sets). A
-  reverted frame rolls back to its journal mark.
+  `mem[base ..)`, and a child starts where its caller's memory ends. MLOAD/MSTORE inside
+  the current size skip the expansion path.
+- **World requests.** CALL*, CREATE*, SELFDESTRUCT and the account opcodes stop the loop
+  with `ST_WORLD` and the op's pc; `src/world.clv` runs them and resumes the frame. The
+  loop's whole state is in `res` (pc, sp, gas, msize, refund, log counters, return data
+  length, the executing account, static), so a frame can be suspended at any op.
+- **Frames.** An explicit frame stack (`fs`, 48 words a frame), no recursion. Call data
+  is copied to the input arena, the output to the return-data buffer `rd` (the caller's
+  return data is only ever its last child's output, so one buffer serves every depth).
+- **Journal.** Every state write that a revert must undo goes through `jWord`: (table,
+  word index, old word). Warm bits, account flags, balances, nonces, code ids, storage and
+  transient storage all do. A frame reverts by replaying its suffix backwards. Table
+  inserts are not journaled: an inserted entry is zero and cold, which reads as absent. At
+  the end of the transaction the journal names everything that changed, so the
+  end-of-transaction work (clearing warm/created/touched flags, originals = current
+  values, clearing transient storage, EIP-161 and EIP-6780 deletions) walks the journal,
+  not the tables.
+- **Transactions** (`evmTransact`, execution-specs `process_transaction`). These cover:
+  - validity (intrinsic gas and, on Prague, the EIP-7623 floor; nonce; overflow-checked
+    max cost against the balance; fee caps; EIP-3607; EIP-3860; the blob rules with the
+    versioned-hash byte; the type-4 rules);
+  - gas purchase at the effective price, plus blob fees;
+  - pre-warming (sender, target, coinbase, precompiles, access list);
+  - EIP-7702 authorizations (low-s recovery over keccak(0x05 ‖ rlp(...)), nonce, code
+    checks, the 12500 refund);
+  - the message, the refund capped at gas/5, the floor, the coinbase tip;
+  - EIP-161 and EIP-6780 deletions.
+- **Precompiles** (`src/precomp.clv`):
+  - ecrecover runs on `MontField` / `ShortWeierstrass` vendored from cleverlang
+    lib/crypto at 1e23a4d5, with the trap sites that an EVM build exposed discharged
+    (`tools/vendor_diff.sh` shows the 20 changed lines);
+  - SHA-256 runs on the Armv8 SHA instructions through the prelude intrinsics;
+  - RIPEMD-160, identity and BLAKE2f (EIP-152) are written here;
+  - modexp, alt_bn128 add/mul/pairing, KZG point evaluation and BLS12-381 (EIP-2537)
+    are not implemented: a call to one stops the transaction with `ST_UNSUPPORTED` (a
+    host status), and the EEST runner counts those tests as skipped.
+- **State root** (`src/root.clv`). Nonzero slots and existing accounts are collected
+  into records, heap-sorted by hashed key, and built into tries by `mptRoot` (an
+  explicit-stack version of the recursive definition: leaf / extension / branch).
+- **Targets.** C (`clever c`), Wasm by both routes (`clever wasm` through LLVM, `clever
+  wasm --direct`), and RV32IM. For RV32IM, `clever wasm-c` emits 32-bit C with no
+  `__int128`; with its wasm32-only `#error` guard removed, it builds for
+  `--target=riscv32-unknown-elf -march=rv32im`. The object is pure RV32IM (no compressed
+  or CSR instructions) and needs only compiler-rt's `__udivdi3`/`__umoddi3`. It has not
+  yet been run inside clever-zkvm.
 
 ## 4. Status codes
 
-`0 STOP, 1 RETURN, 2 REVERT, 3 SELFDESTRUCT`. Exceptional halts (all gas consumed):
-`16 OOG, 17 STACK_UNDERFLOW, 18 STACK_OVERFLOW, 19 BAD_JUMP, 20 INVALID, 21
-STATIC_VIOLATION, 22 RETURNDATA_OOB, 23 CREATE_COLLISION, 24 CODE_TOO_LARGE, 25
-INVALID_CODE_PREFIX (0xEF)`. Host errors (the result says nothing about the EVM): `64
-WS_SMALL, 65 MEM_ARENA, 66 TABLE_FULL, 67 BAD_INPUT`.
+`0 STOP, 1 RETURN, 2 REVERT`. Exceptional halts (all gas consumed): `16 OOG, 17
+STACK_UNDERFLOW, 18 STACK_OVERFLOW, 19 BAD_JUMP, 20 INVALID, 21 STATIC_VIOLATION, 22
+RETURNDATA_OOB, 23 CREATE_COLLISION` (a failed code deposit is reported as OOG, as
+execution-specs does). Host statuses (the result says nothing about the EVM): `64 WS
+(a workspace too small), 65 MEM (the memory arena), 66 TABLE (a table full), 67 INPUT, 68
+UNSUPPORTED` (a precompile not implemented). `80 WORLD` is internal: a request from the
+loop to the world layer. Transaction results (`TX_*`): `0` executed, `1` intrinsic gas
+or floor, `2` nonce, `3` funds, `4` fee caps, `5` sender has code, `6` init code size, `7`
+block gas, `8` blob rules, `9` set-code rules, `64` host.
+
+Every buffer can be sized from the gas limit G so that no host status can occur:
+- memory and input arenas: the largest memory G pays for, about sqrt(512 G) words, summed
+  over frames;
+- logs: G / 375 entries, G / 8 bytes;
+- the transient table: G / 100 entries;
+- the account and storage tables: the prestate plus G / 2100.
 
 ## 5. Testing and measurement
 
-- `tests/run.sh` is the gate: obligations (check, prove, noabort expect, sites = 0 for C
-  and Wasm, no `unsafe`), then difftest, then the dist rebuild check.
-- `ref/revm` is a Rust staticlib over revm 27.1.0 (`--release`, `target-cpu=native`,
-  fat LTO). It is the oracle and the benchmark baseline. The difftest compares status
-  class, gas used, refund, return data, logs and every touched storage slot.
+- `tests/run.sh` is the gate (four parts, each under one hold of the host lock):
+  - obligations;
+  - build, trap sites and Wasm;
+  - the differential suites at -O2, under ASan/UBSan and in both Wasm builds;
+  - EEST, and that dist/ is current and builds alone.
+- `ref/revm` is a binary over revm 27.1.0 (`--release`, `target-cpu=native` from
+  `.cargo/config.toml`, fat LTO, blst/c-kzg without `portable`): the oracle (`diff` for
+  single frames, `tx` for whole transactions with the post-state) and the baseline
+  (`txbench`). `ref/trie` is alloy-rlp 0.3 and alloy-trie 0.9 (reth-trie's HashBuilder).
+- `tests/difftest.py`: single frames from a grammar of every opcode, plus dense
+  arithmetic probes.
+- `tests/txtest.py`: whole transactions over five accounts, with calls of every kind,
+  creates, self-destructs, account opcodes and return data. It compares outcome, gas,
+  output, logs and the whole post-state.
+- `tests/trietest.py`: strict RLP (canonical items and their mutations) and trie roots.
+- `tests/eest.py`: the execution-spec-tests v5.4.0 state tests for Cancun and Prague. It
+  checks the state root and logs hash of each post entry, or the rejection of an invalid
+  transaction.
+- `tests/shrink.py` minimizes a disagreeing transaction.
 - Any disagreement with revm/evmone is a possible third-party bug until triaged. Such
   repros are handled under responsible disclosure, outside this repository; they never
   go to git.
@@ -101,15 +173,17 @@ WS_SMALL, 65 MEM_ARENA, 66 TABLE_FULL, 67 BAD_INPUT`.
 
 | Part | State |
 |---|---|
-| U256 arithmetic | written; difftest pending |
-| interpreter (single frame, no calls) | in progress |
-| storage/transient tables, 2929/2200/3529 gas | in progress |
-| calls, creates, journal | not started |
-| transaction layer (1559/4844/7702/7623) | not started |
-| precompiles | not started |
-| RLP, MPT | not started |
-| laws | not started |
-| difftest vs revm | harness in progress |
-| EEST vectors | not fetched |
-| benchmarks | not started |
-| Wasm builds, dist/ | not started |
+| U256 arithmetic | done; DIV/MOD family by 2-by-1 division (no 128-bit library division) |
+| interpreter, every Cancun/Prague opcode | done |
+| storage, transient storage, EIP-2929/2200/3529 gas | done |
+| calls, creates, self-destruct (EIP-6780), journal | done |
+| transactions: 1559, 2930, 4844, 3651, 3860, 7610, 7623, 7702 | done |
+| precompiles: ecrecover, sha256, ripemd160, identity, blake2f | done |
+| precompiles: modexp, alt_bn128 add/mul/pairing, KZG, BLS12-381 | **not implemented** (ST_UNSUPPORTED) |
+| strict RLP, MPT, state root | done |
+| EEST v5.4.0 state tests (Cancun + Prague) | 30,030 pass, 0 fail, 5,686 skip (all of them the missing precompiles) |
+| differential vs revm / alloy | single frames, transactions, RLP and tries: 0 disagreements in every run so far |
+| ASan/UBSan, both Wasm builds | in the gate (tests/run.sh) |
+| laws | 34 kernel laws over U256 (moved to `proof by simp`; the full prove run is pending) and gas; 7 tested laws (division family); none yet for RLP, MPT, CALL gas |
+| benchmarks | single-frame kernels and transaction-level suites vs revm; see BENCHMARKS.md |
+| RV32IM | builds (see Targets); not yet run in clever-zkvm |
