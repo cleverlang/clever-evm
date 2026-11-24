@@ -5,7 +5,7 @@ package evm
 // below p; a G1 point is x || y (128 bytes), a G2 point x.c0 || x.c1 || y.c0 || y.c1 (256
 // bytes); the point at infinity is all zeros; a scalar is 32 big-endian bytes (any value).
 // ADD checks that the points are on the curve; MSM and PAIRING also that they are in the
-// order-r subgroups. 0x10 / 0x11 (MAP_FP_TO_G1, MAP_FP2_TO_G2) are not implemented here.
+// order-r subgroups. 0x10 / 0x11 map field elements to the groups (src/mapcurve.clv).
 
 private const BLS_G1_DISCOUNT: Array<U16, 128> = [
   1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, 673, 669, 665,
@@ -169,6 +169,21 @@ fun bls2537(addr: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>): 
       out.sub(0u64, 32u64).fill(0u8)
       out[31] = if (Bls12Fp12.eq(e, Bls12Fp12.ONE)) { 1u8 } else { 0u8 }
       (PC_OK, c, 32u64)
+    }
+    0x10u64 -> {
+      if (gas < 5500u64 || n != 64u64) { return (PC_FAIL, gas, 0u64) }
+      val u = bls64At(src, 0u64)
+      if (!u.ok) { return (PC_FAIL, gas, 0u64) }
+      blsPutG1(out, mapToG1(u.v))
+      (PC_OK, 5500u64, 128u64)
+    }
+    0x11u64 -> {
+      if (gas < 23800u64 || n != 128u64) { return (PC_FAIL, gas, 0u64) }
+      val u0 = bls64At(src, 0u64)
+      val u1 = bls64At(src, 64u64)
+      if (!u0.ok || !u1.ok) { return (PC_FAIL, gas, 0u64) }
+      blsPutG2(out, mapToG2(Bls12Fp2.join(u0.v, u1.v)))
+      (PC_OK, 23800u64, 256u64)
     }
     else -> (PC_UNSUPPORTED, 0u64, 0u64)
   }

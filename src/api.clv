@@ -125,3 +125,9 @@ export fun clever_evm_state_root(at: &mut Slice<U64>, st: &Slice<U64>, ct: &Slic
   root[3] = h.w3
   s
 }
+
+// undoes the last clever_evm_transact (see evmRollback, src/world.clv)
+@noabort(strict)
+export fun clever_evm_rollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mut Slice<U64>) {
+  evmRollback(at, st, tt, jr)
+}

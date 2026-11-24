@@ -1105,7 +1105,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   if (!isZero(cbal)) {
     if (!aCreate(at, cb, jr) || !aSetBalance(at, cb, cbal, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
   } else if (aExists(at, cb) && aEmpty(at, ct, cb)) {
-    destroyAccount(at, st, cb)
+    destroyAccount(at, st, cb, jr)
   }
   // ---- deletions: self-destructed (EIP-6780) and touched empty accounts (EIP-161) ----
   // every account whose flags changed is in the journal (flag writes are journaled)
@@ -1121,9 +1121,9 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
           val fl = at[b]
           if ((fl & T_USED) != 0u64) {
             if ((fl & A_DESTRUCT) != 0u64) {
-              destroyAccount(at, st, b)
+              destroyAccount(at, st, b, jr)
             } else if ((fl & A_TOUCHED) != 0u64 && (fl & A_EXISTS) != 0u64 && aEmpty(at, ct, b)) {
-              destroyAccount(at, st, b)
+              destroyAccount(at, st, b, jr)
             }
           }
         }
@@ -1143,16 +1143,17 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
 }
 
 // removes account b: no flags but USED, zero fields, every slot of it zero
-fun destroyAccount(at: &mut Slice<U64>, st: &mut Slice<U64>, b: U64) {
+// (journaled, so that evmRollback can undo it)
+fun destroyAccount(at: &mut Slice<U64>, st: &mut Slice<U64>, b: U64, jr: &mut Slice<U64>) {
   if (b > at.len || at.len - b < T_ENT) { return }
-  at[b] = T_USED
-  for (j in 6u64 until 16u64) { at[b + j] = 0u64 }
+  jWord(at, J_AT, b, T_USED, jr)
+  for (j in 6u64 until 16u64) { jWord(at, J_AT, b + j, 0u64, jr) }
   val cap = tCap(st)
   for (e in 0u64 until cap) {
     val p = T_HDR +% (e << 4)
     if (p > st.len || st.len - p < T_ENT) { break }
     if ((st[p] & T_USED) != 0u64 && st[p + 1u64] == b) {
-      for (j in 6u64 until 10u64) { st[p + j] = 0u64 }
+      for (j in 6u64 until 10u64) { jWord(st, J_ST, p + j, 0u64, jr) }
     }
   }
 }
@@ -1188,5 +1189,29 @@ fun txEnd(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mu
     tt.sub(T_HDR, tt.len - T_HDR).fill(0u64)
     tt[1] = 0u64
   }
-  wrw(jr, 0u64, 0u64)
+  // the journal is kept (the next transaction starts a new one): evmRollback can undo
+}
+
+// Undoes the last transaction (evmTransact) entirely, as long as no other write happened
+// since: every word it wrote is in the journal, and every slot's original value at a
+// transaction's start is its current value. Code it created stays in the code store,
+// unreferenced. For simulation (execute, read the results, discard) and benchmarks.
+fun evmRollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mut Slice<U64>) {
+  val n = jCount(jr)
+  jRevert(st, tt, at, jr, 0u64)
+  // the journal's entries are still in jr (only the count was reset): originals = current
+  for (k in 0u64 until n) {
+    val e = 1u64 +% k *% 3u64
+    if (e > jr.len || jr.len - e < 3u64) { break }
+    if (jr[e] == J_ST) {
+      val i = jr[e + 1u64]
+      if (i >= T_HDR) {
+        val b = T_HDR +% (((i - T_HDR) >> 4) << 4)
+        if (b <= st.len && st.len - b >= T_ENT) {
+          st[b] = st[b] & T_USED
+          for (j in 0u64 until 4u64) { st[b + 10u64 + j] = st[b + 6u64 + j] }
+        }
+      }
+    }
+  }
 }

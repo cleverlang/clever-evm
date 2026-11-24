@@ -105,12 +105,17 @@ int main(int argc, char **argv) {
   *bar = 0;
   char *txs = bar + 1;
   txs[strcspn(txs, "\r\n")] = 0;
-  // tables: a power of two at least 4 x the prestate's entries and 64
+  // tables: at most half full for the prestate plus what the gas can add (a cold slot or
+  // account costs at least 2100 gas, a transient slot 100); nothing is copied per
+  // transaction (clever_evm_rollback undoes each one), so their size costs nothing
   uint64_t items = 0;
   for (const char *c = line; *c; c++) items += (*c == ';' || *c == '.');
-  uint64_t cap = 64;
-  while (cap < 4 * items) cap *= 2;
-  uint64_t atw = 8 + 16 * cap, stw = 8 + 16 * cap, ttw = 8 + 16 * 64;
+  uint64_t gl0 = 0;
+  { const char *g = txs; for (int f = 0; f < 3 && g; f++) g = strchr(g, ',') ? strchr(g, ',') + 1 : NULL; if (g) gl0 = strtoull(g, NULL, 10); }
+  uint64_t cap = 64, tcap = 64;
+  while (cap < 2 * (items + gl0 / 2100) && 8 + 16 * cap * 2 <= ST_W) cap *= 2;
+  while (tcap < 2 * (gl0 / 100) && 8 + 16 * tcap * 2 <= TT_W) tcap *= 2;
+  uint64_t atw = 8 + 16 * cap, stw = 8 + 16 * cap, ttw = 8 + 16 * tcap;
   clever_evm_table_init(at, atw);
   clever_evm_table_init(st, stw);
   clever_evm_table_init(tt, ttw);
@@ -161,19 +166,29 @@ int main(int argc, char **argv) {
   txw[16] = 10;
   txw[30] = 1;
   size_t dl = unhex(t[4], strlen(t[4]), cdata);
-  uint64_t *at0 = malloc(atw * 8), *st0 = malloc(stw * 8), *tt0 = malloc(ttw * 8), ct0[8];
-  memcpy(at0, at, atw * 8); memcpy(st0, st, stw * 8); memcpy(tt0, tt, ttw * 8); memcpy(ct0, ct, 64);
-  uint64_t r = 0;
+  uint64_t ct0[8];
+  memcpy(ct0, ct, 64);
+  uint64_t r = 0, gas_first = 0, st_first = 0;
   long warm = iters / 10 > 0 ? iters / 10 : 1;
   double t0 = 0;
   for (long i = 0; i < warm + iters; i++) {
     if (i == warm) t0 = now();
-    memcpy(at, at0, atw * 8); memcpy(st, st0, stw * 8); memcpy(tt, tt0, ttw * 8); memcpy(ct, ct0, 64);
     r = clever_evm_transact(0, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, atw, st, stw, tt, ttw,
                             ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W, stk, mem, MEM_B,
                             inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
+    // back to the prestate: the journal undoes the transaction, the code store forgets
+    // what it created
+    clever_evm_rollback(at, atw, st, stw, tt, ttw, jr, JR_W);
+    memcpy(ct, ct0, 64);
+    if (i == 0) { gas_first = out[2]; st_first = out[1]; }
+    else if (out[2] != gas_first || out[1] != st_first) {
+      fprintf(stderr, "txbench: run %ld differs from the first (gas %llu vs %llu): rollback broken\n", i,
+              (unsigned long long)out[2], (unsigned long long)gas_first);
+      return 1;
+    }
   }
   double ns = (now() - t0) / iters;
+  if (r == 64) fprintf(stderr, "txbench: host status %llu\n", (unsigned long long)out[1]);
   printf("%.1f %llu %s\n", ns, (unsigned long long)out[2],
          r != 0 ? "invalid" : out[1] <= 1 ? "ok" : out[1] == 2 ? "revert" : "halt");
   return 0;
