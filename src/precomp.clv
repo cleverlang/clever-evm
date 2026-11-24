@@ -498,7 +498,11 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
       blake2f(src, rounds, out)
       (PC_OK, rounds, 64u64)
     }
-    else -> (PC_UNSUPPORTED, 0u64, 0u64)
+    else -> {
+      // EIP-2537 (Prague only; before it these addresses are plain empty accounts)
+      if (fork >= 1u64 && addr >= 0x0Bu64 && addr <= 0x11u64) { bls2537(addr, src, n, gas, out) }
+      else { (PC_UNSUPPORTED, 0u64, 0u64) }
+    }
   }
 }
 

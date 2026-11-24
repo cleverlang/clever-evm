@@ -1,0 +1,175 @@
+package evm
+
+// EIP-2537 (Prague): the BLS12-381 precompiles over the vendored groups and pairing
+// (src/bls12381.clv). Encodings: an Fp element is 64 big-endian bytes whose top 16 are zero,
+// below p; a G1 point is x || y (128 bytes), a G2 point x.c0 || x.c1 || y.c0 || y.c1 (256
+// bytes); the point at infinity is all zeros; a scalar is 32 big-endian bytes (any value).
+// ADD checks that the points are on the curve; MSM and PAIRING also that they are in the
+// order-r subgroups. 0x10 / 0x11 (MAP_FP_TO_G1, MAP_FP2_TO_G2) are not implemented here.
+
+private const BLS_G1_DISCOUNT: Array<U16, 128> = [
+  1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, 673, 669, 665,
+  661, 658, 654, 651, 648, 645, 642, 640, 637, 635, 632, 630, 627, 625, 623, 621, 619, 617, 615,
+  613, 611, 609, 608, 606, 604, 603, 601, 599, 598, 596, 595, 593, 592, 591, 589, 588, 586, 585,
+  584, 582, 581, 580, 579, 577, 576, 575, 574, 573, 572, 570, 569, 568, 567, 566, 565, 564, 563,
+  562, 561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 551, 550, 549, 548, 547, 547, 546, 545,
+  544, 543, 542, 541, 540, 540, 539, 538, 537, 536, 536, 535, 534, 533, 532, 532, 531, 530, 529,
+  528, 528, 527, 526, 525, 525, 524, 523, 522, 522, 521, 520, 520, 519]
+private const BLS_G2_DISCOUNT: Array<U16, 128> = [
+  1000, 1000, 923, 884, 855, 832, 812, 796, 782, 770, 759, 749, 740, 732, 724, 717, 711, 704,
+  699, 693, 688, 683, 679, 674, 670, 666, 663, 659, 655, 652, 649, 646, 643, 640, 637, 634, 632,
+  629, 627, 624, 622, 620, 618, 615, 613, 611, 609, 607, 606, 604, 602, 600, 598, 597, 595, 593,
+  592, 590, 589, 587, 586, 584, 583, 582, 580, 579, 578, 576, 575, 574, 573, 571, 570, 569, 568,
+  567, 566, 565, 563, 562, 561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 552, 551, 550, 549,
+  548, 547, 546, 545, 545, 544, 543, 542, 541, 541, 540, 539, 538, 537, 537, 536, 535, 535, 534,
+  533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524]
+
+// k * base * discount(k) / 1000 (0 for k = 0)
+fun blsMsmGas(k: U64, g2: Bool): U64 {
+  if (k == 0u64) { return 0u64 }
+  val i = if (k - 1u64 < 127u64) { k - 1u64 } else { 127u64 }
+  val d = (if (g2) { BLS_G2_DISCOUNT[i & 127u64] } else { BLS_G1_DISCOUNT[i & 127u64] }).toU64()
+  val base = if (g2) { 22500u64 } else { 12000u64 }
+  val p = mulWide(k, d *% base)
+  if (hi64(p) != 0u64) { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+  lo64(p) / 1000u64
+}
+
+// a padded field element at src[o .. o + 64)
+fun bls64At(src: &Slice<U8>, o: U64): Bls12Fp.Checked {
+  if (o > src.len || src.len - o < 64u64) { return Bls12Fp.Checked(false, Bls12Fp.ZERO) }
+  var top = 0u8
+  for (i in 0u64 until 16u64) { top = top | src[o + i] }
+  val c = blsFpAt(src, o + 16u64, false)
+  Bls12Fp.Checked(c.ok && top == 0u8, c.v)
+}
+
+fun blsG1At(src: &Slice<U8>, o: U64, subgroup: Bool): (Bool, Bls12G1.Point) {
+  val x = bls64At(src, o)
+  val y = bls64At(src, o +% 64u64)
+  if (!x.ok || !y.ok) { return (false, Bls12G1.IDENTITY) }
+  if (Bls12Fp.isZero(x.v) && Bls12Fp.isZero(y.v)) { return (true, Bls12G1.IDENTITY) }
+  if (!Bls12G1.onCurve(x.v, y.v)) { return (false, Bls12G1.IDENTITY) }
+  val p = Bls12G1.fromAffine(x.v, y.v)
+  if (subgroup && !Bls12G1.isIdentity(Bls12G1.mulPlain(p, Bls12Fr.M))) { return (false, Bls12G1.IDENTITY) }
+  (true, p)
+}
+
+fun blsG2At(src: &Slice<U8>, o: U64, subgroup: Bool): (Bool, Bls12G2.Point) {
+  val x0 = bls64At(src, o)
+  val x1 = bls64At(src, o +% 64u64)
+  val y0 = bls64At(src, o +% 128u64)
+  val y1 = bls64At(src, o +% 192u64)
+  if (!x0.ok || !x1.ok || !y0.ok || !y1.ok) { return (false, Bls12G2.IDENTITY) }
+  val x = Bls12Fp2.join(x0.v, x1.v)
+  val y = Bls12Fp2.join(y0.v, y1.v)
+  if (Bls12Fp2.isZero(x) && Bls12Fp2.isZero(y)) { return (true, Bls12G2.IDENTITY) }
+  if (!Bls12G2.onCurve(x, y)) { return (false, Bls12G2.IDENTITY) }
+  val q = Bls12G2.fromAffine(x, y)
+  if (subgroup && !Bls12G2.isIdentity(Bls12G2.mulPlain(q, Bls12Fr.M))) { return (false, Bls12G2.IDENTITY) }
+  (true, q)
+}
+
+// the 64-byte padded encoding of a at out[o ..]
+fun blsPutFp(out: &mut Slice<U8>, o: U64, a: Array<U64, 6>) {
+  if (o > out.len || out.len - o < 64u64) { return }
+  out.sub(o, 16u64).fill(0u8)
+  val b = Bls12Fp.toBytes(a)
+  for (i in 0u64 until 48u64) { out[o + 16u64 + i] = b[i] }
+}
+
+fun blsPutG1(out: &mut Slice<U8>, p: Bls12G1.Point) {
+  if (out.len < 128u64) { return }
+  val a = Bls12G1.toAffine(p)
+  if (!a.ok) { out.sub(0u64, 128u64).fill(0u8); return }
+  blsPutFp(out, 0u64, a.p.x)
+  blsPutFp(out, 64u64, a.p.y)
+}
+
+fun blsPutG2(out: &mut Slice<U8>, q: Bls12G2.Point) {
+  if (out.len < 256u64) { return }
+  val a = Bls12G2.toAffine(q)
+  if (!a.ok) { out.sub(0u64, 256u64).fill(0u8); return }
+  blsPutFp(out, 0u64, Bls12Fp2.c0(a.p.x))
+  blsPutFp(out, 64u64, Bls12Fp2.c1(a.p.x))
+  blsPutFp(out, 128u64, Bls12Fp2.c0(a.p.y))
+  blsPutFp(out, 192u64, Bls12Fp2.c1(a.p.y))
+}
+
+// 32 big-endian bytes at src[o ..] as 4 little-endian limbs
+fun blsScalarAt(src: &Slice<U8>, o: U64): Array<U64, 4> {
+  var k: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 32u64) {
+    val j = 31u64 - i
+    val q = o +% i
+    val b = if (q < src.len) { src[q] } else { 0u8 }
+    k[(j >> 3) & 3u64] = k[(j >> 3) & 3u64] | (b.toU64() << ((j & 7u64) << 3))
+  }
+  k
+}
+
+// the EIP-2537 precompile addr on src[0 .. n): (status, gas, output length)
+fun bls2537(addr: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>): (U64, U64, U64) {
+  if (n > src.len || out.len < 256u64) { return (PC_FAIL, gas, 0u64) }
+  when (addr) {
+    0x0Bu64 -> {
+      if (gas < 375u64 || n != 256u64) { return (PC_FAIL, gas, 0u64) }
+      val (oa, a) = blsG1At(src, 0u64, false)
+      val (ob, b) = blsG1At(src, 128u64, false)
+      if (!oa || !ob) { return (PC_FAIL, gas, 0u64) }
+      blsPutG1(out, Bls12G1.add(a, b))
+      (PC_OK, 375u64, 128u64)
+    }
+    0x0Du64 -> {
+      if (gas < 600u64 || n != 512u64) { return (PC_FAIL, gas, 0u64) }
+      val (oa, a) = blsG2At(src, 0u64, false)
+      val (ob, b) = blsG2At(src, 256u64, false)
+      if (!oa || !ob) { return (PC_FAIL, gas, 0u64) }
+      blsPutG2(out, Bls12G2.add(a, b))
+      (PC_OK, 600u64, 256u64)
+    }
+    0x0Cu64 -> {
+      val k = n / 160u64
+      val c = blsMsmGas(k, false)
+      if (gas < c || n == 0u64 || n % 160u64 != 0u64) { return (PC_FAIL, gas, 0u64) }
+      var acc = Bls12G1.IDENTITY
+      for (i in 0u64 until k) {
+        val (ok, p) = blsG1At(src, i *% 160u64, true)
+        if (!ok) { return (PC_FAIL, gas, 0u64) }
+        acc = Bls12G1.add(acc, Bls12G1.mulPlain(p, blsScalarAt(src, i *% 160u64 +% 128u64)))
+      }
+      blsPutG1(out, acc)
+      (PC_OK, c, 128u64)
+    }
+    0x0Eu64 -> {
+      val k = n / 288u64
+      val c = blsMsmGas(k, true)
+      if (gas < c || n == 0u64 || n % 288u64 != 0u64) { return (PC_FAIL, gas, 0u64) }
+      var acc = Bls12G2.IDENTITY
+      for (i in 0u64 until k) {
+        val (ok, q) = blsG2At(src, i *% 288u64, true)
+        if (!ok) { return (PC_FAIL, gas, 0u64) }
+        acc = Bls12G2.add(acc, Bls12G2.mulPlain(q, blsScalarAt(src, i *% 288u64 +% 256u64)))
+      }
+      blsPutG2(out, acc)
+      (PC_OK, c, 256u64)
+    }
+    0x0Fu64 -> {
+      val k = n / 384u64
+      val c = 37700u64 +% k *% 32600u64
+      if (gas < c || n == 0u64 || n % 384u64 != 0u64 || k > 0x10_0000u64) { return (PC_FAIL, gas, 0u64) }
+      var f = Bls12Fp12.ONE
+      for (i in 0u64 until k) {
+        val (op, p) = blsG1At(src, i *% 384u64, true)
+        val (oq, q) = blsG2At(src, i *% 384u64 +% 128u64, true)
+        if (!op || !oq) { return (PC_FAIL, gas, 0u64) }
+        f = Bls12Fp12.mul(f, blsMillerAffine(p, q))
+      }
+      val e = blsFinalExp(f)
+      out.sub(0u64, 32u64).fill(0u8)
+      out[31] = if (Bls12Fp12.eq(e, Bls12Fp12.ONE)) { 1u8 } else { 0u8 }
+      (PC_OK, c, 32u64)
+    }
+    else -> (PC_UNSUPPORTED, 0u64, 0u64)
+  }
+}
