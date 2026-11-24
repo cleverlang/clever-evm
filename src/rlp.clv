@@ -96,8 +96,6 @@ fun rlpValidate(b: &Slice<U8>, pos0: U64, end: U64): U64 {
 
 // ---- encoding (into out at o; each returns the new end, or T_FULL when out is too small) ----
 
-// the number of bytes of n without leading zeros (0 for 0)
-inline fun beLen(n: U64): U64 = if (n == 0u64) { 0u64 } else { (64u64 - clz(n) + 7u64) >> 3 }
 
 // a header for a payload of n bytes: short base 0x80 (string) or 0xC0 (list)
 fun rlpPutHeader(out: &mut Slice<U8>, o: U64, n: U64, base: U64): U64 {

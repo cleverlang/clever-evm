@@ -251,23 +251,8 @@ fun sstoreCost(st: &Slice<U64>, b: U64, nv: U256): (U64, I64) {
   val fl = tFlags(st, b)
   val cur = tWord(st, b, 6u64)
   val orig = tWord(st, b, 10u64)
-  var cost = if ((fl & T_WARM) == 0u64) { 2100u64 } else { 0u64 }
-  var refund = 0i64
-  if (eq256(cur, nv)) {
-    cost = cost +% 100u64
-  } else if (eq256(orig, cur)) {
-    cost = cost +% (if (isZero(orig)) { 20000u64 } else { 2900u64 })
-    if (!isZero(orig) && isZero(nv)) { refund = 4800i64 }
-  } else {
-    cost = cost +% 100u64
-    if (!isZero(orig)) {
-      if (isZero(cur)) { refund = refund -% 4800i64 } else if (isZero(nv)) { refund = refund +% 4800i64 }
-    }
-    if (eq256(orig, nv)) {
-      refund = refund +% (if (isZero(orig)) { 19900i64 } else { 2800i64 })
-    }
-  }
-  (cost, refund)
+  sstoreGas((fl & T_WARM) == 0u64, eq256(cur, nv), eq256(orig, cur), isZero(orig), isZero(cur), isZero(nv),
+            eq256(orig, nv))
 }
 
 // LOGn: (status, gas, msize, log bytes used)

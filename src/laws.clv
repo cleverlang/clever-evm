@@ -170,3 +170,50 @@ law optab_bounds(op: U8):
   else { ((OPTAB[op.toU64()] >> 24) & 0x7FFu64) <= 1024u64
          && ((OPTAB[op.toU64()] >> 16) & 0xFFu64) <= ((OPTAB[op.toU64()] >> 24) & 0x7FFu64) }
   proof by simp
+
+// ---- SSTORE gas and refunds (EIP-2200, EIP-2929, EIP-3529) ----
+
+// writing the current value costs the warm read (plus the cold surcharge) and refunds nothing
+law sstore_noop(cold: Bool, oEqC: Bool, oZero: Bool, cZero: Bool, nZero: Bool, oEqN: Bool):
+  sstoreGasCost(cold, true, oEqC, oZero, cZero, nZero, oEqN) == (if (cold) { 2200u64 } else { 100u64 })
+    && sstoreGasRefund(cold, true, oEqC, oZero, cZero, nZero, oEqN) == 0i64
+  proof by simp
+
+// every SSTORE costs between 100 and 22100 gas
+law sstore_cost_bounds(cold: Bool, cEqN: Bool, oEqC: Bool, oZero: Bool, cZero: Bool, nZero: Bool, oEqN: Bool):
+  sstoreGasCost(cold, cEqN, oEqC, oZero, cZero, nZero, oEqN) >= 100u64
+    && sstoreGasCost(cold, cEqN, oEqC, oZero, cZero, nZero, oEqN) <= 22100u64
+  proof by simp
+
+// the refund counter moves by at least -4800 and at most 19900
+law sstore_refund_bounds(cold: Bool, cEqN: Bool, oEqC: Bool, oZero: Bool, cZero: Bool, nZero: Bool, oEqN: Bool):
+  sstoreGasRefund(cold, cEqN, oEqC, oZero, cZero, nZero, oEqN) >= -4800i64
+    && sstoreGasRefund(cold, cEqN, oEqC, oZero, cZero, nZero, oEqN) <= 19900i64
+  proof by simp
+
+// a refund is never more than the gas this or an earlier write paid: a fresh slot set and
+// cleared again (o = n = 0 != c) refunds 19900 of the 20000 its setting cost
+law sstore_reset_refund(cold: Bool):
+  sstoreGasRefund(cold, false, false, true, false, true, true) == 19900i64
+  proof by simp
+
+// ---- the call gas rule (EIP-150) ----
+
+law call_gas_le(g: U64): maxCallGas(g) <= g
+  proof by bv
+
+law call_gas_64th(g: U64): g - maxCallGas(g) == g >> 6
+  proof by bv
+
+// ---- RLP integer length ----
+
+// beLen(n) bytes hold n, and no fewer do: n < 256^k exactly when beLen(n) <= k
+law belen_thresholds(n: U64):
+  (n < 0x100u64) == (beLen(n) <= 1u64) && (n < 0x1_0000u64) == (beLen(n) <= 2u64)
+    && (n < 0x100_0000u64) == (beLen(n) <= 3u64) && (n < 0x1_0000_0000u64) == (beLen(n) <= 4u64)
+    && (n < 0x100_0000_0000u64) == (beLen(n) <= 5u64) && (n < 0x1_0000_0000_0000u64) == (beLen(n) <= 6u64)
+    && (n < 0x100_0000_0000_0000u64) == (beLen(n) <= 7u64) && beLen(n) <= 8u64
+  proof by bv
+
+law belen_zero(n: U64): (beLen(n) == 0u64) == (n == 0u64)
+  proof by bv

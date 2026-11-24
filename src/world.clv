@@ -216,7 +216,6 @@ inline fun fset(fs: &mut Slice<U64>, f: U64, i: U64, v: U64) { wrw(fs, f *% FS_W
 inline fun fword(fs: &Slice<U64>, f: U64, i: U64): U256 = tWord(fs, f *% FS_W, i)
 inline fun fsetWord(fs: &mut Slice<U64>, f: U64, i: U64, v: U256) { tSetWord(fs, f *% FS_W, i, v) }
 
-inline fun maxCallGas(g: U64): U64 = g -% (g >> 6)
 
 inline fun isPrecompile(a: U256, npre: U64): Bool = fits64(a) && a.w0 >= 1u64 && a.w0 <= npre
 
