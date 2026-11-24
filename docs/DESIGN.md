@@ -110,9 +110,17 @@ src/laws.clv     kernel-proved laws; src/tested.clv the property-tested ones
     (`tools/vendor_diff.sh` shows the 20 changed lines);
   - SHA-256 runs on the Armv8 SHA instructions through the prelude intrinsics;
   - RIPEMD-160, identity and BLAKE2f (EIP-152) are written here;
-  - modexp, alt_bn128 add/mul/pairing, KZG point evaluation and BLS12-381 (EIP-2537)
-    are not implemented: a call to one stops the transaction with `ST_UNSUPPORTED` (a
-    host status), and the EEST runner counts those tests as skipped.
+  - modexp (EIP-198 / EIP-2565) is Knuth division over limb slices in a scratch area;
+  - alt_bn128 add/mul/pairing (EIP-196/197/1108) runs on the vendored `towers` and
+    `bn254`. The pairing check multiplies one Miller loop per pair, so there is no heap
+    and no pair limit. bn254.clv's pairing is Tate, not ate, but the product-equals-one
+    check is the same: on these subgroups ate is a fixed power of Tate, coprime to r;
+  - KZG point evaluation (EIP-4844) and EIP-2537's seven BLS12-381 precompiles run on the
+    vendored `bls12381` (optimal ate pairing). They add Zcash-format and EIP-2537
+    decodings with subgroup checks, the MSM discount tables, and RFC 9380 map-to-curve:
+    the straightforward SWU, the 11- and 3-isogenies with constants generated from
+    blst's sources (`tools/gen_map_consts.py`), and h_eff cofactor clearing. The [tau]_2
+    point comes from the KZG ceremony (c-kzg 2.1.8's trusted_setup.txt).
 - **State root** (`src/root.clv`). Nonzero slots and existing accounts are collected
   into records, heap-sorted by hashed key, and built into tries by `mptRoot` (an
   explicit-stack version of the recursive definition: leaf / extension / branch).
@@ -178,10 +186,9 @@ Every buffer can be sized from the gas limit G so that no host status can occur:
 | storage, transient storage, EIP-2929/2200/3529 gas | done |
 | calls, creates, self-destruct (EIP-6780), journal | done |
 | transactions: 1559, 2930, 4844, 3651, 3860, 7610, 7623, 7702 | done |
-| precompiles: ecrecover, sha256, ripemd160, identity, blake2f | done |
-| precompiles: modexp, alt_bn128 add/mul/pairing, KZG, BLS12-381 | **not implemented** (ST_UNSUPPORTED) |
+| precompiles: all of Cancun and Prague (0x01-0x11) | done |
 | strict RLP, MPT, state root | done |
-| EEST v5.4.0 state tests (Cancun + Prague) | 30,030 pass, 0 fail, 5,686 skip (all of them the missing precompiles) |
+| EEST v5.4.0 state tests (Cancun + Prague) | **35,716 pass, 0 fail, 0 skip** |
 | differential vs revm / alloy | single frames, transactions, RLP and tries: 0 disagreements in every run so far |
 | ASan/UBSan, both Wasm builds | in the gate (tests/run.sh) |
 | laws | 34 kernel laws over U256 (moved to `proof by simp`; the full prove run is pending) and gas; 7 tested laws (division family); none yet for RLP, MPT, CALL gas |

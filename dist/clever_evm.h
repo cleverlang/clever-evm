@@ -99,3 +99,10 @@ uint64_t clever_evm_transact(uint64_t fork, const uint64_t *tx, uint64_t tx_len,
  */
 uint64_t clever_evm_state_root(uint64_t *at, uint64_t at_len, const uint64_t *st, uint64_t st_len, const uint64_t *ct, uint64_t ct_len, uint64_t *rec, uint64_t rec_len, uint8_t *kb, uint64_t kb_len, uint8_t *vb, uint64_t vb_len, uint64_t *ko, uint64_t ko_len, uint64_t *vo, uint64_t vo_len, uint64_t *fr, uint64_t fr_len, uint8_t *ws, uint64_t ws_len, uint64_t *root, uint64_t root_len);
 
+/* export clever_evm_rollback
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+void clever_evm_rollback(uint64_t *at, uint64_t at_len, uint64_t *st, uint64_t st_len, uint64_t *tt, uint64_t tt_len, uint64_t *jr, uint64_t jr_len);
+
