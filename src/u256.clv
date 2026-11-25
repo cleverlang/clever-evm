@@ -67,22 +67,18 @@ inline fun hi64(x: U128): U64 = (x >> 64u32).truncU64()
 
 // a * b mod 2^256: the ten partial products that reach the low four limbs
 inline fun mul256(a: U256, b: U256): U256 {
-  // column 0
   val p00 = mulWide(a.w0, b.w0)
   val r0 = lo64(p00)
-  // column 1: a0b1 + a1b0 + carry
   val p01 = mulWide(a.w0, b.w1)
   val p10 = mulWide(a.w1, b.w0)
   val s1 = hi64(p00).toU128() +% lo64(p01).toU128() +% lo64(p10).toU128()
   val r1 = lo64(s1)
-  // column 2
   val p02 = mulWide(a.w0, b.w2)
   val p11 = mulWide(a.w1, b.w1)
   val p20 = mulWide(a.w2, b.w0)
   val s2 = hi64(s1).toU128() +% hi64(p01).toU128() +% hi64(p10).toU128()
     +% lo64(p02).toU128() +% lo64(p11).toU128() +% lo64(p20).toU128()
   val r2 = lo64(s2)
-  // column 3 (only the low 64 bits matter)
   val r3 = hi64(s2) +% hi64(p02) +% hi64(p11) +% hi64(p20)
     +% a.w0 *% b.w3 +% a.w1 *% b.w2 +% a.w2 *% b.w1 +% a.w3 *% b.w0
   U256(r0, r1, r2, r3)
@@ -107,13 +103,13 @@ inline fun shrSmall(a: U256, s: U64): U256 {
 }
 
 // a << n (SHL with the shift amount n as a word)
-fun shl256(a: U256, n: U256): U256 {
+inline fun shl256(a: U256, n: U256): U256 {
   if (!fits64(n) || n.w0 >= 256u64) { return z256() }
   val s = n.w0
+  if (s < 64u64) { return shlSmall(a, s) }
   val limbs = s >> 6
   val b = shlSmall(a, s & 63u64)
   when (limbs) {
-    0u64 -> b
     1u64 -> U256(0u64, b.w0, b.w1, b.w2)
     2u64 -> U256(0u64, 0u64, b.w0, b.w1)
     else -> U256(0u64, 0u64, 0u64, b.w0)
@@ -121,13 +117,13 @@ fun shl256(a: U256, n: U256): U256 {
 }
 
 // a >> n, logical (SHR)
-fun shr256(a: U256, n: U256): U256 {
+inline fun shr256(a: U256, n: U256): U256 {
   if (!fits64(n) || n.w0 >= 256u64) { return z256() }
   val s = n.w0
+  if (s < 64u64) { return shrSmall(a, s) }
   val limbs = s >> 6
   val b = shrSmall(a, s & 63u64)
   when (limbs) {
-    0u64 -> b
     1u64 -> U256(b.w1, b.w2, b.w3, 0u64)
     2u64 -> U256(b.w2, b.w3, 0u64, 0u64)
     else -> U256(b.w3, 0u64, 0u64, 0u64)
@@ -138,14 +134,13 @@ fun shr256(a: U256, n: U256): U256 {
 fun sar256(a: U256, n: U256): U256 {
   val neg = (a.w3 >> 63) != 0u64
   if (!neg) { return shr256(a, n) }
-  // -1 - ((-1 - a) >> n) = ~((~a) >> n)
   not256(shr256(not256(a), n))
 }
 
 // BYTE: byte i (0 = most significant) of x, or 0 when i >= 32
-fun byte256(i: U256, x: U256): U256 {
+inline fun byte256(i: U256, x: U256): U256 {
   if (!fits64(i) || i.w0 >= 32u64) { return z256() }
-  val k = 31u64 -% i.w0                // byte index from the least significant end
+  val k = 31u64 -% i.w0
   val limb = when (k >> 3) {
     0u64 -> x.w0
     1u64 -> x.w1
@@ -158,7 +153,7 @@ fun byte256(i: U256, x: U256): U256 {
 // SIGNEXTEND: extend the sign of byte b (0 = least significant) of x
 fun signextend256(b: U256, x: U256): U256 {
   if (!fits64(b) || b.w0 >= 31u64) { return x }
-  val bit = (b.w0 << 3) +% 7u64          // index of the sign bit, 7 .. 247
+  val bit = (b.w0 << 3) +% 7u64
   val li = bit >> 6
   val bi = bit & 63u64
   val limb = when (li) {
@@ -168,7 +163,6 @@ fun signextend256(b: U256, x: U256): U256 {
     else -> x.w3
   }
   val neg = ((limb >> bi) & 1u64) != 0u64
-  // mask of bits 0..bit inside limb li
   val lowMask = if (bi == 63u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << ((bi +% 1u64) & 63u64)) -% 1u64 }
   val fill = if (neg) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
   val mid = if (neg) { limb | ~lowMask } else { limb & lowMask }
@@ -180,7 +174,7 @@ fun signextend256(b: U256, x: U256): U256 {
   }
 }
 
-// ---- division ----
+// ---- division: Moller-Granlund / ruint-grade 1/2/3/4-limb register specialization ----
 
 inline fun limb(a: U256, i: U64): U64 = when (i & 3u64) {
   0u64 -> a.w0
@@ -189,58 +183,50 @@ inline fun limb(a: U256, i: U64): U64 = when (i & 3u64) {
   else -> a.w3
 }
 
-// number of significant limbs of a (0 for zero)
 inline fun limbCount(a: U256): U64 =
   if (a.w3 != 0u64) { 4u64 } else if (a.w2 != 0u64) { 3u64 } else if (a.w1 != 0u64) { 2u64 }
   else if (a.w0 != 0u64) { 1u64 } else { 0u64 }
 
-// (hi:lo) / d for d != 0 and hi < d: the quotient fits 64 bits; returns (q, r). Hacker's
-// Delight divlu (2-by-1 division with 32-bit digits): the divisor is normalized, each
-// quotient digit estimated from a 64/32 division and corrected at most twice. No 128-bit
-// division (it would be a library call); any other input gives some value, no trap.
-fun div128by64(hi: U64, lo: U64, d: U64): (U64, U64) {
-  if (d == 0u64 || hi >= d) { return (0u64, 0u64) }
-  if (hi == 0u64) { return (lo / d, lo % d) }
-  val s = clz(d)
-  val v = d << (s & 63u64)
-  val vn1 = v >> 32
-  val vn0 = v & 0xFFFF_FFFFu64
-  val un32 = if (s == 0u64) { hi } else { (hi << (s & 63u64)) | (lo >> ((64u64 -% s) & 63u64)) }
-  val un10 = lo << (s & 63u64)
-  val un1 = un10 >> 32
-  val un0 = un10 & 0xFFFF_FFFFu64
-  if (vn1 == 0u64) { return (0u64, 0u64) }
-  var q1 = un32 / vn1
-  var rhat = un32 -% q1 *% vn1
-  for (k in 0u64 until 2u64) {
-    if (q1 >= 0x1_0000_0000u64 || q1 *% vn0 > ((rhat << 32) | un1)) {
-      q1 = q1 -% 1u64
-      rhat = rhat +% vn1
-      if (rhat >= 0x1_0000_0000u64) { break }
-    } else { break }
-  }
-  val un21 = ((un32 << 32) | un1) -% q1 *% v
-  var q0 = un21 / vn1
-  rhat = un21 -% q0 *% vn1
-  for (k in 0u64 until 2u64) {
-    if (q0 >= 0x1_0000_0000u64 || q0 *% vn0 > ((rhat << 32) | un0)) {
-      q0 = q0 -% 1u64
-      rhat = rhat +% vn1
-      if (rhat >= 0x1_0000_0000u64) { break }
-    } else { break }
-  }
-  val r = (((un21 << 32) | un0) -% q0 *% v) >> (s & 63u64)
-  ((q1 << 32) +% q0, r)
-}
+// GMP / Moller-Granlund Algorithm 2 lookup table: floor((2^19 - 3*2^8) / (256 + i))
+const RECIP_TBL: Array<U16, 256> = [
+  2045u16, 2037u16, 2029u16, 2021u16, 2013u16, 2005u16, 1998u16, 1990u16, 1983u16, 1975u16, 1968u16, 1960u16, 1953u16, 1946u16, 1938u16, 1931u16,
+  1924u16, 1917u16, 1910u16, 1903u16, 1896u16, 1889u16, 1883u16, 1876u16, 1869u16, 1863u16, 1856u16, 1849u16, 1843u16, 1836u16, 1830u16, 1824u16,
+  1817u16, 1811u16, 1805u16, 1799u16, 1792u16, 1786u16, 1780u16, 1774u16, 1768u16, 1762u16, 1756u16, 1750u16, 1745u16, 1739u16, 1733u16, 1727u16,
+  1722u16, 1716u16, 1710u16, 1705u16, 1699u16, 1694u16, 1688u16, 1683u16, 1677u16, 1672u16, 1667u16, 1661u16, 1656u16, 1651u16, 1646u16, 1641u16,
+  1636u16, 1630u16, 1625u16, 1620u16, 1615u16, 1610u16, 1605u16, 1600u16, 1596u16, 1591u16, 1586u16, 1581u16, 1576u16, 1572u16, 1567u16, 1562u16,
+  1558u16, 1553u16, 1548u16, 1544u16, 1539u16, 1535u16, 1530u16, 1526u16, 1521u16, 1517u16, 1513u16, 1508u16, 1504u16, 1500u16, 1495u16, 1491u16,
+  1487u16, 1483u16, 1478u16, 1474u16, 1470u16, 1466u16, 1462u16, 1458u16, 1454u16, 1450u16, 1446u16, 1442u16, 1438u16, 1434u16, 1430u16, 1426u16,
+  1422u16, 1418u16, 1414u16, 1411u16, 1407u16, 1403u16, 1399u16, 1396u16, 1392u16, 1388u16, 1384u16, 1381u16, 1377u16, 1374u16, 1370u16, 1366u16,
+  1363u16, 1359u16, 1356u16, 1352u16, 1349u16, 1345u16, 1342u16, 1338u16, 1335u16, 1332u16, 1328u16, 1325u16, 1322u16, 1318u16, 1315u16, 1312u16,
+  1308u16, 1305u16, 1302u16, 1299u16, 1295u16, 1292u16, 1289u16, 1286u16, 1283u16, 1280u16, 1276u16, 1273u16, 1270u16, 1267u16, 1264u16, 1261u16,
+  1258u16, 1255u16, 1252u16, 1249u16, 1246u16, 1243u16, 1240u16, 1237u16, 1234u16, 1231u16, 1228u16, 1226u16, 1223u16, 1220u16, 1217u16, 1214u16,
+  1211u16, 1209u16, 1206u16, 1203u16, 1200u16, 1197u16, 1195u16, 1192u16, 1189u16, 1187u16, 1184u16, 1181u16, 1179u16, 1176u16, 1173u16, 1171u16,
+  1168u16, 1165u16, 1163u16, 1160u16, 1158u16, 1155u16, 1153u16, 1150u16, 1148u16, 1145u16, 1143u16, 1140u16, 1138u16, 1135u16, 1133u16, 1130u16,
+  1128u16, 1125u16, 1123u16, 1121u16, 1118u16, 1116u16, 1113u16, 1111u16, 1109u16, 1106u16, 1104u16, 1102u16, 1099u16, 1097u16, 1095u16, 1092u16,
+  1090u16, 1088u16, 1086u16, 1083u16, 1081u16, 1079u16, 1077u16, 1074u16, 1072u16, 1070u16, 1068u16, 1066u16, 1064u16, 1061u16, 1059u16, 1057u16,
+  1055u16, 1053u16, 1051u16, 1049u16, 1047u16, 1044u16, 1042u16, 1040u16, 1038u16, 1036u16, 1034u16, 1032u16, 1030u16, 1028u16, 1026u16, 1024u16
+]
 
-// Moller and Granlund, "Improved division by invariant integers" (2011): the reciprocal
-// floor((2^128 - 1) / d) - 2^64 of a normalized d (top bit set), from one 2-by-1 division
+// Division-free Moller-Granlund reciprocal floor((2^128 - 1) / d) - 2^64 for normalized d >= 2^63.
 inline fun reciprocal(d: U64): U64 {
-  val (q, _) = div128by64(~d, 0xFFFF_FFFF_FFFF_FFFFu64, d)
-  q
+  val d0 = d & 1u64
+  val idx = ((d >> 55) -% 256u64) & 255u64
+  val d40 = (d >> 24) +% 1u64
+  val d63 = (d >> 1) +% d0
+  val v0 = RECIP_TBL[idx].toU64()
+  val v1 = (v0 << 11) -% ((v0 *% v0 *% d40) >> 40) -% 1u64
+  val v2 = (v1 << 13) +% ((v1 *% (0x1000_0000_0000_0000u64 -% v1 *% d40)) >> 47)
+  var e = 0u64 -% v2 *% d63
+  if (d0 != 0u64) { e = e +% (v2 >> 1) }
+  var v3 = (mulHi(v2, e) >> 1) +% (v2 << 31)
+  // v3 is guaranteed to be exact or exact - 1; check (v3 + 1) * d + d*2^64 < 2^128
+  val p = mulWide(v3, d) +% d.toU128()
+  val (_, c) = addCarry(hi64(p), d, false)
+  if (!c) { v3 = v3 +% 1u64 }
+  v3
 }
 
-// (n1:n0) / d for a normalized d with n1 < d, by its reciprocal: (q, r); Algorithm 4
+// Moller-Granlund Algorithm 4: (n1:n0) / d for normalized d >= 2^63 and n1 < d -> (q, r)
 inline fun divPre(n1: U64, n0: U64, d: U64, inv: U64): (U64, U64) {
   val p = mulWide(inv, n1) +% ((n1.toU128() << 64u32) | n0.toU128())
   var q = hi64(p) +% 1u64
@@ -256,144 +242,259 @@ inline fun divPre(n1: U64, n0: U64, d: U64, inv: U64): (U64, U64) {
   (q, r)
 }
 
-// a / d and a % d for a nonzero one-limb divisor d: normalize, then four reciprocal steps
+// (hi:lo) / d for d != 0 and hi < d -> (q, r); uses division-free reciprocal
+fun div128by64(hi: U64, lo: U64, d: U64): (U64, U64) {
+  if (d == 0u64 || hi >= d) { return (0u64, 0u64) }
+  if (hi == 0u64) { return (lo / d, lo % d) }
+  val s = clz(d) & 63u64
+  val dn = d << s
+  val inv = reciprocal(dn)
+  val n1 = if (s == 0u64) { hi } else { (hi << s) | (lo >> ((64u64 -% s) & 63u64)) }
+  val n0 = lo << s
+  val (q, r) = divPre(n1, n0, dn, inv)
+  (q, r >> s)
+}
+
+// Moller-Granlund Algorithm 6: reciprocal_2(d1, d0) = floor((2^192 - 1) / (d1*2^64 + d0)) - 2^64
+// for normalized d1 >= 2^63.
+inline fun reciprocal2(d1: U64, d0: U64): U64 {
+  var v = reciprocal(d1)
+  var p = d1 *% v +% d0
+  if (p < d0) {
+    v = v -% 1u64
+    if (p >= d1) {
+      v = v -% 1u64
+      p = p -% d1
+    }
+    p = p -% d1
+  }
+  val t = mulWide(v, d0)
+  val t1 = hi64(t)
+  val t0 = lo64(t)
+  p = p +% t1
+  if (p < t1) {
+    v = v -% 1u64
+    if (p > d1 || (p == d1 && t0 >= d0)) { v = v -% 1u64 }
+  }
+  v
+}
+
+// Moller-Granlund Algorithm 5: exact 3-by-2 division (u2:u1:u0) / (d1:d0) -> (q, r1, r0)
+// Requires d1 >= 2^63 and (u2, u1) < (d1, d0).
+inline fun divrem3by2(u2: U64, u1: U64, u0: U64, d1: U64, d0: U64, inv2: U64): (U64, U64, U64) {
+  val qp = mulWide(inv2, u2) +% ((u2.toU128() << 64u32) | u1.toU128())
+  var q = hi64(qp)
+  val q0 = lo64(qp)
+  val r1a = u1 -% q *% d1
+  val d128 = (d1.toU128() << 64u32) | d0.toU128()
+  var rem = ((r1a.toU128() << 64u32) | u0.toU128()) -% mulWide(d0, q) -% d128
+  q = q +% 1u64
+  if (hi64(rem) >= q0) {
+    q = q -% 1u64
+    rem = rem +% d128
+  }
+  if (rem >= d128) {
+    q = q +% 1u64
+    rem = rem -% d128
+  }
+  (q, hi64(rem), lo64(rem))
+}
+
+// Single normalized 4-by-3 step: (r3:r2:r1:r0) / (d2:d1:d0) -> (q, nr2, nr1, nr0)
+// Requires d2 >= 2^63 and (r3, r2, r1) < (d2, d1, d0).
+inline fun divStep3(r3: U64, r2: U64, r1: U64, r0: U64,
+                    d2: U64, d1: U64, d0: U64, inv2: U64): (U64, U64, U64, U64) {
+  var q = 0xFFFF_FFFF_FFFF_FFFFu64
+  if (r3 < d2 || (r3 == d2 && r2 < d1)) {
+    val (qq, _, _) = divrem3by2(r3, r2, r1, d2, d1, inv2)
+    q = qq
+  }
+  // Subtract q * (d2, d1, d0) from (r3, r2, r1, r0)
+  var p = mulWide(q, d0)
+  val p0 = lo64(p)
+  p = mulWide(q, d1) +% hi64(p).toU128()
+  val p1 = lo64(p)
+  p = mulWide(q, d2) +% hi64(p).toU128()
+  val p2 = lo64(p)
+  val p3 = hi64(p)
+  val (w0, b0) = subBorrow(r0, p0, false)
+  val (w1, b1) = subBorrow(r1, p1, b0)
+  val (w2, b2) = subBorrow(r2, p2, b1)
+  val (_, b3) = subBorrow(r3, p3, b2)
+  if (!b3) { return (q, w2, w1, w0) }
+  // q was 1 too large (prob < 2^-63): add d back once
+  val (a0, c0) = addCarry(w0, d0, false)
+  val (a1, c1) = addCarry(w1, d1, c0)
+  val (a2, _) = addCarry(w2, d2, c1)
+  (q -% 1u64, a2, a1, a0)
+}
+
+// Single normalized 5-by-4 step: (r4:r3:r2:r1:r0) / (d3:d2:d1:d0) -> (q, nr3, nr2, nr1, nr0)
+// Requires d3 >= 2^63 and (r4, r3, r2, r1) < (d3, d2, d1, d0).
+inline fun divStep4(r4: U64, r3: U64, r2: U64, r1: U64, r0: U64,
+                    d3: U64, d2: U64, d1: U64, d0: U64, inv2: U64): (U64, U64, U64, U64, U64) {
+  var q = 0xFFFF_FFFF_FFFF_FFFFu64
+  if (r4 < d3 || (r4 == d3 && r3 < d2)) {
+    val (qq, _, _) = divrem3by2(r4, r3, r2, d3, d2, inv2)
+    q = qq
+  }
+  var p = mulWide(q, d0)
+  val p0 = lo64(p)
+  p = mulWide(q, d1) +% hi64(p).toU128()
+  val p1 = lo64(p)
+  p = mulWide(q, d2) +% hi64(p).toU128()
+  val p2 = lo64(p)
+  p = mulWide(q, d3) +% hi64(p).toU128()
+  val p3 = lo64(p)
+  val p4 = hi64(p)
+  val (w0, b0) = subBorrow(r0, p0, false)
+  val (w1, b1) = subBorrow(r1, p1, b0)
+  val (w2, b2) = subBorrow(r2, p2, b1)
+  val (w3, b3) = subBorrow(r3, p3, b2)
+  val (_, b4) = subBorrow(r4, p4, b3)
+  if (!b4) { return (q, w3, w2, w1, w0) }
+  val (a0, c0) = addCarry(w0, d0, false)
+  val (a1, c1) = addCarry(w1, d1, c0)
+  val (a2, c2) = addCarry(w2, d2, c1)
+  val (a3, _) = addCarry(w3, d3, c2)
+  (q -% 1u64, a3, a2, a1, a0)
+}
+
+// 1-limb divisor: a / d0 and a % d0 (d0 != 0)
 fun div256by64(a: U256, d0: U64): (U256, U64) {
   if (d0 == 0u64) { return (z256(), 0u64) }
+  // Fast power-of-two path (common in Solidity/EVM bit-packing & sha1_divs)
+  if ((d0 & (d0 -% 1u64)) == 0u64) {
+    val tz = ctz(d0) & 63u64
+    return (shrSmall(a, tz), a.w0 & (d0 -% 1u64))
+  }
   val s = clz(d0) & 63u64
   val rs = (64u64 -% s) & 63u64
   val d = d0 << s
   val inv = reciprocal(d)
-  // a << s as five limbs n4 .. n0 (n4 < d)
+  if (a.w3 == 0u64 && a.w2 == 0u64) {
+    val n2 = if (s == 0u64) { 0u64 } else { a.w1 >> rs }
+    val n1 = if (s == 0u64) { a.w1 } else { (a.w1 << s) | (a.w0 >> rs) }
+    val n0 = a.w0 << s
+    val (q1, r1) = divPre(n2, n1, d, inv)
+    val (q0, r0) = divPre(r1, n0, d, inv)
+    return (U256(q0, q1, 0u64, 0u64), r0 >> s)
+  }
   val n4 = if (s == 0u64) { 0u64 } else { a.w3 >> rs }
   val n3 = if (s == 0u64) { a.w3 } else { (a.w3 << s) | (a.w2 >> rs) }
   val n2 = if (s == 0u64) { a.w2 } else { (a.w2 << s) | (a.w1 >> rs) }
   val n1 = if (s == 0u64) { a.w1 } else { (a.w1 << s) | (a.w0 >> rs) }
   val n0 = a.w0 << s
-  val (q3, r3) = divPre(n4, n3, d, inv)
+  val (q3, r3) = if (a.w3 == 0u64 && n3 == 0u64) { (0u64, 0u64) } else { divPre(n4, n3, d, inv) }
   val (q2, r2) = divPre(r3, n2, d, inv)
   val (q1, r1) = divPre(r2, n1, d, inv)
   val (q0, r0) = divPre(r1, n0, d, inv)
   (U256(q0, q1, q2, q3), r0 >> s)
 }
 
-// u / v and u % v over an 8-limb dividend u[0..un) and a 4-limb divisor with vn limbs
-// (Knuth TAOCP vol. 2 §4.3.1 Algorithm D, 64-bit digits). q gets un - vn + 1 limbs.
-// Requires 1 <= vn <= 4, vn <= un <= 8, v[vn-1] != 0 (callers check; any other input gives
-// some value without trapping).
-fun divmodLimbs(u0: &Array<U64, 8>, un: U64, v0: &Array<U64, 4>, vn: U64,
-                q: &mut Array<U64, 8>, r: &mut Array<U64, 4>) {
-  q.fill(0u64)
-  r.fill(0u64)
-  if (vn == 0u64 || vn > 4u64 || un < vn || un > 8u64) { return }
-  val top = v0[(vn -% 1u64) & 3u64]
-  if (top == 0u64) { return }
-  if (vn == 1u64) {
-    // single-limb divisor: schoolbook from the top
-    var rem = 0u64
-    for (t in 0u64 until un) {
-      val j = (un -% 1u64 -% t) & 7u64
-      val (qq, rr) = div128by64(rem, u0[j], top)
-      q[j] = qq
-      rem = rr
-    }
-    r[0] = rem
-    return
+// 2-limb divisor (b.w1 != 0, b.w2 == 0, b.w3 == 0, a >= b)
+fun divmod256By2(a: U256, b0: U64, b1: U64): (U256, U256) {
+  if (b1 == 0u64) { return (z256(), z256()) }
+  // Fast power-of-two when b0 == 0 and b1 is a power of two (e.g. 2^64 .. 2^127)
+  if (b0 == 0u64 && (b1 & (b1 -% 1u64)) == 0u64) {
+    val tz = ctz(b1) & 63u64
+    val q = shrSmall(U256(a.w1, a.w2, a.w3, 0u64), tz)
+    val r = U256(a.w0, a.w1 & (b1 -% 1u64), 0u64, 0u64)
+    return (q, r)
   }
-  // normalize: shift so the divisor's top bit is set
-  val s = clz(top)
+  val s = clz(b1) & 63u64
   val rs = (64u64 -% s) & 63u64
-  var v: Array<U64, 4> = [0u64; 4]
-  var u: Array<U64, 9> = [0u64; 9]
-  for (t in 0u64 until 4u64) {
-    val i = 3u64 -% t
-    if (i < vn) {
-      val lower = if (i == 0u64 || s == 0u64) { 0u64 } else { v0[(i -% 1u64) & 3u64] >> rs }
-      v[i & 3u64] = (v0[i & 3u64] << (s & 63u64)) | lower
-    }
+  val d1 = if (s == 0u64) { b1 } else { (b1 << s) | (b0 >> rs) }
+  val d0 = b0 << s
+  val inv2 = reciprocal2(d1, d0)
+  val u4 = if (s == 0u64) { 0u64 } else { a.w3 >> rs }
+  val u3 = if (s == 0u64) { a.w3 } else { (a.w3 << s) | (a.w2 >> rs) }
+  val u2 = if (s == 0u64) { a.w2 } else { (a.w2 << s) | (a.w1 >> rs) }
+  val u1 = if (s == 0u64) { a.w1 } else { (a.w1 << s) | (a.w0 >> rs) }
+  val u0 = a.w0 << s
+  var r1 = u4
+  var r0 = u3
+  var q2 = 0u64
+  if (u4 != 0u64 || u3 != 0u64) {
+    val (qq2, nr1, nr0) = divrem3by2(u4, u3, u2, d1, d0, inv2)
+    q2 = qq2; r1 = nr1; r0 = nr0
+  } else {
+    r1 = 0u64; r0 = u2
   }
-  u[un & 7u64] = if (s == 0u64) { 0u64 } else { u0[(un -% 1u64) & 7u64] >> rs }
-  // note u has 9 entries; u[8] only when un = 8
-  if (un == 8u64) { u[8] = if (s == 0u64) { 0u64 } else { u0[7] >> rs } }
-  for (t in 0u64 until 8u64) {
-    val i = 7u64 -% t
-    if (i < un) {
-      val lower = if (i == 0u64 || s == 0u64) { 0u64 } else { u0[(i -% 1u64) & 7u64] >> rs }
-      u[i] = (u0[i & 7u64] << (s & 63u64)) | lower
-    }
+  var q1 = 0u64
+  if (r1 != 0u64 || r0 != 0u64) {
+    val (qq1, nr1, nr0) = divrem3by2(r1, r0, u1, d1, d0, inv2)
+    q1 = qq1; r1 = nr1; r0 = nr0
+  } else {
+    r1 = 0u64; r0 = u1
   }
-  val vt = v[(vn -% 1u64) & 3u64]
-  val vs = v[(vn -% 2u64) & 3u64]
-  val vinv = reciprocal(vt)
-  for (t in 0u64 until 8u64) {
-    if (t > un -% vn) { break }
-    val j = un -% vn -% t
-    // estimate qhat from the top two limbs of the current remainder
-    val ujn = u[(j +% vn) % 9u64]
-    val ujn1 = u[(j +% vn -% 1u64) % 9u64]
-    val ujn2 = u[(j +% vn -% 2u64) % 9u64]
-    var qhat = 0u64
-    var rhat = 0u64
-    var rhatBig = false
-    if (ujn >= vt) {
-      // qhat = B - 1, rhat = ujn*B + ujn1 - (B-1)*vt = ujn1 + vt (ujn == vt here)
-      qhat = 0xFFFF_FFFF_FFFF_FFFFu64
-      val (rh, c) = addCarry(ujn1, vt, false)
-      rhat = rh
-      rhatBig = c
-    } else {
-      val (qq, rr) = divPre(ujn, ujn1, vt, vinv)
-      qhat = qq
-      rhat = rr
-    }
-    // at most two corrections: while qhat*vs > rhat*B + ujn2
-    for (k in 0u64 until 2u64) {
-      if (rhatBig) { break }
-      val p = mulWide(qhat, vs)
-      if (hi64(p) > rhat || (hi64(p) == rhat && lo64(p) > ujn2)) {
-        qhat = qhat -% 1u64
-        val (rh, c) = addCarry(rhat, vt, false)
-        rhat = rh
-        rhatBig = c
-      } else { break }
-    }
-    // multiply and subtract: u[j .. j+vn] -= qhat * v
-    var borrow = 0u64
-    var carry = 0u64
-    for (i in 0u64 until 4u64) {
-      if (i >= vn) { break }
-      val p = mulWide(qhat, v[i & 3u64]) +% carry.toU128()
-      carry = hi64(p)
-      val idx = (j +% i) % 9u64
-      val (d1, b1) = subBorrow(u[idx], lo64(p), false)
-      val (d2, b2) = subBorrow(d1, borrow, false)
-      u[idx] = d2
-      borrow = (if (b1) { 1u64 } else { 0u64 }) +% (if (b2) { 1u64 } else { 0u64 })
-    }
-    val tidx = (j +% vn) % 9u64
-    val (d3, b3) = subBorrow(u[tidx], carry, false)
-    val (d4, b4) = subBorrow(d3, borrow, false)
-    u[tidx] = d4
-    if (b3 || b4) {
-      // qhat was one too large: add v back
-      qhat = qhat -% 1u64
-      var c = false
-      for (i in 0u64 until 4u64) {
-        if (i >= vn) { break }
-        val idx = (j +% i) % 9u64
-        val (s1, c1) = addCarry(u[idx], v[i & 3u64], c)
-        u[idx] = s1
-        c = c1
-      }
-      u[tidx] = u[tidx] +% (if (c) { 1u64 } else { 0u64 })
-    }
-    q[j & 7u64] = qhat
+  val (q0, f1, f0) = divrem3by2(r1, r0, u0, d1, d0, inv2)
+  val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
+  val rem1 = f1 >> s
+  (U256(q0, q1, q2, 0u64), U256(rem0, rem1, 0u64, 0u64))
+}
+
+// 3-limb divisor (b.w2 != 0, b.w3 == 0, a >= b)
+fun divmod256By3(a: U256, b0: U64, b1: U64, b2: U64): (U256, U256) {
+  if (b2 == 0u64) { return (z256(), z256()) }
+  if ((b0 | b1) == 0u64 && (b2 & (b2 -% 1u64)) == 0u64) {
+    val tz = ctz(b2) & 63u64
+    val q = shrSmall(U256(a.w2, a.w3, 0u64, 0u64), tz)
+    val r = U256(a.w0, a.w1, a.w2 & (b2 -% 1u64), 0u64)
+    return (q, r)
   }
-  // unnormalize the remainder u[0 .. vn) >> s
-  for (i in 0u64 until 4u64) {
-    if (i >= vn) { break }
-    val upper = if (s == 0u64) { 0u64 } else { u[(i +% 1u64) % 9u64] << rs }
-    r[i & 3u64] = (u[i % 9u64] >> (s & 63u64)) | upper
+  val s = clz(b2) & 63u64
+  val rs = (64u64 -% s) & 63u64
+  val d2 = if (s == 0u64) { b2 } else { (b2 << s) | (b1 >> rs) }
+  val d1 = if (s == 0u64) { b1 } else { (b1 << s) | (b0 >> rs) }
+  val d0 = b0 << s
+  val inv2 = reciprocal2(d2, d1)
+  val u4 = if (s == 0u64) { 0u64 } else { a.w3 >> rs }
+  val u3 = if (s == 0u64) { a.w3 } else { (a.w3 << s) | (a.w2 >> rs) }
+  val u2 = if (s == 0u64) { a.w2 } else { (a.w2 << s) | (a.w1 >> rs) }
+  val u1 = if (s == 0u64) { a.w1 } else { (a.w1 << s) | (a.w0 >> rs) }
+  val u0 = a.w0 << s
+  var q1 = 0u64
+  var r2 = u3; var r1 = u2; var r0 = u1
+  if (a.w3 != 0u64) {
+    val (qq1, nr2, nr1, nr0) = divStep3(u4, u3, u2, u1, d2, d1, d0, inv2)
+    q1 = qq1; r2 = nr2; r1 = nr1; r0 = nr0
   }
+  val (q0, f2, f1, f0) = divStep3(r2, r1, r0, u0, d2, d1, d0, inv2)
+  val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
+  val rem1 = if (s == 0u64) { f1 } else { (f1 >> s) | (f2 << rs) }
+  val rem2 = f2 >> s
+  (U256(q0, q1, 0u64, 0u64), U256(rem0, rem1, rem2, 0u64))
+}
+
+// 4-limb divisor (b.w3 != 0, a >= b): quotient fits in a single U64 limb!
+fun divmod256By4(a: U256, b: U256): (U256, U256) {
+  if (b.w3 == 0u64) { return (z256(), z256()) }
+  // Fast path: a < 2*b (covers all b >= 2^255 and any q == 1 case) -> q = 1, r = a - b!
+  val d1 = sub256(a, b)
+  if (lt256(d1, b)) { return (u256(1u64), d1) }
+  if ((b.w0 | b.w1 | b.w2) == 0u64 && (b.w3 & (b.w3 -% 1u64)) == 0u64) {
+    val tz = ctz(b.w3) & 63u64
+    return (u256(a.w3 >> tz), U256(a.w0, a.w1, a.w2, a.w3 & (b.w3 -% 1u64)))
+  }
+  val s = clz(b.w3) & 63u64
+  val rs = (64u64 -% s) & 63u64
+  val d3 = (b.w3 << s) | (b.w2 >> rs)
+  val d2 = (b.w2 << s) | (b.w1 >> rs)
+  val d1n = (b.w1 << s) | (b.w0 >> rs)
+  val d0 = b.w0 << s
+  val inv2 = reciprocal2(d3, d2)
+  val u4 = a.w3 >> rs
+  val u3 = (a.w3 << s) | (a.w2 >> rs)
+  val u2 = (a.w2 << s) | (a.w1 >> rs)
+  val u1 = (a.w1 << s) | (a.w0 >> rs)
+  val u0 = a.w0 << s
+  val (q0, f3, f2, f1, f0) = divStep4(u4, u3, u2, u1, u0, d3, d2, d1n, d0, inv2)
+  val rem0 = (f0 >> s) | (f1 << rs)
+  val rem1 = (f1 >> s) | (f2 << rs)
+  val rem2 = (f2 >> s) | (f3 << rs)
+  val rem3 = f3 >> s
+  (u256(q0), U256(rem0, rem1, rem2, rem3))
 }
 
 // (a / b, a % b), both 0 when b = 0
@@ -401,25 +502,53 @@ fun divmod256(a: U256, b: U256): (U256, U256) {
   if (isZero(b)) { return (z256(), z256()) }
   if (lt256(a, b)) { return (z256(), a) }
   if (fits64(a)) {
-    // b fits too (b <= a); b.w0 != 0
     val d = b.w0
     if (d == 0u64) { return (z256(), z256()) }
     return (u256(a.w0 / d), u256(a.w0 % d))
   }
-  if (fits64(b)) {
-    val (q, r) = div256by64(a, b.w0)
-    return (q, u256(r))
-  }
-  var u: Array<U64, 8> = [a.w0, a.w1, a.w2, a.w3, 0u64, 0u64, 0u64, 0u64]
-  val v: Array<U64, 4> = [b.w0, b.w1, b.w2, b.w3]
-  var q: Array<U64, 8> = [0u64; 8]
-  var r: Array<U64, 4> = [0u64; 4]
-  divmodLimbs(u, limbCount(a), v, limbCount(b), q, r)
-  (U256(q[0], q[1], q[2], q[3]), U256(r[0], r[1], r[2], r[3]))
+  if (b.w3 != 0u64) { return divmod256By4(a, b) }
+  if (b.w2 != 0u64) { return divmod256By3(a, b.w0, b.w1, b.w2) }
+  if (b.w1 != 0u64) { return divmod256By2(a, b.w0, b.w1) }
+  val (q, r) = div256by64(a, b.w0)
+  (q, u256(r))
 }
 
-fun div256(a: U256, b: U256): U256 { val (q, _) = divmod256(a, b); q }
-fun mod256(a: U256, b: U256): U256 { val (_, r) = divmod256(a, b); r }
+// Quotient-only fast path for 1-limb divisor (avoids 64B sret & remainder unshift in DIV)
+fun div256by64Q(a: U256, d0: U64): U256 {
+  if (d0 == 0u64) { return z256() }
+  if (d0 == 1u64) { return a }
+  if (fits64(a)) { return u256(a.w0 / d0) }
+  if ((d0 & (d0 -% 1u64)) == 0u64) {
+    return shrSmall(a, ctz(d0) & 63u64)
+  }
+  val s = clz(d0) & 63u64
+  val rs = (64u64 -% s) & 63u64
+  val d = d0 << s
+  val inv = reciprocal(d)
+  val n4 = if (s == 0u64) { 0u64 } else { a.w3 >> rs }
+  val n3 = if (s == 0u64) { a.w3 } else { (a.w3 << s) | (a.w2 >> rs) }
+  val n2 = if (s == 0u64) { a.w2 } else { (a.w2 << s) | (a.w1 >> rs) }
+  val n1 = if (s == 0u64) { a.w1 } else { (a.w1 << s) | (a.w0 >> rs) }
+  val n0 = a.w0 << s
+  val (q3, r3) = if ((n4 | n3) == 0u64) { (0u64, 0u64) } else { divPre(n4, n3, d, inv) }
+  val (q2, r2) = if ((r3 | n2) == 0u64) { (0u64, 0u64) } else { divPre(r3, n2, d, inv) }
+  val (q1, r1) = divPre(r2, n1, d, inv)
+  val (q0, _) = divPre(r1, n0, d, inv)
+  U256(q0, q1, q2, q3)
+}
+
+fun div256(a: U256, b: U256): U256 {
+  if (isZero(b)) { return z256() }
+  if (fits64(b)) { return div256by64Q(a, b.w0) }
+  val (q, _) = divmod256(a, b)
+  q
+}
+fun mod256(a: U256, b: U256): U256 {
+  if (isZero(b)) { return z256() }
+  if (b.w0 == 1u64 && fits64(b)) { return z256() }
+  val (_, r) = divmod256(a, b)
+  r
+}
 
 inline fun isNeg(a: U256): Bool = (a.w3 >> 63) != 0u64
 inline fun abs256(a: U256): U256 = if (isNeg(a)) { neg256(a) } else { a }
@@ -436,6 +565,131 @@ fun smod256(a: U256, b: U256): U256 {
   if (isNeg(a)) { neg256(r) } else { r }
 }
 
+// 512-bit remainder (u7..u0) mod n in pure registers, specialized by n's limb count
+fun rem512byN(u0: U64, u1: U64, u2: U64, u3: U64, u4: U64, u5: U64, u6: U64, u7: U64, n: U256): U256 {
+  if (n.w3 != 0u64) {
+    // 4-limb modulus (weierstrudel / EC hot path!)
+    val s = clz(n.w3) & 63u64
+    val rs = (64u64 -% s) & 63u64
+    val d3 = if (s == 0u64) { n.w3 } else { (n.w3 << s) | (n.w2 >> rs) }
+    val d2 = if (s == 0u64) { n.w2 } else { (n.w2 << s) | (n.w1 >> rs) }
+    val d1 = if (s == 0u64) { n.w1 } else { (n.w1 << s) | (n.w0 >> rs) }
+    val d0 = n.w0 << s
+    val inv2 = reciprocal2(d3, d2)
+    val r8 = if (s == 0u64) { 0u64 } else { u7 >> rs }
+    val r7 = if (s == 0u64) { u7 } else { (u7 << s) | (u6 >> rs) }
+    val r6 = if (s == 0u64) { u6 } else { (u6 << s) | (u5 >> rs) }
+    val r5 = if (s == 0u64) { u5 } else { (u5 << s) | (u4 >> rs) }
+    val r4 = if (s == 0u64) { u4 } else { (u4 << s) | (u3 >> rs) }
+    val r3 = if (s == 0u64) { u3 } else { (u3 << s) | (u2 >> rs) }
+    val r2 = if (s == 0u64) { u2 } else { (u2 << s) | (u1 >> rs) }
+    val r1 = if (s == 0u64) { u1 } else { (u1 << s) | (u0 >> rs) }
+    val r0 = u0 << s
+    var a3 = r8; var a2 = r7; var a1 = r6; var a0 = r5
+    if ((r8 | r7 | r6 | r5) != 0u64) {
+      val (_, b3, b2, b1, b0) = divStep4(r8, r7, r6, r5, r4, d3, d2, d1, d0, inv2)
+      a3 = b3; a2 = b2; a1 = b1; a0 = b0
+    } else {
+      a3 = 0u64; a2 = 0u64; a1 = 0u64; a0 = r4
+    }
+    val (_, c3, c2, c1, c0) = if ((a3 | a2 | a1 | a0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r3) }
+      else { divStep4(a3, a2, a1, a0, r3, d3, d2, d1, d0, inv2) }
+    val (_, e3, e2, e1, e0) = if ((c3 | c2 | c1 | c0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r2) }
+      else { divStep4(c3, c2, c1, c0, r2, d3, d2, d1, d0, inv2) }
+    val (_, g3, g2, g1, g0) = if ((e3 | e2 | e1 | e0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r1) }
+      else { divStep4(e3, e2, e1, e0, r1, d3, d2, d1, d0, inv2) }
+    val (_, f3, f2, f1, f0) = divStep4(g3, g2, g1, g0, r0, d3, d2, d1, d0, inv2)
+    val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
+    val rem1 = if (s == 0u64) { f1 } else { (f1 >> s) | (f2 << rs) }
+    val rem2 = if (s == 0u64) { f2 } else { (f2 >> s) | (f3 << rs) }
+    val rem3 = f3 >> s
+    return U256(rem0, rem1, rem2, rem3)
+  }
+  if (n.w2 != 0u64) {
+    val s = clz(n.w2) & 63u64
+    val rs = (64u64 -% s) & 63u64
+    val d2 = if (s == 0u64) { n.w2 } else { (n.w2 << s) | (n.w1 >> rs) }
+    val d1 = if (s == 0u64) { n.w1 } else { (n.w1 << s) | (n.w0 >> rs) }
+    val d0 = n.w0 << s
+    val inv2 = reciprocal2(d2, d1)
+    val r8 = if (s == 0u64) { 0u64 } else { u7 >> rs }
+    val r7 = if (s == 0u64) { u7 } else { (u7 << s) | (u6 >> rs) }
+    val r6 = if (s == 0u64) { u6 } else { (u6 << s) | (u5 >> rs) }
+    val r5 = if (s == 0u64) { u5 } else { (u5 << s) | (u4 >> rs) }
+    val r4 = if (s == 0u64) { u4 } else { (u4 << s) | (u3 >> rs) }
+    val r3 = if (s == 0u64) { u3 } else { (u3 << s) | (u2 >> rs) }
+    val r2 = if (s == 0u64) { u2 } else { (u2 << s) | (u1 >> rs) }
+    val r1 = if (s == 0u64) { u1 } else { (u1 << s) | (u0 >> rs) }
+    val r0 = u0 << s
+    var a2 = r8; var a1 = r7; var a0 = r6
+    if ((r8 | r7 | r6) != 0u64) {
+      val (_, b2, b1, b0) = divStep3(r8, r7, r6, r5, d2, d1, d0, inv2)
+      a2 = b2; a1 = b1; a0 = b0
+    } else {
+      a2 = 0u64; a1 = 0u64; a0 = r5
+    }
+    val (_, c2, c1, c0) = if ((a2 | a1 | a0) == 0u64) { (0u64, 0u64, 0u64, r4) } else { divStep3(a2, a1, a0, r4, d2, d1, d0, inv2) }
+    val (_, e2, e1, e0) = if ((c2 | c1 | c0) == 0u64) { (0u64, 0u64, 0u64, r3) } else { divStep3(c2, c1, c0, r3, d2, d1, d0, inv2) }
+    val (_, g2, g1, g0) = divStep3(e2, e1, e0, r2, d2, d1, d0, inv2)
+    val (_, h2, h1, h0) = divStep3(g2, g1, g0, r1, d2, d1, d0, inv2)
+    val (_, f2, f1, f0) = divStep3(h2, h1, h0, r0, d2, d1, d0, inv2)
+    val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
+    val rem1 = if (s == 0u64) { f1 } else { (f1 >> s) | (f2 << rs) }
+    val rem2 = f2 >> s
+    return U256(rem0, rem1, rem2, 0u64)
+  }
+  if (n.w1 != 0u64) {
+    val s = clz(n.w1) & 63u64
+    val rs = (64u64 -% s) & 63u64
+    val d1 = if (s == 0u64) { n.w1 } else { (n.w1 << s) | (n.w0 >> rs) }
+    val d0 = n.w0 << s
+    val inv2 = reciprocal2(d1, d0)
+    val r8 = if (s == 0u64) { 0u64 } else { u7 >> rs }
+    val r7 = if (s == 0u64) { u7 } else { (u7 << s) | (u6 >> rs) }
+    val r6 = if (s == 0u64) { u6 } else { (u6 << s) | (u5 >> rs) }
+    val r5 = if (s == 0u64) { u5 } else { (u5 << s) | (u4 >> rs) }
+    val r4 = if (s == 0u64) { u4 } else { (u4 << s) | (u3 >> rs) }
+    val r3 = if (s == 0u64) { u3 } else { (u3 << s) | (u2 >> rs) }
+    val r2 = if (s == 0u64) { u2 } else { (u2 << s) | (u1 >> rs) }
+    val r1 = if (s == 0u64) { u1 } else { (u1 << s) | (u0 >> rs) }
+    val r0 = u0 << s
+    val (_, a1, a0) = if ((r8 | r7) == 0u64) { (0u64, 0u64, r6) } else { divrem3by2(r8, r7, r6, d1, d0, inv2) }
+    val (_, b1, b0) = if ((a1 | a0) == 0u64) { (0u64, 0u64, r5) } else { divrem3by2(a1, a0, r5, d1, d0, inv2) }
+    val (_, c1, c0) = if ((b1 | b0) == 0u64) { (0u64, 0u64, r4) } else { divrem3by2(b1, b0, r4, d1, d0, inv2) }
+    val (_, e1, e0) = divrem3by2(c1, c0, r3, d1, d0, inv2)
+    val (_, g1, g0) = divrem3by2(e1, e0, r2, d1, d0, inv2)
+    val (_, h1, h0) = divrem3by2(g1, g0, r1, d1, d0, inv2)
+    val (_, f1, f0) = divrem3by2(h1, h0, r0, d1, d0, inv2)
+    val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
+    val rem1 = f1 >> s
+    return U256(rem0, rem1, 0u64, 0u64)
+  }
+  if (n.w0 == 0u64) { return z256() }
+  val s = clz(n.w0) & 63u64
+  val rs = (64u64 -% s) & 63u64
+  val d = n.w0 << s
+  val inv = reciprocal(d)
+  val r8 = if (s == 0u64) { 0u64 } else { u7 >> rs }
+  val r7 = if (s == 0u64) { u7 } else { (u7 << s) | (u6 >> rs) }
+  val r6 = if (s == 0u64) { u6 } else { (u6 << s) | (u5 >> rs) }
+  val r5 = if (s == 0u64) { u5 } else { (u5 << s) | (u4 >> rs) }
+  val r4 = if (s == 0u64) { u4 } else { (u4 << s) | (u3 >> rs) }
+  val r3 = if (s == 0u64) { u3 } else { (u3 << s) | (u2 >> rs) }
+  val r2 = if (s == 0u64) { u2 } else { (u2 << s) | (u1 >> rs) }
+  val r1 = if (s == 0u64) { u1 } else { (u1 << s) | (u0 >> rs) }
+  val r0 = u0 << s
+  var rem = r8
+  if ((rem | r7) != 0u64) { val (_, t) = divPre(rem, r7, d, inv); rem = t }
+  if ((rem | r6) != 0u64) { val (_, t) = divPre(rem, r6, d, inv); rem = t }
+  if ((rem | r5) != 0u64) { val (_, t) = divPre(rem, r5, d, inv); rem = t }
+  if ((rem | r4) != 0u64) { val (_, t) = divPre(rem, r4, d, inv); rem = t }
+  val (_, t3) = divPre(rem, r3, d, inv)
+  val (_, t2) = divPre(t3, r2, d, inv)
+  val (_, t1) = divPre(t2, r1, d, inv)
+  val (_, t0) = divPre(t1, r0, d, inv)
+  u256(t0 >> s)
+}
+
 // (a + b) mod n over the 257-bit sum; 0 when n = 0
 fun addmod256(a: U256, b: U256, n: U256): U256 {
   if (isZero(n)) { return z256() }
@@ -443,48 +697,83 @@ fun addmod256(a: U256, b: U256, n: U256): U256 {
   val (r1, c1) = addCarry(a.w1, b.w1, c0)
   val (r2, c2) = addCarry(a.w2, b.w2, c1)
   val (r3, c3) = addCarry(a.w3, b.w3, c2)
-  if (!c3) { return mod256(U256(r0, r1, r2, r3), n) }
-  var u: Array<U64, 8> = [r0, r1, r2, r3, 1u64, 0u64, 0u64, 0u64]
-  val v: Array<U64, 4> = [n.w0, n.w1, n.w2, n.w3]
-  var q: Array<U64, 8> = [0u64; 8]
-  var r: Array<U64, 4> = [0u64; 4]
-  divmodLimbs(u, 5u64, v, limbCount(n), q, r)
-  U256(r[0], r[1], r[2], r[3])
+  val s = U256(r0, r1, r2, r3)
+  if (!c3) {
+    if (lt256(s, n)) { return s }
+    // Fast path for any n <= a + b < 2*n (incl. a < n && b <= n, etc.): single sub!
+    val d1 = sub256(s, n)
+    if (lt256(d1, n)) { return d1 }
+    return mod256(s, n)
+  }
+  // 257-bit sum (1, s): if s < n, then (1, s) - n < 2^256; if that is < n, return immediately!
+  if (lt256(s, n)) {
+    val d1 = sub256(s, n)
+    if (lt256(d1, n)) { return d1 }
+  }
+  rem512byN(r0, r1, r2, r3, 1u64, 0u64, 0u64, 0u64, n)
 }
 
-// the full 512-bit product a * b, limbs least significant first
+// the full 512-bit product a * b, limbs least significant first (kept for world.clv)
 fun mulFull(a: U256, b: U256, out: &mut Array<U64, 8>) {
-  out.fill(0u64)
-  for (i in 0u64 until 4u64) {
-    var carry = 0u64
-    val ai = limb(a, i)
-    for (j in 0u64 until 4u64) {
-      val k = (i +% j) & 7u64
-      val p = mulWide(ai, limb(b, j)) +% out[k].toU128() +% carry.toU128()
-      out[k] = lo64(p)
-      carry = hi64(p)
-    }
-    out[(i +% 4u64) & 7u64] = carry
-  }
+  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
+  val b0 = b.w0
+  var p = mulWide(a0, b0); out[0] = lo64(p)
+  p = mulWide(a1, b0) +% hi64(p).toU128(); var t1 = lo64(p)
+  p = mulWide(a2, b0) +% hi64(p).toU128(); var t2 = lo64(p)
+  p = mulWide(a3, b0) +% hi64(p).toU128(); var t3 = lo64(p); var t4 = hi64(p)
+  val b1 = b.w1
+  p = mulWide(a0, b1) +% t1.toU128(); out[1] = lo64(p)
+  p = mulWide(a1, b1) +% t2.toU128() +% hi64(p).toU128(); t2 = lo64(p)
+  p = mulWide(a2, b1) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
+  p = mulWide(a3, b1) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p); var t5 = hi64(p)
+  val b2 = b.w2
+  p = mulWide(a0, b2) +% t2.toU128(); out[2] = lo64(p)
+  p = mulWide(a1, b2) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
+  p = mulWide(a2, b2) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p)
+  p = mulWide(a3, b2) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p); var t6 = hi64(p)
+  val b3 = b.w3
+  p = mulWide(a0, b3) +% t3.toU128(); out[3] = lo64(p)
+  p = mulWide(a1, b3) +% t4.toU128() +% hi64(p).toU128(); out[4] = lo64(p)
+  p = mulWide(a2, b3) +% t5.toU128() +% hi64(p).toU128(); out[5] = lo64(p)
+  p = mulWide(a3, b3) +% t6.toU128() +% hi64(p).toU128(); out[6] = lo64(p); out[7] = hi64(p)
 }
 
 // (a * b) mod n over the 512-bit product; 0 when n = 0
 fun mulmod256(a: U256, b: U256, n: U256): U256 {
   if (isZero(n)) { return z256() }
-  var u: Array<U64, 8> = [0u64; 8]
-  mulFull(a, b, u)
-  var un = 8u64
-  for (t in 0u64 until 8u64) {
-    if (un == 0u64 || u[(un -% 1u64) & 7u64] != 0u64) { break }
-    un = un -% 1u64
+  if (isZero(a) || isZero(b)) { return z256() }
+  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
+  val b0 = b.w0
+  var p = mulWide(a0, b0); val u0 = lo64(p)
+  p = mulWide(a1, b0) +% hi64(p).toU128(); var u1 = lo64(p)
+  p = mulWide(a2, b0) +% hi64(p).toU128(); var u2 = lo64(p)
+  p = mulWide(a3, b0) +% hi64(p).toU128(); var u3 = lo64(p); var u4 = hi64(p)
+  val b1 = b.w1
+  var u5 = 0u64; var u6 = 0u64; var u7 = 0u64
+  if ((b1 | b.w2 | b.w3) != 0u64) {
+    if (b1 != 0u64) {
+      p = mulWide(a0, b1) +% u1.toU128(); u1 = lo64(p)
+      p = mulWide(a1, b1) +% u2.toU128() +% hi64(p).toU128(); u2 = lo64(p)
+      p = mulWide(a2, b1) +% u3.toU128() +% hi64(p).toU128(); u3 = lo64(p)
+      p = mulWide(a3, b1) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p); u5 = hi64(p)
+    }
+    val b2 = b.w2
+    if (b2 != 0u64) {
+      p = mulWide(a0, b2) +% u2.toU128(); u2 = lo64(p)
+      p = mulWide(a1, b2) +% u3.toU128() +% hi64(p).toU128(); u3 = lo64(p)
+      p = mulWide(a2, b2) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p)
+      p = mulWide(a3, b2) +% u5.toU128() +% hi64(p).toU128(); u5 = lo64(p); u6 = hi64(p)
+    }
+    val b3 = b.w3
+    if (b3 != 0u64) {
+      p = mulWide(a0, b3) +% u3.toU128(); u3 = lo64(p)
+      p = mulWide(a1, b3) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p)
+      p = mulWide(a2, b3) +% u5.toU128() +% hi64(p).toU128(); u5 = lo64(p)
+      p = mulWide(a3, b3) +% u6.toU128() +% hi64(p).toU128(); u6 = lo64(p); u7 = hi64(p)
+    }
   }
-  val vn = limbCount(n)
-  if (un < vn) { return U256(u[0], u[1], u[2], u[3]) }
-  val v: Array<U64, 4> = [n.w0, n.w1, n.w2, n.w3]
-  var q: Array<U64, 8> = [0u64; 8]
-  var r: Array<U64, 4> = [0u64; 4]
-  divmodLimbs(u, un, v, vn, q, r)
-  U256(r[0], r[1], r[2], r[3])
+  if ((u4 | u5 | u6 | u7) == 0u64) { return mod256(U256(u0, u1, u2, u3), n) }
+  rem512byN(u0, u1, u2, u3, u4, u5, u6, u7, n)
 }
 
 // a ^ e mod 2^256, square-and-multiply from the top bit

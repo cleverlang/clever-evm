@@ -88,6 +88,122 @@ fun optabStackRoom(): Bool {
   true
 }
 
+// ---- R2 helpers for secp256k1, ruint-grade divmod/mulmod, and MPT/RLP/Keccak laws ----
+
+inline fun secpP(): U256 = U256(FE_P0, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+inline fun secpBeta(): U256 = U256(FE_BETA_0, FE_BETA_1, FE_BETA_2, FE_BETA_3)
+inline fun secpLam(): U256 = U256(GLV_LAM0, GLV_LAM1, GLV_LAM2, GLV_LAM3)
+
+// Verify precomputed generator G (idx 0) and phi(G) satisfy y^2 == x^3 + 7 (mod p) and phi(G).x == beta * G.x
+fun secpTablesOnCurve(): Bool {
+  val gx = loadTbl4(SECP4_G_X, 0u64)
+  val gy = loadTbl4(SECP4_G_Y, 0u64)
+  val px = loadTbl4(SECP4_PHIG_X, 0u64)
+  val y2 = fe4Norm(fe4Sqr(gy))
+  val rhsG = fe4Norm(fe4Add(fe4Mul(fe4Sqr(gx), gx), u256(7u64)))
+  eq256(y2, rhsG) && eq256(fe4Norm(fe4Mul(gx, secpBeta())), px)
+}
+
+// Verify Jacobian a=0 doubling (2G matches known 2G) and mixed addition (G + (-G) == inf)
+fun secpJacLawsCheck(): Bool {
+  val gx = loadTbl4(SECP4_G_X, 0u64)
+  val gy = loadTbl4(SECP4_G_Y, 0u64)
+  // Affine 2G = (0xc6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5,
+  //              0x1ae168fea63dc339a3c58419466ceaeef7f632653266d0e1236431a950cfe52a)
+  val g2x = U256(0xabac09b95c709ee5u64, 0x5c778e4b8cef3ca7u64, 0x3045406e95c07cd8u64, 0xc6047f9441ed7d6du64)
+  val g2y = U256(0x236431a950cfe52au64, 0xf7f632653266d0e1u64, 0xa3c58419466ceaeeu64, 0x1ae168fea63dc339u64)
+  val g2 = jac4Dbl(KJac4(gx, gy, u256(1u64), false))
+  val z2 = fe4Sqr(g2.z)
+  val z3 = fe4Mul(g2.z, z2)
+  val zInf = jac4AddMixed(KJac4(gx, gy, u256(1u64), false), gx, gy, true)
+  !g2.inf && !fe4IsZero(g2.z) &&
+    eq256(fe4Norm(g2.x), fe4Norm(fe4Mul(g2x, z2))) &&
+    eq256(fe4Norm(g2.y), fe4Norm(fe4Mul(g2y, z3))) &&
+    zInf.inf
+}
+
+// Verify variable-time Safegcd modular inverse mod p and mod n on 2 (2 * inv(2) == 1)
+fun secpInvCheck(): Bool {
+  val fp2 = secp4InvMod(u256(2u64), P62_0, P62_1, P62_2, P62_3, P62_4, P_INV62)
+  val fn2 = secp4InvMod(u256(2u64), N62_0, N62_1, N62_2, N62_3, N62_4, N_INV62)
+  eq256(fe4Norm(fe4Dbl(fp2)), u256(1u64)) &&
+    eq256(sc4Mul(u256(2u64), fn2), u256(1u64))
+}
+
+// Verify GLV split k == (-1)^n1 * k1 + (-1)^n2 * k2 * LAMBDA (mod n)
+fun secpGlvOne(k: U256): Bool {
+  val (k1, n1, k2, n2) = sc4GlvSplit(k)
+  val s1 = U256(lo64(k1), hi64(k1), 0u64, 0u64)
+  val s2 = U256(lo64(k2), hi64(k2), 0u64, 0u64)
+  val t1 = if (n1) { sc4Neg(s1) } else { s1 }
+  val t2 = sc4Mul(if (n2) { sc4Neg(s2) } else { s2 }, secpLam())
+  val sum = sc4Sub(t1, sc4Neg(t2))
+  eq256(sum, k)
+}
+
+fun secpGlvCheck(): Bool = secpGlvOne(u256(1u64)) && secpGlvOne(secpLam())
+
+// Verify RECIP_TBL bounds and exact Moller-Granlund reciprocal across all 256 top-9-bit buckets
+fun recipTableCheck(): Bool {
+  for (i in 0u64 until 256u64) {
+    val t = RECIP_TBL[i].toU64()
+    if (t < 1024u64 || t > 2045u64) { return false }
+    // Test low and high endpoints of bucket i: d = (256+i)<<55 and ((256+i)<<55) | ((1<<55)-1)
+    val dLo = (256u64 +% i) << 55
+    val vLo = reciprocal(dLo)
+    // (2^64 + v) * d <= 2^128 - 1 < (2^64 + v + 1) * d  <=>  hi(v*d) + d < 2^64 <= hi((v+1)*d) + d
+    val pLo = mulWide(vLo, dLo)
+    val (_, cLo1) = addCarry(hi64(pLo), dLo, false)
+    val (_, cLo2) = addCarry(hi64(pLo +% dLo.toU128()), dLo, false)
+    if (cLo1 || !cLo2) { return false }
+    val dHi = dLo | 0x007F_FFFF_FFFF_FFFFu64
+    val vHi = reciprocal(dHi)
+    val pHi = mulWide(vHi, dHi)
+    val (_, cHi1) = addCarry(hi64(pHi), dHi, false)
+    val (_, cHi2) = addCarry(hi64(pHi +% dHi.toU128()), dHi, false)
+    if (cHi1 || !cHi2) { return false }
+  }
+  true
+}
+
+// Verify prependListHeader writes the exact same RLP list header bytes as rlpPutHeader
+// across all three length regimes: short (<56), 1-byte long (56..255), and 2-byte long (256..65535).
+fun prependListOne(n: U64): Bool {
+  var buf: Array<U8, 12> = [0u8; 12]
+  var ref: Array<U8, 12> = [0u8; 12]
+  val (s, tot) = prependListHeader(buf, 8u64, n)
+  val rlen = rlpPutHeader(ref, 0u64, n, 0xC0u64)
+  if (s == T_FULL || tot != rlen +% n || s != 8u64 -% rlen) { return false }
+  for (i in 0u64 until rlen) {
+    if (buf[s + i] != ref[i]) { return false }
+  }
+  true
+}
+
+fun allPrependListRoundtrips(): Bool =
+  prependListOne(0u64) && prependListOne(1u64) && prependListOne(55u64) &&
+    prependListOne(56u64) && prependListOne(57u64) && prependListOne(255u64) &&
+    prependListOne(256u64) && prependListOne(65535u64)
+
+// Verify commonPrefixNibbles(k, k, d, 64) == 64 - d for all d in 0..64
+fun allCommonPrefixRefl(): Bool {
+  var k: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { k[i] = (i *% 37u64 +% 11u64).truncU8() }
+  for (d in 0u64 until 65u64) {
+    if (commonPrefixNibbles(k, 0u64, 0u64, d, 64u64) != 64u64 -% d) { return false }
+  }
+  true
+}
+
+// Verify empty-input Keccak-256 and empty-trie root constants match keccak256Of
+fun keccakEmptyConstOk(): Bool {
+  var b: Array<U8, 1> = [0x80u8]
+  val hEmpty = keccak256Of(b, 0u64, 0u64)
+  val hTrie = keccak256Of(b, 0u64, 1u64)
+  eq256(hEmpty, U256(0x7bfad8045d85a470u64, 0xe500b653ca82273bu64, 0x927e7db2dcc703c0u64, 0xc5d2460186f7233cu64)) &&
+    eq256(hTrie, U256(0x01622fb5e363b421u64, 0x5b48e01b996cadc0u64, 0xff8345e692c0f86eu64, 0x56e81f171bcc55a6u64))
+}
+
 law add_comm(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
   eq256(add256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), add256(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
   proof by simp
@@ -464,3 +580,171 @@ law mem_cost_no_underflow(ms: U64, sz: U64):
     have sy : sz.toNat / 2 ^ 5 * 3 + sz.toNat / 2 ^ 5 * (sz.toNat / 2 ^ 5) / 2 ^ 9 < 2 ^ 64 := by omega
     rw [Nat.mod_eq_of_lt (by simpa using sx), Nat.mod_eq_of_lt (by simpa using sy)]
     omega
+
+// ---- R2: dedicated secp256k1 field, scalar, GLV, Safegcd, and curve laws ----
+
+law secp_fe_norm_lt_p(a0: U64, a1: U64, a2: U64, a3: U64):
+  lt256(fe4Norm(w(a0, a1, a2, a3)), secpP())
+  proof by simp
+
+law secp_fe_norm_idemp(a0: U64, a1: U64, a2: U64, a3: U64):
+  eq256(fe4Norm(fe4Norm(w(a0, a1, a2, a3))), fe4Norm(w(a0, a1, a2, a3)))
+  proof by simp
+
+law secp_fe_iszero_spec(a0: U64, a1: U64, a2: U64, a3: U64):
+  fe4IsZero(w(a0, a1, a2, a3)) == isZero(fe4Norm(w(a0, a1, a2, a3)))
+  proof by simp
+
+law secp_fe_add_comm(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
+  eq256(fe4Add(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), fe4Add(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
+  proof by lean:
+    intro a0 a1 a2 a3 b0 b1 b2 b3
+    have hcomm : ∀ x y : UInt64, ∀ c : Bool, addCarry64 x y c = addCarry64 y x c := by
+      intro x y c
+      unfold addCarry64
+      have hx := x.toNat_lt; have hy := y.toNat_lt
+      have hxy : x + y = y + x := UInt64.add_comm x y
+      rw [hxy]
+      cases c <;> simp only [Prod.mk.injEq, true_and, UInt64.lt_iff_toNat_lt, UInt64.toNat_add, UInt64.reduceToNat]
+      · congr 1; apply decide_eq_decide.mpr; omega
+      · congr 1; apply decide_eq_decide.mpr; omega
+    unfold «evm::fe4Add» «evm::eq256» w
+    dsimp only
+    rw [hcomm a0 b0 false, hcomm a1 b1, hcomm a2 b2, hcomm a3 b3]
+    simp
+
+law secp_fe_add_zero(a0: U64, a1: U64, a2: U64, a3: U64):
+  eq256(fe4Add(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
+  proof by simp
+
+law secp_fe_sub_zero(a0: U64, a1: U64, a2: U64, a3: U64):
+  eq256(fe4Sub(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
+  proof by simp
+
+law secp_fe_sub_self(a0: U64, a1: U64, a2: U64, a3: U64):
+  isZero(fe4Sub(w(a0, a1, a2, a3), w(a0, a1, a2, a3)))
+  proof by simp
+
+law secp_fe_norm_p():
+  isZero(fe4Norm(secpP())) && fe4IsZero(secpP())
+  proof by decide
+
+law secp_fe_dbl_zero():
+  isZero(fe4Dbl(z256()))
+  proof by decide
+
+law secp_fe_neg_zero():
+  isZero(fe4Neg(z256())) && isZero(fe4Neg(secpP()))
+  proof by decide
+
+law secp_fe_reduce_2_256():
+  eq256(fe4Norm(fe4Reduce(0u64, 0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64)), u256(FE_R))
+  proof by decide
+
+law secp_fe_mul_zero(a0: U64, a1: U64, a2: U64, a3: U64):
+  fe4IsZero(fe4Mul(w(a0, a1, a2, a3), z256()))
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::fe4Mul» «evm::fe4Reduce» «evm::fe4IsZero» «evm::isZero» «evm::z256» «evm::lo64» «evm::hi64» «evm::FE_R» «evm::FE_P0» U64.mulWide addCarry64 w
+    simp
+
+law secp_fe_mul_zero_lhs(b0: U64, b1: U64, b2: U64, b3: U64):
+  fe4IsZero(fe4Mul(z256(), w(b0, b1, b2, b3)))
+  proof by lean:
+    intro b0 b1 b2 b3
+    unfold «evm::fe4Mul» «evm::fe4Reduce» «evm::fe4IsZero» «evm::isZero» «evm::z256» «evm::lo64» «evm::hi64» «evm::FE_R» «evm::FE_P0» U64.mulWide addCarry64 w
+    simp
+
+law secp_fe_sqr_zero():
+  fe4IsZero(fe4Sqr(z256()))
+  proof by decide
+
+law secp_beta_cube_one():
+  eq256(fe4Norm(fe4Mul(fe4Sqr(secpBeta()), secpBeta())), u256(1u64))
+  proof by decide
+
+law secp_lambda_cube_one():
+  eq256(sc4Mul(sc4Mul(secpLam(), secpLam()), secpLam()), u256(1u64))
+  proof by decide
+
+law secp_sc_neg_involution(a0: U64, a1: U64, a2: U64, a3: U64):
+  if (sc4GeN(w(a0, a1, a2, a3))) { true } else {
+    isZero(sc4Sub(w(a0, a1, a2, a3), w(a0, a1, a2, a3))) &&
+      eq256(sc4Neg(sc4Neg(w(a0, a1, a2, a3))), w(a0, a1, a2, a3))
+  }
+  proof by simp
+
+law secp_sc_sub_zero(a0: U64, a1: U64, a2: U64, a3: U64):
+  if (sc4GeN(w(a0, a1, a2, a3))) { true } else {
+    eq256(sc4Sub(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
+  }
+  proof by simp
+
+law secp_tables_on_curve(): secpTablesOnCurve()
+  proof by lean:
+    rfl
+
+law secp_jac_laws(): secpJacLawsCheck()
+  proof by lean:
+    rfl
+
+law secp_inv_roundtrip(): secpInvCheck()
+  proof by lean:
+    rfl
+
+law secp_glv_split_spec(): secpGlvCheck()
+  proof by lean:
+    rfl
+
+// ---- R2: specialized ruint-grade divmod256, addmod256, mulmod256 laws ----
+
+law recip_exact_all_buckets(): recipTableCheck()
+  proof by decide
+
+law div256_by_one(a0: U64, a1: U64, a2: U64, a3: U64):
+  eq256(div256(w(a0, a1, a2, a3), u256(1u64)), w(a0, a1, a2, a3))
+  proof by lean:
+    intro a0 a1 a2 a3
+    change Except.ok («evm::eq256» (w a0 a1 a2 a3) (w a0 a1 a2 a3)) = Except.ok true
+    unfold «evm::eq256» w
+    simp
+
+law mod256_by_one(a0: U64, a1: U64, a2: U64, a3: U64):
+  isZero(mod256(w(a0, a1, a2, a3), u256(1u64)))
+  proof by lean:
+    intro a0 a1 a2 a3
+    unfold «evm::mod256» «evm::isZero» «evm::fits64» «evm::z256» «evm::u256» w
+    simp
+
+law divmod_high_divisor(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64, b3: U64):
+  if (b3 < 0x8000_0000_0000_0000u64 || lt256(w(a0, a1, a2, a3), w(b0, b1, b2, b3))) { true } else {
+    lt256(sub256(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), w(b0, b1, b2, b3))
+  }
+  proof by simp
+
+law mulmod_zero_lhs(b0: U64, b1: U64, b2: U64, b3: U64, n0: U64, n1: U64, n2: U64, n3: U64):
+  isZero(mulmod256(z256(), w(b0, b1, b2, b3), w(n0, n1, n2, n3)))
+  proof by lean:
+    intro b0 b1 b2 b3 n0 n1 n2 n3
+    unfold «evm::mulmod256» «evm::isZero» «evm::z256» w
+    by_cases h : (n0 ||| n1 ||| n2 ||| n3) = 0 <;> simp [h]
+
+law mulmod_zero_rhs(a0: U64, a1: U64, a2: U64, a3: U64, n0: U64, n1: U64, n2: U64, n3: U64):
+  isZero(mulmod256(w(a0, a1, a2, a3), z256(), w(n0, n1, n2, n3)))
+  proof by lean:
+    intro a0 a1 a2 a3 n0 n1 n2 n3
+    unfold «evm::mulmod256» «evm::isZero» «evm::z256» w
+    by_cases h : (n0 ||| n1 ||| n2 ||| n3) = 0 <;> by_cases h2 : (a0 ||| a1 ||| a2 ||| a3) = 0 <;> simp [h, h2]
+
+// ---- R2: MPT, RLP prependListHeader, and Keccak constant laws ----
+
+law mpt_prepend_list_roundtrip(): allPrependListRoundtrips()
+  proof by lean:
+    rfl
+
+law mpt_common_prefix_refl(): allCommonPrefixRefl()
+  proof by decide
+
+law keccak_empty_const(): keccakEmptyConstOk()
+  proof by lean:
+    rfl

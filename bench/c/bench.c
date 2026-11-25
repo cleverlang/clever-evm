@@ -3,6 +3,7 @@
 // once (as revm analyzes it once when the account is loaded into the CacheDB); per
 // transaction the storage and transient tables are reset to the prestate.
 //   bench CODE_HEX CALLDATA_HEX ITERS [STORAGE]   prints `ns_per_tx gas_used status`
+#define _POSIX_C_SOURCE 200809L
 #include "clever_evm.h"
 #include <stdio.h>
 #include <stdlib.h>

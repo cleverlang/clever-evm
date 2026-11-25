@@ -1,0 +1,1085 @@
+package evm
+
+// Dedicated 4x64 secp256k1 implementation for ecrecover (EIP-1 / EIP-7702).
+// Redundant 4x64 representation in [0, 2^256) with fast reduction 2^256 == 2^32 + 977 (mod p),
+// optimal 253S+12M sqrt chain, 62-bit variable-time Safegcd, GLV + 4-scalar simultaneous wNAF
+// (w=9 precomputed 128-point tables for G and phi(G), w=5 global-Z table for R and phi(R)),
+// a=0 Jacobian 2M+5S doubling and 7M+4S mixed addition.
+
+const FE_R: U64 = 0x1000003D1u64
+const FE_P0: U64 = 0xFFFFFFFEFFFFFC2Fu64
+const FE_BETA_0: U64 = 0xC1396C28719501EEu64
+const FE_BETA_1: U64 = 0x9CF0497512F58995u64
+const FE_BETA_2: U64 = 0x6E64479EAC3434E9u64
+const FE_BETA_3: U64 = 0x7AE96A2B657C0710u64
+
+const SC_N0: U64 = 0xBFD25E8CD0364141u64
+const SC_N1: U64 = 0xBAAEDCE6AF48A03Bu64
+const SC_N2: U64 = 0xFFFFFFFFFFFFFFFEu64
+const SC_N3: U64 = 0xFFFFFFFFFFFFFFFFu64
+const SC_NC0: U64 = 0x402DA1732FC9BEBFu64
+const SC_NC1: U64 = 0x4551231950B75FC4u64
+const SC_HALF0: U64 = 0xDFE92F46681B20A0u64
+const SC_HALF1: U64 = 0x5D576E7357A4501Du64
+const SC_HALF2: U64 = 0xFFFFFFFFFFFFFFFFu64
+const SC_HALF3: U64 = 0x7FFFFFFFFFFFFFFFu64
+
+const GLV_G1_0: U64 = 0xE893209A45DBB031u64
+const GLV_G1_1: U64 = 0x3DAA8A1471E8CA7Fu64
+const GLV_G1_2: U64 = 0xE86C90E49284EB15u64
+const GLV_G1_3: U64 = 0x3086D221A7D46BCDu64
+const GLV_G2_0: U64 = 0x1571B4AE8AC47F71u64
+const GLV_G2_1: U64 = 0x221208AC9DF506C6u64
+const GLV_G2_2: U64 = 0x6F547FA90ABFE4C4u64
+const GLV_G2_3: U64 = 0xE4437ED6010E8828u64
+const GLV_MB1_0: U64 = 0x6F547FA90ABFE4C3u64
+const GLV_MB1_1: U64 = 0xE4437ED6010E8828u64
+const GLV_B2_0: U64 = 0xE86C90E49284EB15u64
+const GLV_B2_1: U64 = 0x3086D221A7D46BCDu64
+const GLV_LAM0: U64 = 0xDF02967C1B23BD72u64
+const GLV_LAM1: U64 = 0x122E22EA20816678u64
+const GLV_LAM2: U64 = 0xA5261C028812645Au64
+const GLV_LAM3: U64 = 0x5363AD4CC05C30E0u64
+
+const P62_0: I64 = 0x3FFFFFFEFFFFFC2Fi64
+const P62_1: I64 = 0x3FFFFFFFFFFFFFFFi64
+const P62_2: I64 = 0x3FFFFFFFFFFFFFFFi64
+const P62_3: I64 = 0x3FFFFFFFFFFFFFFFi64
+const P62_4: I64 = 0xFFi64
+const P_INV62: I64 = 0x27C7F6E22DDACACFi64
+
+const N62_0: I64 = 0x3FD25E8CD0364141i64
+const N62_1: I64 = 0x2ABB739ABD2280EEi64
+const N62_2: I64 = 0x3FFFFFFFFFFFFFEBi64
+const N62_3: I64 = 0x3FFFFFFFFFFFFFFFi64
+const N62_4: I64 = 0xFFi64
+const N_INV62: I64 = 0x34F20099AA774EC1i64
+
+// ---- 4x64 field arithmetic (values in [0, 2^256), congruent mod p) ----
+
+inline fun fe4Norm(a: U256): U256 {
+  if (a.w3 == 0xFFFF_FFFF_FFFF_FFFFu64 && a.w2 == 0xFFFF_FFFF_FFFF_FFFFu64 &&
+      a.w1 == 0xFFFF_FFFF_FFFF_FFFFu64 && a.w0 >= FE_P0) {
+    U256(a.w0 -% FE_P0, 0u64, 0u64, 0u64)
+  } else { a }
+}
+
+inline fun fe4IsZero(a: U256): Bool =
+  isZero(a) || (a.w0 == FE_P0 && a.w1 == 0xFFFF_FFFF_FFFF_FFFFu64 &&
+                a.w2 == 0xFFFF_FFFF_FFFF_FFFFu64 && a.w3 == 0xFFFF_FFFF_FFFF_FFFFu64)
+
+inline fun fe4Add(a: U256, b: U256): U256 {
+  val (s0, c0) = addCarry(a.w0, b.w0, false)
+  val (s1, c1) = addCarry(a.w1, b.w1, c0)
+  val (s2, c2) = addCarry(a.w2, b.w2, c1)
+  val (s3, c3) = addCarry(a.w3, b.w3, c2)
+  if (!c3) { return U256(s0, s1, s2, s3) }
+  val (r0, k0) = addCarry(s0, FE_R, false)
+  val (r1, k1) = addCarry(s1, 0u64, k0)
+  val (r2, k2) = addCarry(s2, 0u64, k1)
+  val (r3, k3) = addCarry(s3, 0u64, k2)
+  if (k3) { U256(r0 +% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
+}
+
+inline fun fe4Dbl(a: U256): U256 {
+  val c3 = (a.w3 >> 63) != 0u64
+  val s0 = a.w0 << 1
+  val s1 = (a.w1 << 1) | (a.w0 >> 63)
+  val s2 = (a.w2 << 1) | (a.w1 >> 63)
+  val s3 = (a.w3 << 1) | (a.w2 >> 63)
+  if (!c3) { return U256(s0, s1, s2, s3) }
+  val (r0, k0) = addCarry(s0, FE_R, false)
+  val (r1, k1) = addCarry(s1, 0u64, k0)
+  val (r2, k2) = addCarry(s2, 0u64, k1)
+  val (r3, k3) = addCarry(s3, 0u64, k2)
+  if (k3) { U256(r0 +% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
+}
+
+inline fun fe4Sub(a: U256, b: U256): U256 {
+  val (d0, b0) = subBorrow(a.w0, b.w0, false)
+  val (d1, b1) = subBorrow(a.w1, b.w1, b0)
+  val (d2, b2) = subBorrow(a.w2, b.w2, b1)
+  val (d3, b3) = subBorrow(a.w3, b.w3, b2)
+  if (!b3) { return U256(d0, d1, d2, d3) }
+  val (r0, k0) = subBorrow(d0, FE_R, false)
+  val (r1, k1) = subBorrow(d1, 0u64, k0)
+  val (r2, k2) = subBorrow(d2, 0u64, k1)
+  val (r3, k3) = subBorrow(d3, 0u64, k2)
+  if (k3) { U256(r0 -% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
+}
+
+inline fun fe4Neg(a: U256): U256 {
+  val n = fe4Norm(a)
+  if (isZero(n)) { return z256() }
+  val (d0, b0) = subBorrow(FE_P0, n.w0, false)
+  val (d1, b1) = subBorrow(0xFFFF_FFFF_FFFF_FFFFu64, n.w1, b0)
+  val (d2, b2) = subBorrow(0xFFFF_FFFF_FFFF_FFFFu64, n.w2, b1)
+  val (d3, _) = subBorrow(0xFFFF_FFFF_FFFF_FFFFu64, n.w3, b2)
+  U256(d0, d1, d2, d3)
+}
+
+// Reduce 512-bit (t0..t7) mod p = 2^256 - FE_R -> [0, 2^256)
+inline fun fe4Reduce(t0: U64, t1: U64, t2: U64, t3: U64, t4: U64, t5: U64, t6: U64, t7: U64): U256 {
+  val s0 = t0.toU128() +% mulWide(t4, FE_R)
+  val u0 = lo64(s0)
+  val s1 = t1.toU128() +% mulWide(t5, FE_R) +% hi64(s0).toU128()
+  val u1 = lo64(s1)
+  val s2 = t2.toU128() +% mulWide(t6, FE_R) +% hi64(s1).toU128()
+  val u2 = lo64(s2)
+  val s3 = t3.toU128() +% mulWide(t7, FE_R) +% hi64(s2).toU128()
+  val u3 = lo64(s3)
+  val cc = hi64(s3)
+  val p = mulWide(cc, FE_R)
+  val (r0, k0) = addCarry(u0, lo64(p), false)
+  val (r1, k1) = addCarry(u1, hi64(p), k0)
+  val (r2, k2) = addCarry(u2, 0u64, k1)
+  val (r3, k3) = addCarry(u3, 0u64, k2)
+  if (!k3) { return U256(r0, r1, r2, r3) }
+  val (q0, c0) = addCarry(r0, FE_R, false)
+  val (q1, c1) = addCarry(r1, 0u64, c0)
+  val (q2, c2) = addCarry(r2, 0u64, c1)
+  val (q3, _) = addCarry(r3, 0u64, c2)
+  U256(q0, q1, q2, q3)
+}
+
+// 4x64 multiplication mod p: 16 + 5 = 21 mulWide, row-by-row for low register pressure
+fun fe4Mul(a: U256, b: U256): U256 {
+  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
+  // Row 0: a * b.w0
+  val b0 = b.w0
+  var p = mulWide(a0, b0); val t0 = lo64(p)
+  p = mulWide(a1, b0) +% hi64(p).toU128(); var t1 = lo64(p)
+  p = mulWide(a2, b0) +% hi64(p).toU128(); var t2 = lo64(p)
+  p = mulWide(a3, b0) +% hi64(p).toU128(); var t3 = lo64(p); var t4 = hi64(p)
+  // Row 1: + a * b.w1
+  val b1 = b.w1
+  p = mulWide(a0, b1) +% t1.toU128(); t1 = lo64(p)
+  p = mulWide(a1, b1) +% t2.toU128() +% hi64(p).toU128(); t2 = lo64(p)
+  p = mulWide(a2, b1) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
+  p = mulWide(a3, b1) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p); var t5 = hi64(p)
+  // Row 2: + a * b.w2
+  val b2 = b.w2
+  p = mulWide(a0, b2) +% t2.toU128(); t2 = lo64(p)
+  p = mulWide(a1, b2) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
+  p = mulWide(a2, b2) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p)
+  p = mulWide(a3, b2) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p); var t6 = hi64(p)
+  // Row 3: + a * b.w3
+  val b3 = b.w3
+  p = mulWide(a0, b3) +% t3.toU128(); t3 = lo64(p)
+  p = mulWide(a1, b3) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p)
+  p = mulWide(a2, b3) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p)
+  p = mulWide(a3, b3) +% t6.toU128() +% hi64(p).toU128(); t6 = lo64(p); val t7 = hi64(p)
+  fe4Reduce(t0, t1, t2, t3, t4, t5, t6, t7)
+}
+
+// 4x64 squaring mod p: 10 + 5 = 15 mulWide
+fun fe4Sqr(a: U256): U256 {
+  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
+  // Off-diagonal: a0*(a1,a2,a3), a1*(a2,a3), a2*a3
+  var p = mulWide(a0, a1); var t1 = lo64(p)
+  p = mulWide(a0, a2) +% hi64(p).toU128(); var t2 = lo64(p)
+  p = mulWide(a0, a3) +% hi64(p).toU128(); var t3 = lo64(p); var t4 = hi64(p)
+  p = mulWide(a1, a2) +% t3.toU128(); t3 = lo64(p)
+  p = mulWide(a1, a3) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p); var t5 = hi64(p)
+  p = mulWide(a2, a3) +% t5.toU128(); t5 = lo64(p); var t6 = hi64(p)
+  // Double t1..t6 into t1..t7
+  var t7 = t6 >> 63
+  t6 = (t6 << 1) | (t5 >> 63)
+  t5 = (t5 << 1) | (t4 >> 63)
+  t4 = (t4 << 1) | (t3 >> 63)
+  t3 = (t3 << 1) | (t2 >> 63)
+  t2 = (t2 << 1) | (t1 >> 63)
+  t1 = t1 << 1
+  // Add diagonals a0^2, a1^2, a2^2, a3^2
+  val d0 = mulWide(a0, a0); val t0 = lo64(d0)
+  val (u1, c1) = addCarry(t1, hi64(d0), false); t1 = u1
+  val d1 = mulWide(a1, a1)
+  val (u2, c2) = addCarry(t2, lo64(d1), c1); t2 = u2
+  val (u3, c3) = addCarry(t3, hi64(d1), c2); t3 = u3
+  val d2 = mulWide(a2, a2)
+  val (u4, c4) = addCarry(t4, lo64(d2), c3); t4 = u4
+  val (u5, c5) = addCarry(t5, hi64(d2), c4); t5 = u5
+  val d3 = mulWide(a3, a3)
+  val (u6, c6) = addCarry(t6, lo64(d3), c5); t6 = u6
+  val (u7, _) = addCarry(t7, hi64(d3), c6); t7 = u7
+  fe4Reduce(t0, t1, t2, t3, t4, t5, t6, t7)
+}
+
+fun fe4SqrN(a: U256, n: U32): U256 {
+  var r = a
+  for (i in 0u32 until n) { r = fe4Sqr(r) }
+  r
+}
+
+fun fe4Sqrt(a: U256): (Bool, U256) {
+  val x2 = fe4Mul(fe4Sqr(a), a)
+  val x3 = fe4Mul(fe4Sqr(x2), a)
+  val x6 = fe4Mul(fe4SqrN(x3, 3u32), x3)
+  val x9 = fe4Mul(fe4SqrN(x6, 3u32), x3)
+  val x11 = fe4Mul(fe4SqrN(x9, 2u32), x2)
+  val x22 = fe4Mul(fe4SqrN(x11, 11u32), x11)
+  val x44 = fe4Mul(fe4SqrN(x22, 22u32), x22)
+  val x88 = fe4Mul(fe4SqrN(x44, 44u32), x44)
+  val x176 = fe4Mul(fe4SqrN(x88, 88u32), x88)
+  val x220 = fe4Mul(fe4SqrN(x176, 44u32), x44)
+  val x223 = fe4Mul(fe4SqrN(x220, 3u32), x3)
+  var t = fe4Mul(fe4SqrN(x223, 23u32), x22)
+  t = fe4Mul(fe4SqrN(t, 6u32), x2)
+  t = fe4Sqr(fe4Sqr(t))
+  val y = fe4Norm(t)
+  val ok = fe4IsZero(fe4Sub(fe4Sqr(y), a))
+  (ok, y)
+}
+
+// ---- Variable-time 62-bit Safegcd ----
+
+fun secp4Divsteps(eta0: I64, f0: I64, g0: I64): Array<I64, 5> {
+  var eta = eta0; var f = f0; var g = g0
+  var u = 1i64; var v = 0i64; var q = 0i64; var r = 1i64
+  var rem = 62u64
+  for (it in 0u32 until 62u32) {
+    if (rem == 0u64) { break }
+    var z = if (g == 0i64) { 64u64 } else { ctz(g.truncU64()) }
+    if (z > rem) { z = rem }
+    val zs = z & 63u64
+    if (zs != 0u64) {
+      g = g >> zs.truncU32(); u = u << zs.truncU32(); v = v << zs.truncU32()
+      eta = eta -% z.truncI64(); rem = rem -% z
+    }
+    if (rem == 0u64) { break }
+    if (eta < 0i64) {
+      eta = 0i64 -% eta
+      val tf = f; f = g; g = 0i64 -% tf
+      val tu = u; u = q; q = 0i64 -% tu
+      val tv = v; v = r; r = 0i64 -% tv
+    }
+    if (((f +% g) & 2i64) == 0i64) { g = g +% f; q = q +% u; r = r +% v }
+    else { g = g -% f; q = q -% u; r = r -% v }
+  }
+  [eta, u, v, q, r]
+}
+
+fun secp4InvMod(a: U256, m0: I64, m1: I64, m2: I64, m3: I64, m4: I64, minv: I64): U256 {
+  if (isZero(a)) { return z256() }
+  var f0 = m0; var f1 = m1; var f2 = m2; var f3 = m3; var f4 = m4
+  var g0 = a.w0.truncI64() & M62
+  var g1 = ((a.w0 >> 62) | (a.w1 << 2)).truncI64() & M62
+  var g2 = ((a.w1 >> 60) | (a.w2 << 4)).truncI64() & M62
+  var g3 = ((a.w2 >> 58) | (a.w3 << 6)).truncI64() & M62
+  var g4 = (a.w3 >> 56).truncI64()
+  var d0 = 0i64; var d1 = 0i64; var d2 = 0i64; var d3 = 0i64; var d4 = 0i64
+  var e0 = 1i64; var e1 = 0i64; var e2 = 0i64; var e3 = 0i64; var e4 = 0i64
+  var eta = -1i64
+  for (it in 0u32 until 12u32) {
+    val t = secp4Divsteps(eta, f0, g0)
+    eta = t[0]; val u = t[1]; val v = t[2]; val q = t[3]; val r = t[4]
+    // updateDe in registers
+    val sd = d4 >> 63; val se = e4 >> 63
+    var md = (u & sd) +% (v & se); var me = (q & sd) +% (r & se)
+    var cd = mulWide(u, d0) +% mulWide(v, e0)
+    var ce = mulWide(q, d0) +% mulWide(r, e0)
+    md = md -% ((minv *% cd.truncI64() +% md) & M62)
+    me = me -% ((minv *% ce.truncI64() +% me) & M62)
+    cd = (cd +% mulWide(m0, md)) >> 62; ce = (ce +% mulWide(m0, me)) >> 62
+    cd = cd +% mulWide(u, d1) +% mulWide(v, e1) +% mulWide(m1, md)
+    ce = ce +% mulWide(q, d1) +% mulWide(r, e1) +% mulWide(m1, me)
+    d0 = cd.truncI64() & M62; e0 = ce.truncI64() & M62; cd = cd >> 62; ce = ce >> 62
+    cd = cd +% mulWide(u, d2) +% mulWide(v, e2) +% mulWide(m2, md)
+    ce = ce +% mulWide(q, d2) +% mulWide(r, e2) +% mulWide(m2, me)
+    d1 = cd.truncI64() & M62; e1 = ce.truncI64() & M62; cd = cd >> 62; ce = ce >> 62
+    cd = cd +% mulWide(u, d3) +% mulWide(v, e3) +% mulWide(m3, md)
+    ce = ce +% mulWide(q, d3) +% mulWide(r, e3) +% mulWide(m3, me)
+    d2 = cd.truncI64() & M62; e2 = ce.truncI64() & M62; cd = cd >> 62; ce = ce >> 62
+    cd = cd +% mulWide(u, d4) +% mulWide(v, e4) +% mulWide(m4, md)
+    ce = ce +% mulWide(q, d4) +% mulWide(r, e4) +% mulWide(m4, me)
+    d3 = cd.truncI64() & M62; e3 = ce.truncI64() & M62
+    d4 = (cd >> 62).truncI64(); e4 = (ce >> 62).truncI64()
+    // updateFg in registers
+    var cf = (mulWide(u, f0) +% mulWide(v, g0)) >> 62
+    var cg = (mulWide(q, f0) +% mulWide(r, g0)) >> 62
+    cf = cf +% mulWide(u, f1) +% mulWide(v, g1); cg = cg +% mulWide(q, f1) +% mulWide(r, g1)
+    f0 = cf.truncI64() & M62; g0 = cg.truncI64() & M62; cf = cf >> 62; cg = cg >> 62
+    cf = cf +% mulWide(u, f2) +% mulWide(v, g2); cg = cg +% mulWide(q, f2) +% mulWide(r, g2)
+    f1 = cf.truncI64() & M62; g1 = cg.truncI64() & M62; cf = cf >> 62; cg = cg >> 62
+    cf = cf +% mulWide(u, f3) +% mulWide(v, g3); cg = cg +% mulWide(q, f3) +% mulWide(r, g3)
+    f2 = cf.truncI64() & M62; g2 = cg.truncI64() & M62; cf = cf >> 62; cg = cg >> 62
+    cf = cf +% mulWide(u, f4) +% mulWide(v, g4); cg = cg +% mulWide(q, f4) +% mulWide(r, g4)
+    f3 = cf.truncI64() & M62; g3 = cg.truncI64() & M62
+    f4 = (cf >> 62).truncI64(); g4 = (cg >> 62).truncI64()
+    if ((g0 | g1 | g2 | g3 | g4) == 0i64) { break }
+  }
+  val add1 = d4 >> 63
+  var r0 = d0 +% (m0 & add1); var r1 = d1 +% (m1 & add1); var r2 = d2 +% (m2 & add1); var r3 = d3 +% (m3 & add1); var r4 = d4 +% (m4 & add1)
+  val neg = f4 >> 63
+  r0 = (r0 ^ neg) -% neg; r1 = (r1 ^ neg) -% neg; r2 = (r2 ^ neg) -% neg; r3 = (r3 ^ neg) -% neg; r4 = (r4 ^ neg) -% neg
+  r1 = r1 +% (r0 >> 62); r0 = r0 & M62; r2 = r2 +% (r1 >> 62); r1 = r1 & M62
+  r3 = r3 +% (r2 >> 62); r2 = r2 & M62; r4 = r4 +% (r3 >> 62); r3 = r3 & M62
+  val add2 = r4 >> 63
+  r0 = r0 +% (m0 & add2); r1 = r1 +% (m1 & add2); r2 = r2 +% (m2 & add2); r3 = r3 +% (m3 & add2); r4 = r4 +% (m4 & add2)
+  r1 = r1 +% (r0 >> 62); r0 = r0 & M62; r2 = r2 +% (r1 >> 62); r1 = r1 & M62
+  r3 = r3 +% (r2 >> 62); r2 = r2 & M62; r4 = r4 +% (r3 >> 62); r3 = r3 & M62
+  U256((r0 | (r1 << 62)).truncU64(), ((r1 >> 2) | (r2 << 60)).truncU64(),
+       ((r2 >> 4) | (r3 << 58)).truncU64(), ((r3 >> 6) | (r4 << 56)).truncU64())
+}
+
+// ---- Scalar mod n & GLV ----
+
+inline fun sc4GeN(a: U256): Bool {
+  val (_, b0) = subBorrow(a.w0, SC_N0, false)
+  val (_, b1) = subBorrow(a.w1, SC_N1, b0)
+  val (_, b2) = subBorrow(a.w2, SC_N2, b1)
+  val (_, b3) = subBorrow(a.w3, SC_N3, b2)
+  !b3
+}
+
+inline fun sc4Reduce1(a: U256): U256 {
+  val (d0, b0) = subBorrow(a.w0, SC_N0, false)
+  val (d1, b1) = subBorrow(a.w1, SC_N1, b0)
+  val (d2, b2) = subBorrow(a.w2, SC_N2, b1)
+  val (d3, b3) = subBorrow(a.w3, SC_N3, b2)
+  if (b3) { a } else { U256(d0, d1, d2, d3) }
+}
+
+inline fun sc4Neg(a: U256): U256 {
+  if (isZero(a)) { return z256() }
+  val (d0, b0) = subBorrow(SC_N0, a.w0, false)
+  val (d1, b1) = subBorrow(SC_N1, a.w1, b0)
+  val (d2, b2) = subBorrow(SC_N2, a.w2, b1)
+  val (d3, _) = subBorrow(SC_N3, a.w3, b2)
+  U256(d0, d1, d2, d3)
+}
+
+inline fun sc4Sub(a: U256, b: U256): U256 {
+  val (d0, b0) = subBorrow(a.w0, b.w0, false)
+  val (d1, b1) = subBorrow(a.w1, b.w1, b0)
+  val (d2, b2) = subBorrow(a.w2, b.w2, b1)
+  val (d3, b3) = subBorrow(a.w3, b.w3, b2)
+  if (!b3) { return U256(d0, d1, d2, d3) }
+  val (r0, c0) = addCarry(d0, SC_N0, false)
+  val (r1, c1) = addCarry(d1, SC_N1, c0)
+  val (r2, c2) = addCarry(d2, SC_N2, c1)
+  val (r3, _) = addCarry(d3, SC_N3, c2)
+  U256(r0, r1, r2, r3)
+}
+
+fun sc4Reduce512(l0: U64, l1: U64, l2: U64, l3: U64, h0: U64, h1: U64, h2: U64, h3: U64): U256 {
+  var p = mulWide(h0, SC_NC0) +% l0.toU128(); val t0 = lo64(p)
+  p = (p >> 64u32) +% mulWide(h0, SC_NC1) +% mulWide(h1, SC_NC0) +% l1.toU128(); val t1 = lo64(p)
+  p = (p >> 64u32) +% h0.toU128() +% mulWide(h1, SC_NC1) +% mulWide(h2, SC_NC0) +% l2.toU128(); val t2 = lo64(p)
+  p = (p >> 64u32) +% h1.toU128() +% mulWide(h2, SC_NC1) +% mulWide(h3, SC_NC0) +% l3.toU128(); val t3 = lo64(p)
+  p = (p >> 64u32) +% h2.toU128() +% mulWide(h3, SC_NC1); val t4 = lo64(p)
+  p = (p >> 64u32) +% h3.toU128(); val t5 = lo64(p); val t6 = hi64(p)
+  var q = mulWide(t4, SC_NC0) +% t0.toU128(); val u0 = lo64(q)
+  q = (q >> 64u32) +% mulWide(t4, SC_NC1) +% mulWide(t5, SC_NC0) +% t1.toU128(); val u1 = lo64(q)
+  q = (q >> 64u32) +% t4.toU128() +% mulWide(t5, SC_NC1) +% mulWide(t6, SC_NC0) +% t2.toU128(); val u2 = lo64(q)
+  q = (q >> 64u32) +% t5.toU128() +% mulWide(t6, SC_NC1) +% t3.toU128(); val u3 = lo64(q)
+  val u4 = hi64(q) +% t6
+  var r = mulWide(u4, SC_NC0) +% u0.toU128(); var v0 = lo64(r)
+  r = (r >> 64u32) +% mulWide(u4, SC_NC1) +% u1.toU128(); var v1 = lo64(r)
+  r = (r >> 64u32) +% u4.toU128() +% u2.toU128(); var v2 = lo64(r)
+  r = (r >> 64u32) +% u3.toU128(); var v3 = lo64(r)
+  if (hi64(r) != 0u64) {
+    val (w0, c0) = addCarry(v0, SC_NC0, false)
+    val (w1, c1) = addCarry(v1, SC_NC1, c0)
+    val (w2, c2) = addCarry(v2, 1u64, c1)
+    val (w3, _) = addCarry(v3, 0u64, c2)
+    v0 = w0; v1 = w1; v2 = w2; v3 = w3
+  }
+  sc4Reduce1(U256(v0, v1, v2, v3))
+}
+
+fun sc4Mul(a: U256, b: U256): U256 {
+  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
+  val b0 = b.w0
+  var p = mulWide(a0, b0); val l0 = lo64(p)
+  p = mulWide(a1, b0) +% hi64(p).toU128(); var l1 = lo64(p)
+  p = mulWide(a2, b0) +% hi64(p).toU128(); var l2 = lo64(p)
+  p = mulWide(a3, b0) +% hi64(p).toU128(); var l3 = lo64(p); var h0 = hi64(p)
+  val b1 = b.w1
+  p = mulWide(a0, b1) +% l1.toU128(); l1 = lo64(p)
+  p = mulWide(a1, b1) +% l2.toU128() +% hi64(p).toU128(); l2 = lo64(p)
+  p = mulWide(a2, b1) +% l3.toU128() +% hi64(p).toU128(); l3 = lo64(p)
+  p = mulWide(a3, b1) +% h0.toU128() +% hi64(p).toU128(); h0 = lo64(p); var h1 = hi64(p)
+  val b2 = b.w2
+  p = mulWide(a0, b2) +% l2.toU128(); l2 = lo64(p)
+  p = mulWide(a1, b2) +% l3.toU128() +% hi64(p).toU128(); l3 = lo64(p)
+  p = mulWide(a2, b2) +% h0.toU128() +% hi64(p).toU128(); h0 = lo64(p)
+  p = mulWide(a3, b2) +% h1.toU128() +% hi64(p).toU128(); h1 = lo64(p); var h2 = hi64(p)
+  val b3 = b.w3
+  p = mulWide(a0, b3) +% l3.toU128(); l3 = lo64(p)
+  p = mulWide(a1, b3) +% h0.toU128() +% hi64(p).toU128(); h0 = lo64(p)
+  p = mulWide(a2, b3) +% h1.toU128() +% hi64(p).toU128(); h1 = lo64(p)
+  p = mulWide(a3, b3) +% h2.toU128() +% hi64(p).toU128(); h2 = lo64(p); val h3 = hi64(p)
+  sc4Reduce512(l0, l1, l2, l3, h0, h1, h2, h3)
+}
+
+fun sc4MulShift384(k: U256, g0: U64, g1: U64, g2: U64, g3: U64): (U64, U64) {
+  val a0 = k.w0; val a1 = k.w1; val a2 = k.w2; val a3 = k.w3
+  var p = mulWide(a0, g0)
+  p = mulWide(a1, g0) +% hi64(p).toU128(); var t1 = lo64(p)
+  p = mulWide(a2, g0) +% hi64(p).toU128(); var t2 = lo64(p)
+  p = mulWide(a3, g0) +% hi64(p).toU128(); var t3 = lo64(p); var t4 = hi64(p)
+  p = mulWide(a0, g1) +% t1.toU128()
+  p = mulWide(a1, g1) +% t2.toU128() +% hi64(p).toU128(); t2 = lo64(p)
+  p = mulWide(a2, g1) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
+  p = mulWide(a3, g1) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p); var t5 = hi64(p)
+  p = mulWide(a0, g2) +% t2.toU128()
+  p = mulWide(a1, g2) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
+  p = mulWide(a2, g2) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p)
+  p = mulWide(a3, g2) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p); var t6 = hi64(p)
+  p = mulWide(a0, g3) +% t3.toU128()
+  p = mulWide(a1, g3) +% t4.toU128() +% hi64(p).toU128()
+  p = mulWide(a2, g3) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p)
+  p = mulWide(a3, g3) +% t6.toU128() +% hi64(p).toU128(); t6 = lo64(p); val t7 = hi64(p)
+  val rnd = (t5 >> 63) != 0u64
+  val (r0, c0) = addCarry(t6, 0u64, rnd)
+  val (r1, _) = addCarry(t7, 0u64, c0)
+  (r0, r1)
+}
+
+fun sc4GlvSplit(k: U256): (U128, Bool, U128, Bool) {
+  val (c1_0, c1_1) = sc4MulShift384(k, GLV_G1_0, GLV_G1_1, GLV_G1_2, GLV_G1_3)
+  val (c2_0, c2_1) = sc4MulShift384(k, GLV_G2_0, GLV_G2_1, GLV_G2_2, GLV_G2_3)
+  val t1 = sc4Mul(U256(c1_0, c1_1, 0u64, 0u64), U256(GLV_MB1_0, GLV_MB1_1, 0u64, 0u64))
+  val t2 = sc4Mul(U256(c2_0, c2_1, 0u64, 0u64), U256(GLV_B2_0, GLV_B2_1, 0u64, 0u64))
+  val r2 = sc4Sub(t1, t2)
+  val r1 = sc4Sub(k, sc4Mul(r2, U256(GLV_LAM0, GLV_LAM1, GLV_LAM2, GLV_LAM3)))
+  val half = U256(SC_HALF0, SC_HALF1, SC_HALF2, SC_HALF3)
+  val n1 = lt256(half, r1); val n2 = lt256(half, r2)
+  val k1w = if (n1) { sc4Neg(r1) } else { r1 }
+  val k2w = if (n2) { sc4Neg(r2) } else { r2 }
+  ((k1w.w1.toU128() << 64u32) | k1w.w0.toU128(), n1,
+   (k2w.w1.toU128() << 64u32) | k2w.w0.toU128(), n2)
+}
+
+fun wnaf128_4(k0: U128, neg: Bool, w: U32, out: &mut Array<I16, 129>): U64 {
+  out.fill(0i16)
+  var k = k0
+  val half = 1u64 << ((w -% 1u32).toU64() & 63u64)
+  val full = 1u64 << (w.toU64() & 63u64)
+  val mask = full -% 1u64
+  var top = 0u64
+  for (i in 0u64 until 129u64) {
+    if (k == 0u128) { break }
+    val low = lo64(k)
+    if ((low & 1u64) != 0u64) {
+      val d = low & mask
+      if (d >= half) {
+        val sd = (full -% d).truncI16()
+        out[i] = if (neg) { sd } else { 0i16 -% sd }
+        k = k +% (full -% d).toU128()
+      } else {
+        val sd = d.truncI16()
+        out[i] = if (neg) { 0i16 -% sd } else { sd }
+        k = k -% d.toU128()
+      }
+      top = i +% 1u64
+    }
+    k = k >> 1u32
+  }
+  top
+}
+
+const SECP4_G_X: Array<U64, 512> = [
+  0x59f2815b16f81798u64, 0x29bfcdb2dce28d9u64, 0x55a06295ce870b07u64, 0x79be667ef9dcbbacu64,
+  0x8601f113bce036f9u64, 0xb531c845836f99b0u64, 0x49344f85f89d5229u64, 0xf9308a019258c310u64,
+  0xcba8d569b240efe4u64, 0xe88b84bddc619ab7u64, 0x55b4a7250a5c5128u64, 0x2f8bde4d1a072093u64,
+  0xe92bddedcac4f9bcu64, 0x3d419b7e0330e39cu64, 0xa398f365f2ea7a0eu64, 0x5cbdf0646e5db4eau64,
+  0xc35f110dfc27ccbeu64, 0xe09796974c57e714u64, 0x9ad178a9f559abdu64, 0xacd484e2f0c7f653u64,
+  0xbbec17895da008cbu64, 0x5649980be5c17891u64, 0x5ef4246b70c65aacu64, 0x774ae7f858a9411eu64,
+  0xdeeddf8f19405aa8u64, 0xb075fbc6610e58cdu64, 0xc7d1d205c3748651u64, 0xf28773c2d975288bu64,
+  0x44adbcf8e27e080eu64, 0x31e5946f3c85f79eu64, 0x5a465ae3095ff411u64, 0xd7924d4f7d43ea96u64,
+  0x66e4faa04a2d4a34u64, 0xeb9898ae79b97687u64, 0xa420fee807eacf21u64, 0xdefdea4cdb677750u64,
+  0x7475656138385b6cu64, 0xf06acfebd7e86d27u64, 0x93ef5cff444f4979u64, 0x2b4ea0a797a443d2u64,
+  0x81340aef25be59d5u64, 0x1d9ad40271f81071u64, 0x4f93fa332ce33330u64, 0x352bbf4a4cdd1256u64,
+  0xdc9cdadd4ecacc3fu64, 0xe42ab8dfeff5ff29u64, 0x230010559879124u64, 0x2fa2104d6b38d11bu64,
+  0x69ca0cd7f5453714u64, 0x263c3d84e09572e2u64, 0xab21a9b066edda83u64, 0x9248279b09b4d68du64,
+  0x7e996d443dee8729u64, 0x2f570e144bf615c0u64, 0x8e70132fb0beb752u64, 0xdaed4f2be3a8bf27u64,
+  0xe6a3b5e87d22e7dbu64, 0x11ecd9e9fdf281b0u64, 0x8acf28d7cbb19f90u64, 0xc44d12c7065d812eu64,
+  0xb61c65cbd269e6b4u64, 0x152b695336c28063u64, 0xc89a20cfded60853u64, 0x6a245bf6dc698504u64,
+  0xf95ae57f0d0bd6a5u64, 0xce13300b0bec1146u64, 0xc077e3d2fe541084u64, 0x1697ffa6fd9de627u64,
+  0xf982345ef27a7479u64, 0x9deb8360ffb7f61du64, 0x986d0f07e834cb0du64, 0x605bdb019981718bu64,
+  0xfe31c7e9d87ff33du64, 0xdcb01c354959b10cu64, 0x7402fdc45a215e10u64, 0x62d14dab4150bf49u64,
+  0x5e555c2f86308b6fu64, 0x2c50e9f56b9b8b42u64, 0xde5b4b06c408e56bu64, 0x80c60ad0040f27dau64,
+  0x9d5eabb0fa03c8fbu64, 0x4cc5dc9487d84704u64, 0xaa74c6348cc54d34u64, 0x7a9375ad6167ad54u64,
+  0x4bb51f459bc3ffc9u64, 0xbb408ec39b68df50u64, 0x907a9ed045447a79u64, 0xd528ecd9b696b54cu64,
+  0x87231808f8b45963u64, 0x5266115e4a7ecb13u64, 0xea25f514e8ecdad0u64, 0x49370a4b5f43412u64,
+  0xf1c13eb1fc345d74u64, 0x881d811e0e1498e2u64, 0xd73df930d64702efu64, 0x77f230936ee88cbbu64,
+  0xeb28531b7739f530u64, 0x58c80074ab9d4dbau64, 0xea44887e5c7c0bceu64, 0xf2dac991cc4ce4b9u64,
+  0xbcba4850c690d45bu64, 0x5a216cdfc9dae3deu64, 0x1b4be8fbbe252012u64, 0x463b3d9f662621fbu64,
+  0xa32496b49998f247u64, 0x6b98fac14328a2d1u64, 0x9232d4aff3b5997u64, 0xf16f804244e46e2au64,
+  0x369e15f7151d41d1u64, 0x5d245315ace27c65u64, 0xb0352b7a14311af5u64, 0xcaf754272dc84563u64,
+  0x24497bc86f082120u64, 0x44a09c07cb86d7c1u64, 0xf85d0f1709979d8bu64, 0x2600ca4b282cb986u64,
+  0xc602a7746998e435u64, 0x1c48685e24f7dc8u64, 0x338ec53cd12220bcu64, 0x7635ca72d7e8432cu64,
+  0xc1a50743bf56cc18u64, 0xb7f2b33479d468fbu64, 0xdbbf4a87deee8a66u64, 0x754e3239f325570cu64,
+  0x9fe2694691d9b9e8u64, 0x330800661d1c952fu64, 0xff57859c82d570f0u64, 0xe3e6bd1071a1e96au64,
+  0x4cc47fdcf04aa6ebu64, 0xc4ccb1f32ba35f4bu64, 0x26ae73d88f732985u64, 0x186b483d056a0338u64,
+  0x1a8321724ce0963fu64, 0x5442e6d2b737d9c9u64, 0x44c98561f4be4f72u64, 0xdf9d70a6b9876ce5u64,
+  0x5de64c5f34ce7143u64, 0xab52554f849ed899u64, 0x497ca815d5dce0f8u64, 0x5edd5cc23c51e87au64,
+  0x722d362f84614fbau64, 0x7aa3fba1c355b17au64, 0xda12fe02287e9e77u64, 0x290798c2b6476830u64,
+  0x62dfdecef4053b45u64, 0xcd29552fe3602573u64, 0x54754efa150ac39u64, 0xaf3c423a95d9f5b3u64,
+  0x8d2fed50d884249au64, 0x6bb66b26dcf98dfu64, 0xcccaa28c99bf2749u64, 0x766dbb24d134e745u64,
+  0xce92e666191abe3eu64, 0x45f7b44f6c596a58u64, 0xa21277c33784f416u64, 0x59dbf46f8c94759bu64,
+  0xb62dc6018cfd87b8u64, 0xdd647e711a95e73cu64, 0x305e691e74e9a4a8u64, 0xf13ada95103c4537u64,
+  0x488550015a88522cu64, 0xda1869c06ebadfb6u64, 0x6d4167a2c59cca4cu64, 0x7754b4fa0e8aced0u64,
+  0xa6828c99e2262519u64, 0x1858f95de8041d2u64, 0xaa3874d46abef9d7u64, 0x948dcadf5990e048u64,
+  0x70328a8a3d7c77abu64, 0xfb224cf5ac0bfa15u64, 0x89c7b48f8202ec37u64, 0x7962414450c76c16u64,
+  0xb0dd085137ec47cau64, 0x5a16977225b8847bu64, 0xb15b160644d91548u64, 0x3514087834964b54u64,
+  0x42943d3f7b527eafu64, 0x93e947eb8df787b4u64, 0xc79ce2c9dd8bc549u64, 0xd3cc30ad6b483e4bu64,
+  0x3975ba0ff4847610u64, 0x2b29823db913f649u64, 0xce1c78fcbfefe08bu64, 0x1624d84780732860u64,
+  0x6df7b4fd5fc61cd4u64, 0x5192474b5af207dau64, 0x6902c95633e62a98u64, 0x733ce80da955a8a2u64,
+  0xef258dfab81c045cu64, 0x8966c5092171e699u64, 0xcf1a1c33bbd3b49fu64, 0x15d9441254945064u64,
+  0xac138599d0717940u64, 0x1c21417c9d2b8aaau64, 0xb612136e5ce70d27u64, 0xa1d0fcf2ec9de675u64,
+  0xc7ca37331cb36980u64, 0xa790badee8245c06u64, 0x5780c0735f84dbe9u64, 0xe22fbe15c0af8cccu64,
+  0x4009452246cfa9b3u64, 0x69635e394704eaa7u64, 0xee13473c1155f5fu64, 0x311091dd9860e8e2u64,
+  0x1867d4232ec2dbdfu64, 0x883928b45a934078u64, 0xb31c0442d3e6ac24u64, 0x34c1fd04d301be89u64,
+  0xcc2a5e6b049b8d63u64, 0x8d13f3abbcd08affu64, 0x1c14de5b557eb42au64, 0xf219ea5d6b54701cu64,
+  0x7236912469a0b448u64, 0x543a5490bca62708u64, 0xb1f683db8f45de26u64, 0xd7b8740f74a8fbaau64,
+  0x9fe4d3091aa824bfu64, 0xad5bcd32abdd9428u64, 0xf86f7c98d3a3335eu64, 0x32d31c222f8f6f0eu64,
+  0x340f86cbc18347b5u64, 0x8793d77cd59592c4u64, 0x71045a155d9831eau64, 0x7461f371914ab326u64,
+  0x287698bad7b2b2d6u64, 0x6d716b2c3e67453du64, 0x74356a25aa38206au64, 0xee079adb1df18600u64,
+  0x2bfd8616ba9da6b5u64, 0xe65de331874c9dc7u64, 0x467b18302ee620f7u64, 0x16ec93e447ec83f0u64,
+  0x85b96065d537bd99u64, 0xd8855897f98b6aa4u64, 0x38978290afa70b6bu64, 0xeaa5f980c245f6f0u64,
+  0xa96c4b6b35a49f51u64, 0x58ae04877151342eu64, 0x692ee1910a024399u64, 0x78c9407544ac132u64,
+  0x726578d9702857a5u64, 0x1cdc8ae7a6fc688u64, 0x16dcd838431aea00u64, 0x494f4be219a1a770u64,
+  0xbf4c1e665c1fe9b5u64, 0xd28211ea58faa70eu64, 0x6bc7f2f5144ea549u64, 0xa598a8030da6d86cu64,
+  0x4dbadc3e58595997u64, 0x208f020f12570a18u64, 0x9192f5f2dbeafecu64, 0xc41916365abb2b5du64,
+  0xe4c73a5514742881u64, 0x92a2e0d2e0a36acfu64, 0x5a724604da03bc5bu64, 0x841d6063a586fa47u64,
+  0xed112ac4d70e20d5u64, 0x282b33810928be4du64, 0x76026947f89bde2fu64, 0x5e95bb399a6971d3u64,
+  0xf99471bca0ef2f66u64, 0x5ec07564b5315d8bu64, 0x76c39f8a99fd974eu64, 0x36e4641a53948fd4u64,
+  0xaeab27c2c579f726u64, 0xf5643842170e914fu64, 0x90c191a2f507a41cu64, 0x336581ea7bfbbb2u64,
+  0x849742706bd43edeu64, 0x3781025ed6890c4u64, 0xa1f2634fcf00ec84u64, 0x8ab89816dadfd6b6u64,
+  0x4bb40284b8c5fb94u64, 0x20b0938e8acff254u64, 0x8133344d9299fcaau64, 0x1e33f1a746c9c577u64,
+  0xa410361fd8f08f31u64, 0xed1f4cc18cbcfcfu64, 0xee7f30ded79dd20au64, 0x85b7c1dcb3cec1b7u64,
+  0x72a2800661ac5f51u64, 0x7fbe9a3b878a7af8u64, 0x9275f4b125d6d45du64, 0x29df9fbd8d9e4650u64,
+  0x8082b2e449fce252u64, 0xdfe58ca2f768105cu64, 0x3fea6e671aaf8adfu64, 0xa0b1cae06b0a847au64,
+  0xa113f2e4c0e121e5u64, 0xb499dfb3b2133e4bu64, 0x36dc7ff67e840295u64, 0x4e8ceafb9b3e9a1u64,
+  0xf42725c2b789a33bu64, 0xa5076689a010919u64, 0x5afb81c7ca2f6908u64, 0xd24a44e047e19b6fu64,
+  0x5104e98e8e3b35d4u64, 0x1edd28abbab77bu64, 0x249fdfcfacb99584u64, 0xea01606a7a6c9cddu64,
+  0x4ad196de8ce2131fu64, 0x252007d8c5ea31beu64, 0x6c6328655eb96651u64, 0xaf8addbf2b661c8au64,
+  0x722f0e3450f45889u64, 0xa674a3dabcfca15eu64, 0x6cc516d47e0fb165u64, 0xe3ae1974566ca0u64,
+  0x75ea8ced397e246u64, 0x1993ff3ed258802u64, 0x1cf6993ffed1e3e3u64, 0x591ee355313d9972u64,
+  0x77cf03255b52984u64, 0xfa8584e47b084945u64, 0xf19aa97318d8da61u64, 0x11396d55fda54c49u64,
+  0x5540157e017aa7au64, 0x8dcdfd5468754b64u64, 0x90000738c9e0c40bu64, 0x3c5d2a1ba39c5a17u64,
+  0x425ef8a1793cc030u64, 0xfbc395afb04ac078u64, 0xa3a99a7299f2e9c3u64, 0xcc8704b8a60a0defu64,
+  0xa204119b2889b197u64, 0x7dd4defccc53ee7eu64, 0xcd9777ac5cad29b9u64, 0xc533e4f7ea8555aau64,
+  0xf566d48e33da6593u64, 0x69ba8c34eec07bbcu64, 0x109f6d08d03cc96au64, 0xc14f8f2ccb27d6fu64,
+  0xe441f72e0b90e6efu64, 0x4c9739ed75f8f21cu64, 0xbac24789fa17115au64, 0xa6cbc3046bc6a450u64,
+  0x344b39f99d43cc38u64, 0x130a3c0267d11ce6u64, 0xebfb86c1359b1cafu64, 0x347d6d9a02c48927u64,
+  0x855ef7437b72656au64, 0xd47c67b1bf31c8cfu64, 0x83f7dcb375ef5866u64, 0xda6545d2181db8d9u64,
+  0xb9d5994b8feb1111u64, 0xec25d6945d657146u64, 0xa13b8148309c6de7u64, 0xc40747cc9d012cb1u64,
+  0xc8203ef4037f3502u64, 0x338c7f713348bd34u64, 0xccf3a610be870e78u64, 0x4e42c8ec82c99798u64,
+  0x87522a1b3b0dedeau64, 0xd251cadb0c867432u64, 0x23aba2e1af70b236u64, 0x3775ab7089bc6af8u64,
+  0x46959e3e82f74e26u64, 0xd954595d1314ba88u64, 0x9d94fb814d3d775au64, 0xcee31cbf7e34ec37u64,
+  0xcdc1a01d08b47986u64, 0xfddb58fd45b1ebefu64, 0x19f6ea6a4eb5464eu64, 0xb4f9eaea09b69176u64,
+  0xb77907792ebcc60eu64, 0x84e2515afc3dccc1u64, 0xa0179a48966d30ceu64, 0xd4263dfc3d2df923u64,
+  0x2233eeda897612c4u64, 0x32acc0a4a2de42u64, 0x4f8d35eb6930857cu64, 0x48457524820fa65au64,
+  0x367a1767c11ccedau64, 0x45e19919152923fu64, 0xb11644f3a2afdfc2u64, 0xdfeeef1881101f2cu64,
+  0x6c82df83b8fae859u64, 0x5d89bcbc6062ced3u64, 0x3c573f44e1f38983u64, 0x6d7ef6b17543f837u64,
+  0x5af25af66e04541fu64, 0xf3c88b9322554703u64, 0x684500d3b991f2e3u64, 0xe75605d59102a5a2u64,
+  0x7dd43fefb1ed620cu64, 0x9a0c2e60abe38845u64, 0x6a2be453d5020bc9u64, 0xeb98660f4c4dfaa0u64,
+  0xdc3563e3b8dba942u64, 0x2154596941888336u64, 0x5939f2e6892b1992u64, 0x13e87b027d8514d3u64,
+  0x7bf4491691e5764au64, 0x25424b371ce2708eu64, 0x17c38f06a5be6fc1u64, 0xee163026e9fd6fe0u64,
+  0x9932e5db33af3d80u64, 0x1e626d4350586799u64, 0x78de3a750c2dc89bu64, 0xb268f5ef9ad51e4du64,
+  0xbf7ffdba93c4750du64, 0x2b02f01ca99ceea3u64, 0xe9fad85eb6c7bfe4u64, 0xff07f3118a9df035u64,
+  0xc16e8c3ce2b526a1u64, 0xa4b9f69e0d825ebeu64, 0x4146fd20ffb658beu64, 0x8d8b9855c7c052a3u64,
+  0xa54263180da32b63u64, 0xe4b851ceca91b1ebu64, 0xbfa9d472d7ae26dfu64, 0x52db0b5384dfbf05u64,
+  0xfff543becbd43352u64, 0x7d0f29c3f3fa48c6u64, 0x395efd24e80919ccu64, 0xe62f9490d3d51da6u64,
+  0x6d8e7d65aaab1193u64, 0x1afa2ff5cb7b14fdu64, 0x957509c88f77d019u64, 0x7f30ea2476b399b4u64,
+  0xc60a0361800b7a00u64, 0xef0fb7b4a1dd1d9au64, 0x46a210fada6c903fu64, 0x5098ff1e1d9f14fbu64,
+  0xb9f2c81e2778ad58u64, 0xe2f3c4ccce445c96u64, 0x72895be6b9cbefa6u64, 0x32b78c7de9ee512au64,
+  0x74b581550547a4f7u64, 0xe37d50f08269dfc0u64, 0xd076eef2a7c72b0cu64, 0xe2cb74fddc8e9fbcu64,
+  0x1be0d99cd10ae3a8u64, 0x26009a35f235cb14u64, 0xdadc299496ab3574u64, 0x8438447566d4d7beu64,
+  0x8ab65c82c711d67eu64, 0x587d9c46f660b87u64, 0x9b584c6fc6c30887u64, 0x4162d488b8940203u64,
+  0x4f3ba4a4bf5f683du64, 0x175d767aec3e5068u64, 0xf0f89bfd2dcf54fcu64, 0x3fad3fa84caf0f34u64,
+  0x1c69532faeb1a86bu64, 0xc1fb84bf1370798fu64, 0x568c1a7ce05d0816u64, 0x674f2600a3007a00u64,
+  0xf87d29bd5ee9f08fu64, 0x3d82d6c692714bcfu64, 0xb81b815ad1fb3b26u64, 0xd32f4da54ade74abu64,
+  0x1ed954f1e3ce3ff6u64, 0x6fbb6931f72b08cbu64, 0x6e593657135845d3u64, 0x30e4e67043538555u64,
+  0xf1971b04d4cad297u64, 0x7f3dcd10b01e580bu64, 0x4682904330e4deeu64, 0xbe2062003c51cc30u64,
+  0xc419859fff5df04au64, 0xcb6e84a601df5993u64, 0xd29e0fb9ac2af211u64, 0x93144423ace3451eu64,
+  0xcb66418c157b112cu64, 0x97829205c7b7d2a7u64, 0xf21ca26d6c34fb81u64, 0xb015f8044f5fcbdcu64,
+  0x6b3f2af341a21b52u64, 0x4f8a18de57a140d3u64, 0x9e4868117a465a3au64, 0xd5e9e1da649d97d8u64,
+  0x996a5316d36966bbu64, 0x983005cd72e16d6fu64, 0x5dbf8ed77b992439u64, 0xd3ae41047dd7ca06u64,
+  0x9f80af87c897b065u64, 0x87197d0a82e377b4u64, 0xfc66cdd22800f0a4u64, 0x463e2763d885f958u64,
+  0x83cddfc910641917u64, 0x58e597c40bfe747cu64, 0xc6f53ec1bb63ec31u64, 0x7985fdfd127c0567u64,
+  0xd5ff1543da7703e9u64, 0x9e74c59cb83d2d0eu64, 0xb2dd249410eac7f9u64, 0x74a1ad6b5f76e39du64,
+  0xa71d0896b22f6da3u64, 0xc9bab42c72747463u64, 0x2d416664ba19b7fu64, 0x30682a50703375f6u64,
+  0x1ee6c1347769ef57u64, 0x654e7a2b2464f52bu64, 0x6c3791efefa79597u64, 0x9e2158f0d7c0d5f2u64,
+  0x322857f3be327d66u64, 0x8172e566e3c4fce7u64, 0xeba4029c202538c2u64, 0x176e26989a43c9cfu64,
+  0x7004788c50374da8u64, 0xcf1892393dfc4f1bu64, 0x68abb89a13ad747eu64, 0x75d46efea3771e6eu64,
+  0x5b7319f645605721u64, 0x2310fb0451c86934u64, 0xfb698c4c825f6d5fu64, 0x809a20c67d64900fu64,
+  0x8d563446f972c180u64, 0xdefece1cf29c6352u64, 0xed4500b4eac7083fu64, 0x1b38903a43f7f114u64
+]
+
+const SECP4_G_Y: Array<U64, 512> = [
+  0x9c47d08ffb10d4b8u64, 0xfd17b448a6855419u64, 0x5da4fbfc0e1108a8u64, 0x483ada7726a3c465u64,
+  0x6cb9fd7584b8e672u64, 0x6500a99934c2231bu64, 0xfe337e62a37f356u64, 0x388f7b0f632de814u64,
+  0xdca87d3aa6ac62d6u64, 0xf788271bab0d6840u64, 0xd4dba9dda6c9c426u64, 0xd8ac222636e5e3d6u64,
+  0xa5082628087264dau64, 0xa813d0b813fde7b5u64, 0xa3178d6d861a54dbu64, 0x6aebca40ba255960u64,
+  0x5cc262ac64f9c37u64, 0xadd888a4375f8e0fu64, 0x64380971763b61e9u64, 0xcc338921b0a7d9fdu64,
+  0x301d74c9c953c61bu64, 0x372db1e2dff9d6a8u64, 0x243dd56d7b7b365u64, 0xd984a032eb6b5e19u64,
+  0x29b5cb52db03ed81u64, 0x3a1a06da521fa91fu64, 0x758212eb65cdaf47u64, 0xab0902e8d880a89u64,
+  0xc504dc9ff6a26b58u64, 0xea40af2bd896d3a5u64, 0x83842ec228cc6defu64, 0x581e2872a86c72a6u64,
+  0xcfb199f69e56eb77u64, 0xced1f4a04a95c0f6u64, 0xe997b0ead2a93daeu64, 0x4211ab0694635168u64,
+  0xb570c854e5c09b7au64, 0x1a01f60c50269763u64, 0xb343083b5a1c8613u64, 0x85e89bc037945d93u64,
+  0x67bd3d8bcf81998cu64, 0x4a1b3b2e71b1039cu64, 0xd59c18259dda3e1fu64, 0x321eb4075348f534u64,
+  0x423ba76b532b7d67u64, 0x181d70ecfc882648u64, 0xb64569335bd5dd80u64, 0x2de1068295dd865u64,
+  0xe54a32ce97cb3402u64, 0x3fc0de2a887912ffu64, 0x5d1aa71bdea2b1ffu64, 0x73016f7bf234aadeu64,
+  0xab40e52290be1c55u64, 0x3f83c230f3afa726u64, 0xd4a1aca87ef8d700u64, 0xa69dce4a7d6c98e8u64,
+  0xa039063f0e0e6482u64, 0xe106e861edf61c5u64, 0x76c45926c982fdacu64, 0x2119a460ce326cdcu64,
+  0xfd5e6348100d8a82u64, 0x8b33ba48d0423b6eu64, 0x8b3f5126f16a24adu64, 0xe022cf42c2bd4a70u64,
+  0xadee9d63d01b2396u64, 0xa2cf15009e498ae7u64, 0x27561506e4557433u64, 0xb9c398f186806f5du64,
+  0x3b01e1e9056b8c49u64, 0xc26bfae84fb14db4u64, 0x81a78d93ec96fe23u64, 0x2972d2de4f8d206u64,
+  0x35f5642483b25eafu64, 0x1aa132967ab4722u64, 0x98088a1950eed0dbu64, 0x80fc06bd8cc5b010u64,
+  0x1aa01f56430bd57au64, 0xa65eed4cbe7024ebu64, 0x26e66bad7fe72f70u64, 0x1c38303f1cc5c30fu64,
+  0x2d499ec224dc7f7u64, 0xbdc59ea10c70ce2bu64, 0x9559e0d79269046u64, 0xd0e3fa9eca87269u64,
+  0x63465b521409933u64, 0xbc4345405c520dbcu64, 0x9966f21881fd656eu64, 0xeecf41253136e5f9u64,
+  0xb653052a12949c9au64, 0x54c3f3afbb5b6764u64, 0x8b3081b0512fd62au64, 0x758f3f41afd6ed42u64,
+  0xbe8eb3c7671c60d6u64, 0x96c95330d97077cbu64, 0xa08266e9ba1b378u64, 0x958ef42a7886b640u64,
+  0x1a117dba703a3c37u64, 0x9eb5fbeb0598e4fdu64, 0x4da1f32dec2531dfu64, 0xe0dedc9b3b2f8dadu64,
+  0x1cb377b01af7307eu64, 0xc622e27c970a1de3u64, 0x43114306dd8622d7u64, 0x5ed430d78c296c35u64,
+  0xd6579962c4e31df6u64, 0x2a6c53c26e5cce26u64, 0x13d206fcdf4e33d9u64, 0xcedabd9b82203f7eu64,
+  0xc32f908318a04476u64, 0x5f4fa9b7962232a5u64, 0xa41b643fa5e46057u64, 0xcb474660ef35f5f2u64,
+  0x4b0be9475a7e4b40u64, 0x5ac6be74ab5f0ef4u64, 0xa693b03fcddbb45du64, 0x4119b88753c15bd6u64,
+  0xd9e76f302c5b9c61u64, 0x4ecfc061d57048bau64, 0x3d1d5e590f78e6d7u64, 0x91b649609489d61u64,
+  0xc5d98093c536683u64, 0x23ee33d0197a695du64, 0xb3cd0ed304ea49a0u64, 0x673fb86e5bda30fu64,
+  0x67002af4920e37f5u64, 0xa5a2283993e90c41u64, 0x40c0aa58379a3cb6u64, 0x59c9e0bba394e76fu64,
+  0xa4a797f86e80888bu64, 0x21fb8090895138b4u64, 0x2e17446e204180abu64, 0x3b952d32c67cf77eu64,
+  0x17b8c45cf2ba2417u64, 0xb157222720ef9da2u64, 0x5f862b785dc39d4au64, 0x55eb2dafd84d6ccdu64,
+  0xcdc706ab7399a868u64, 0xc13c66c0d17a2905u64, 0x61e8cec030c89ad0u64, 0xefae9c8dbc141306u64,
+  0x6d003afd41943e7au64, 0x5b29c094db2a2314u64, 0x988d00bcf79af25du64, 0xe38da76dcd440621u64,
+  0xbc2feded498fd9c6u64, 0xc8cd5aa667a15581u64, 0x9a93b0e6f35cfb40u64, 0xf98a3fd831eb2b74u64,
+  0x2c924f97cbac5996u64, 0x97584a65fa06ceddu64, 0x8dcc887980da38b8u64, 0x744b1152eacbe5e3u64,
+  0xd85e216c4a307f6eu64, 0x42ce739a7919798cu64, 0xf4ea6ce648309a0u64, 0xc534ad44175fbc30u64,
+  0x778419bdaf5733du64, 0x6949e21a6a75c257u64, 0x63bf4bc808341f32u64, 0xe13817b44ee14de6u64,
+  0x37a48b57841163a2u64, 0x8d1e4e350b6cbcc5u64, 0x224b967c3020b8fau64, 0x30e93e864e669d82u64,
+  0xcbba2cae5347d57eu64, 0xdf9154efbd2ef1d2u64, 0xd5d28a3224b1bc25u64, 0xe491a42537f6e597u64,
+  0x60afa5b29db83437u64, 0x12507a051f04ac57u64, 0xd5c1fc133ef6f6bu64, 0x100b610ec4ffb476u64,
+  0x7e7d15a0de293311u64, 0x6039e77c15c2378bu64, 0x8e1652c48e8127fcu64, 0xef0afbb205620544u64,
+  0xafb34db04eede0a4u64, 0x3c2ad46290358630u64, 0x89c5e9be8f9508aeu64, 0x8b378a22d827278du64,
+  0xcc06e2a404078575u64, 0x896878f5282be4c8u64, 0x914448c6cd9d4cau64, 0x68651cf9b6da903eu64,
+  0xc54673bc1dc5ea1du64, 0x3e1ef8e0201e4578u64, 0x485a4d8b8db9fcceu64, 0xf5435a2bd2badf7du64,
+  0xfc37bbe9efe4070du64, 0x434800bacebfc685u64, 0x34f5137b73b84177u64, 0xd56eb30b69463e72u64,
+  0x19212d39c197a629u64, 0x641462a54070f3d5u64, 0xb2e90737309667f2u64, 0xedd77f50bcb5a3cau64,
+  0xe43d06d77d31da06u64, 0xa38289154964799bu64, 0x88b430a69f53a1a7u64, 0xa855babad5cd60cu64,
+  0xbd80f0b1286d8374u64, 0x871ec5a64feee685u64, 0xffd1f04788c06830u64, 0x66db656f87d1f04fu64,
+  0xc5321857ba73abeeu64, 0xd57f1ceeb487443du64, 0x54bd46f730174136u64, 0x9414685e97b1b59u64,
+  0xd8c2962a400766d1u64, 0xf4b08d3c07b27fb8u64, 0xf73af4544cccf6b1u64, 0x4cb95957e83d40b0u64,
+  0x411e0315eaa4593bu64, 0xff15db5ed3c049b3u64, 0xe1010f337ad4717eu64, 0xfa77968128d9c92eu64,
+  0x118d14b8462e1661u64, 0x2e6dac9e6f26e961u64, 0x9ccd3d7915b9e1dau64, 0x5f3032f5892156e3u64,
+  0xb39847b3cc092ff6u64, 0x2eee1ff50c986ea6u64, 0xcbdddcae0aa44254u64, 0x8ec0ba238b96bec0u64,
+  0xebaac479ec1c8c1eu64, 0xa446989af04c4e25u64, 0x4c5f37e0ecc5f9f6u64, 0x8dc2412aafe3be5cu64,
+  0x9626778e25b0674du64, 0x9d58186a50e49713u64, 0xd0e8c2a7ca5804a3u64, 0x5e4631150e62fb40u64,
+  0xb18041024edc07dcu64, 0xd784869d7e6ea67fu64, 0x19a528391c994624u64, 0xf65f5d3e292c2e08u64,
+  0x62b675f194a3ddb4u64, 0xfa1fbd583c064d24u64, 0xd5404795539a5e68u64, 0xf3e0319169eb9b85u64,
+  0x55f4b031880d562cu64, 0xf925ce30d767ed6eu64, 0x39ba7f075e36ba2au64, 0x42242a969283a5f3u64,
+  0x10026dbd2d864e6bu64, 0x23fc63b65b35f86au64, 0x7e4b4a7140737aecu64, 0x204b5d6f84822c30u64,
+  0xed16e96b58fa9913u64, 0xd5caf9450f34bfc0u64, 0x49d245b328984989u64, 0x4f14351d0087efau64,
+  0xe7a36de01a8d6154u64, 0xe62562d6744c169cu64, 0x1904f9a1c7543698u64, 0x73867f59c0659e8u64,
+  0x161384c746012865u64, 0xa99c9aed7d8ba38bu64, 0xeebfc71181313775u64, 0x39f23f366809085bu64,
+  0x6fd51cf5694c78fcu64, 0x56ea13493fd563e0u64, 0x164227b085c9aa94u64, 0xd2424b1b1abe4eb8u64,
+  0xf3dcdcabd2fda224u64, 0x91f7ab1410cd1e0eu64, 0x99252129b6e56b33u64, 0xead12168595fe1beu64,
+  0x58a47a9129cdd24eu64, 0x503d459c3e898458u64, 0x44e654aef624136fu64, 0x6fdcef09f2f6d0a0u64,
+  0xe33a7d2057f3b3b6u64, 0x2306d320f1d03010u64, 0xa9c8ed618d24edffu64, 0x60660257dd11b3au64,
+  0xc6fed3c35e999511u64, 0xfcafad1895d7a633u64, 0xf39048f25a8847f4u64, 0x3d98a9cdd026dd43u64,
+  0xcd2876eb2a27d84bu64, 0xda61dc861c019e55u64, 0x6e2d8862179139ffu64, 0xb4c4fe99c775a60u64,
+  0x50f049503a296cf2u64, 0x6b72da1834aff0e6u64, 0xec4b19d917a6a28eu64, 0xae434102edde0958u64,
+  0xb827ce62a326683cu64, 0x422c086a63460502u64, 0x4b48f6d534ce5c79u64, 0xcf2174118c8b6d7au64,
+  0x2cdec417afea8fa3u64, 0x13f996887b8244du64, 0xc63db50f1c0f1c69u64, 0x6fb8d5591b466f8fu64,
+  0xcfd652188a3ea98du64, 0xb7d4494bc2823700u64, 0xcfbfe369f7a7b3cdu64, 0x322af4908c7312b0u64,
+  0xf3dfbcdb71749700u64, 0x2520818680e26ac8u64, 0x2a034eafd096836bu64, 0x6749e67c029b85f5u64,
+  0x3420a72eeb0bd6a4u64, 0xde97e4874f81f53u64, 0x16217f07bf4d0730u64, 0x2aeabe7e45315101u64,
+  0xeee98f1a4be5d196u64, 0x1ff0b053d25ca2bdu64, 0xa60fc4775460c790u64, 0xb0ea558a113c30beu64,
+  0xc5767bea93ea57a4u64, 0x4ff536b01b257be4u64, 0x289d5833a7beb474u64, 0x998c74a8cd45ac01u64,
+  0x61f79ca4c81bd257u64, 0xf9b8b9fdd270f66u64, 0xf9d4de7396fc18b8u64, 0xb2284279995a34e2u64,
+  0x940b74e3ac1f1b13u64, 0xf395b74fc4bcdc4eu64, 0x1d1e0862db347f8cu64, 0xbdd46039feed1788u64,
+  0xbb8e0f45eb596096u64, 0xd9b925bb4a4b3a26u64, 0x9a2fb6242f1a43a2u64, 0x6f0a256bc5efdf42u64,
+  0xc0e8649113dc3a38u64, 0x75b740dd098075e6u64, 0xfd4473e16fe1c284u64, 0xc359d6923bb398f7u64,
+  0x9862afd617fa9b9fu64, 0x60ceb573c7060313u64, 0xb130619e2c0f95a3u64, 0x21ae7f4680e889bu64,
+  0x2689ff1e31c74448u64, 0x6d565ab687870cb1u64, 0x1c987f6ecec92f08u64, 0x60ea7f61a353524du64,
+  0x7fea824b77dc208au64, 0x6673051b4935bd89u64, 0x9e78f07ce5680c5du64, 0x49b96715ab6878a7u64,
+  0xbb5e83037e0fa2d4u64, 0x5db936156b9514e1u64, 0xc6de6caf2cb48956u64, 0x5ca560753be2a12fu64,
+  0xa94473693606437u64, 0xa5492144cc54bcc4u64, 0xa7a8b33a07783341u64, 0x7571d74ee5e0fb92u64,
+  0x42ad961409018cf7u64, 0xac8db17bf7a76a2cu64, 0xbcb9736a828cfa7fu64, 0xbe52d107bcfa09d8u64,
+  0xf448a01c43b1c6du64, 0x149ef0be14ed4d8u64, 0x26b947ae2bcf6bfau64, 0x8fd64a14c06b589cu64,
+  0xb24a8ac07200682au64, 0x8bb131c012ca542eu64, 0x7433a4f18c61726fu64, 0x39e5c9925b5a54b0u64,
+  0xae164e122a208d54u64, 0x89e127760ad6cf7fu64, 0x30e30d6295853ce1u64, 0x62dfaf07a0f78febu64,
+  0xe7a76aaa49bd0f77u64, 0xdc6cc07db2d60a9au64, 0x8733c38a1fa1c2e7u64, 0x25a748ab367979d9u64,
+  0x16a83ae09a9a7517u64, 0xc390bde74b4bbdffu64, 0xf9420bab396793c0u64, 0xecfb7056cf1de042u64,
+  0xf74b190dca712d10u64, 0xc521a0959b2d80bbu64, 0xdfefa10c57fea9bcu64, 0xcd450ec335438986u64,
+  0x8360990e2bfad125u64, 0x4f729ac5308b0693u64, 0x40b9b48728473e31u64, 0xf5c54754a8f71ee5u64,
+  0xe85f44100099223eu64, 0xa0a7cd8a9411131cu64, 0x609af3add26cd20u64, 0x6cb9a8876d9cb852u64,
+  0x2570d55646b8adf1u64, 0xac2b9da568d6abebu64, 0xc5d624114bf1e91au64, 0xfef5a3c68059a6deu64,
+  0xe5430da0ad6c62b2u64, 0xf49ae3fa15b96623u64, 0x43d94ccc670d0f58u64, 0x1acb250f255dd61cu64,
+  0x3e945a1216e423u64, 0x8cf0d34fd4191614u64, 0xb19f77d41c1dee01u64, 0x5f310d4b3c99b9ebu64,
+  0x4740d098ced1f0d8u64, 0xc1d2942114e2edddu64, 0xa5c440c38eccbaddu64, 0x438136d603e858a3u64,
+  0x30e2e7f463036758u64, 0x4bcf50fee51d7cebu64, 0x26baf44fb84ea4d4u64, 0xcdb559eedc2d79f9u64,
+  0xe924b69d84a7b375u64, 0xb3180c902875679du64, 0x23ebaf66a6db9f57u64, 0xc3b997d050ee5d4u64,
+  0x70e07bfd9ccafa7du64, 0xf342c8591f1daf51u64, 0x22c2ca280c682862u64, 0x6d89ad7ba4876b0bu64,
+  0x80ef4bff637acaecu64, 0xdaff7bb67b103e98u64, 0x3b15389a5f6311e9u64, 0xca5ef7d4b231c94cu64,
+  0x62a5b132fd17ddc0u64, 0xb3ee1b40d60dfe53u64, 0x84d37c6e7542006u64, 0x9731141d81fc8f8u64,
+  0xa497237794c8753cu64, 0x73bb80547ae2275bu64, 0x2efc3896ee28260cu64, 0xee1849f513df71e3u64,
+  0x8641abcb005cc4a4u64, 0xaddea9e36122d2beu64, 0x7a62df062736eb0bu64, 0xd3aa2ed71c9dd224u64,
+  0x2390426b2edd791fu64, 0x34ef0d7906631c4fu64, 0xa5d01ac5e6ad3307u64, 0xc4e1020916980a4du64,
+  0xbda47ae5a0852649u64, 0xc1732f2b84b4e95du64, 0x776f22c25fb8a3afu64, 0x67163e903236289fu64,
+  0x3fa20efcdfe61826u64, 0xcf71872e7d0d2a5u64, 0xb2f0ca647c718a73u64, 0xcd1bc7cb6cc407bu64,
+  0xe09eecc69e0d38a5u64, 0x70db57da0b182259u64, 0xedf43b257004580bu64, 0x299d21f9413f33b3u64,
+  0x2fc416910b3eea87u64, 0x82e14f4535359d58u64, 0x68e99016c0597077u64, 0xf9429e738b8e53b9u64,
+  0xc695a559eb88db7bu64, 0xa878d35da70740du64, 0x8499350113bbc9b1u64, 0x462f9bce61989863u64,
+  0xd5558ed72dccb9bcu64, 0xb1c61090905682a0u64, 0x8573d48a74e1c655u64, 0x62188bc49d61e542u64,
+  0xd902a6d13037b47cu64, 0xf1065224f72bb9d1u64, 0x5c71a3f9d7992038u64, 0x7c10dfb164c3425fu64,
+  0xd3aea1454e3a1d5fu64, 0x3b3cdc6faa3088c1u64, 0x744a655b2df8d5f8u64, 0xab8c1e086d04e813u64,
+  0x8955e8592f27447au64, 0x1693465c2240480du64, 0x111a13cc1d4dd0dbu64, 0x4cb04437f391ed73u64,
+  0x4b10dc14d125ac46u64, 0x64f8cdd7df0aca61u64, 0x2a10f0303417c6d9u64, 0xbd1aeb21ad22ebb2u64,
+  0xb79992671ef7ca7fu64, 0x26b80c61fbc97508u64, 0xdf3a311a94de062bu64, 0xbfefacdb0e5d0fd7u64,
+  0x3a5bd567f32ed03u64, 0x24ed291e0ec67087u64, 0xf2b25fe1de289aedu64, 0x603c12daf3d9862eu64,
+  0xd5737fd790e0db08u64, 0x93e0968942e8c33u64, 0xd6193d83631bbea0u64, 0xcc6157ef18c9c63cu64,
+  0x17714d9977a22ff8u64, 0x6290d0e0f19ca73fu64, 0x6c8f39e7f311d317u64, 0x553e04f6b018b4fau64,
+  0x9e2fbf2629008373u64, 0x9ffd7c8ef35a3850u64, 0x9003a3481fa7762eu64, 0x712fcdd1b9053f0u64,
+  0x7b47834c1fa4b1c3u64, 0x9aefd31f4eee09eeu64, 0x7d270b4878dc43c1u64, 0xed8cc9d04b29eb87u64,
+  0x3ca4726586a6bed8u64, 0xd7efc22151346e1au64, 0xfd0b86fd2b39a868u64, 0x9852390a99507679u64,
+  0x5ebfa5f3f8e286c1u64, 0x3d096ccc54963e6au64, 0xb76b061927fa0414u64, 0x9e994980d9917e22u64,
+  0xd3394119daf408f9u64, 0x2708b26b6f5da72au64, 0x89353f77fd53de4au64, 0x4036edc931a60ae8u64
+]
+
+const SECP4_PHIG_X: Array<U64, 512> = [
+  0xa7bba04400b88fcbu64, 0x872844067f15e98du64, 0xab0102b696902325u64, 0xbcace2e99da01887u64,
+  0xf7f0728c77206b2fu64, 0x8af1e022c6dc8e1cu64, 0x8dcd8dcf2a28fa2fu64, 0xdf6edf03731f9b4bu64,
+  0x138c694695a83668u64, 0xa045693ee0d097ccu64, 0xf79f54fbccb94671u64, 0x337b52e3acda49dfu64,
+  0x3bc4686e4e53bc94u64, 0xd3b20e20faf7aaau64, 0xa4fec4d1c095c06eu64, 0x13f26e754bea0b77u64,
+  0x20cd912e65953a52u64, 0xb565cdf5ef6d44e1u64, 0x7b6558afec58ab20u64, 0x87b404037e44e819u64,
+  0xc5ff4334bb209ce7u64, 0x79859bb70b5ff620u64, 0x8d897c41bebf1a26u64, 0x51f4d3d1171dac1du64,
+  0x60aaee6a475fb678u64, 0x32907ed74a3d0562u64, 0x7046c4578fc783bu64, 0xf14d58374bb890a2u64,
+  0x3ac0a40c71b1b3b4u64, 0x5cc3bc9c1c0a639u64, 0xe1b4825512b6948u64, 0x805f1105f5f9454au64,
+  0xc640b26af6433cc9u64, 0x5cd58547a6754102u64, 0xdd08754cc8986867u64, 0xc2e95843a1f110e2u64,
+  0x5d2eb9142ed76769u64, 0x57bafb25d78eeb1cu64, 0x3272082dbfc45cc5u64, 0x54f51a8f5a6bb0f6u64,
+  0x2fdeaab069cbbc35u64, 0x592bc884809f2969u64, 0xa63d667a0a204325u64, 0x680eb70f9b7e452eu64,
+  0xb6704dce788930fcu64, 0x47c5360f34a09b26u64, 0xcfe162a03aed4da4u64, 0xbae0440b1659bc6eu64,
+  0x8d758e87ef3195beu64, 0xe15b71f68400aa85u64, 0x1f7497e0301d395fu64, 0xf7554ece5468c831u64,
+  0x837a2dfef61b7229u64, 0x546322c61318a794u64, 0x1d6d435f1ac76911u64, 0x8ca980cfe497be98u64,
+  0xc5c56571d53ba020u64, 0x1b9c0525119bd70cu64, 0x188c807e0658f9ebu64, 0xe48590b373b31775u64,
+  0x8f8022a6afac1b9bu64, 0x20ba50015945eb46u64, 0xe84d275183b19a3au64, 0xe6034c74dae527c2u64,
+  0x4457db1dae44e551u64, 0x1fa0e628e0674325u64, 0x73175272408c8fa1u64, 0xd3ea40607daab599u64,
+  0xb5888b9a7429b03fu64, 0xa473aa2f5494174bu64, 0x6851dcdf234e9878u64, 0x7ff6966b4f8f79e9u64,
+  0xeb070ef4045cfcb3u64, 0xd1acc036018d2aadu64, 0x554ce32c94e4ec59u64, 0xab880849ed4c54afu64,
+  0xef4eadd83e1f51a1u64, 0x3aa695ac94af5f75u64, 0xfaa581fba9fccfdfu64, 0x148d9eee8fa96dbdu64,
+  0x30e6211e6a19f543u64, 0xc7b2def83c35304cu64, 0x6bc8823efdba68bau64, 0xc5011eacb8769193u64,
+  0x60bb6fa33b5e25e7u64, 0x3fa22df8ec823ea9u64, 0x89eb86d54a9bd852u64, 0xe9c9d489f658169bu64,
+  0x6ba66db4351973du64, 0xb9af414eeeb1662du64, 0x4abe8c119f6c352eu64, 0x5e51873a71eb0aa7u64,
+  0x575e312130323cacu64, 0xe26f62cd10a2ed1du64, 0xcf2d3ea4dce1c4fu64, 0xa0a5df60c8a81c44u64,
+  0xa9b4c1e66d0865eeu64, 0xd68631e918ec3d0du64, 0x8cce3ff1a1c0ba81u64, 0x88bf82907965eff5u64,
+  0xdb2eb2c6a6151ccdu64, 0x2ee49dc8f4120947u64, 0xa273c509461c8f85u64, 0xd3d898009f38f50eu64,
+  0xf8e4228dbb643650u64, 0xe618bd708c9cdda6u64, 0xe68c6222c186e54du64, 0xaaaa6ea8422ead4au64,
+  0xd41882a114a4f300u64, 0xb7f55b5495505fa9u64, 0x783f1d5be329e931u64, 0x9bdf1191c50b7cf2u64,
+  0xabd22060cb65103u64, 0xe3d8d7924d3f70f9u64, 0x77df55e43b922921u64, 0x6c89c3391cfcff60u64,
+  0x7b55a11ed0e6c1cfu64, 0xc139c7ab67d378fau64, 0x361baf7aa5cf654au64, 0xfb81bec00632ec3au64,
+  0xd769207101c2518u64, 0xf6cdff78fd8b3e68u64, 0x6228149ad347db19u64, 0xbe02db9626ddc9f5u64,
+  0xc17b586f6baeef76u64, 0xaf721aa9a550463eu64, 0x175635870889d21du64, 0x87bd9a8f1c28c565u64,
+  0xa728031158d30e3fu64, 0xfaa0dddbb9624747u64, 0x82602c3c002f9697u64, 0x2b6a73604e57f39eu64,
+  0x591932131c6074dbu64, 0x7c28977d64893824u64, 0xeadce5ac6c793132u64, 0x689ff442f8586658u64,
+  0xd5e63c7c5add7b20u64, 0x89d9b6de36a3c416u64, 0x79fbe4c3892900c3u64, 0x3c431ae2642bc765u64,
+  0xdfb858419bfe323bu64, 0xcce185ad8ccd0198u64, 0xf9aefb9126c20244u64, 0x30571001b9f78798u64,
+  0x86e92a72e701991au64, 0x9ad442008ba9ced5u64, 0x5edab57a183e8dcbu64, 0xd263ad8326f2b8u64,
+  0xeb258f4db2e63cf9u64, 0x41290bdf6ac298beu64, 0x70dc5ba76f2903f8u64, 0x3cff41ca67de3fddu64,
+  0x4bf07a876c079ef2u64, 0xb65cb88558a6076bu64, 0x1fb0e230e64efd81u64, 0x4c5c14383b1bf52u64,
+  0x7998212e095052c4u64, 0xb1e99c3030db955fu64, 0x3070fdba90063187u64, 0x86c9895737bb6706u64,
+  0xd7c4e0c12be7dba3u64, 0x2990a5aa1cc01df6u64, 0x4dac8fdcb60af467u64, 0x8f4c4a008e5cec56u64,
+  0x55b863add20c3970u64, 0xce7f2d98202526a1u64, 0x45332a0368bbd810u64, 0x9cd292290e9e7708u64,
+  0xbac23033100b5d72u64, 0xa1bc0cf2b751f987u64, 0xc611b701b641d0c1u64, 0x8e5ccf4e7ea43db6u64,
+  0x9f0aca6c5498d815u64, 0x5a885c86698c6afbu64, 0x13a5f96fa79a40acu64, 0x8036894bb4d69021u64,
+  0xb6d5cec8b7b44e89u64, 0xe6158465db7e19fu64, 0xba0ae6b3814be933u64, 0xb524f8a331b07052u64,
+  0x689d7429559f7bb4u64, 0xa1179a0de44cc5a2u64, 0xd1ced61c15bc3c2au64, 0xcf04550093816ae0u64,
+  0x5ac50187ca9bce6u64, 0xf4a4f9e34f51067fu64, 0x37b2e3dc35025697u64, 0xccbd8ba298a5973u64,
+  0x2eef9d7fe11a2857u64, 0xf1a04744376babaeu64, 0xb696c0e3feefa7d9u64, 0x65384c59e84ea37au64,
+  0x94bb79217de9a019u64, 0x19c4a96a3a6ea125u64, 0x77cbb3baf8635b1eu64, 0xd3231073a5a886c5u64,
+  0xe3ed90c700b8dbb6u64, 0xae79ae57129d49dcu64, 0x5605537fba6e8944u64, 0x55987956c1020a09u64,
+  0xf2ca639e978d98beu64, 0x457399aa9853e177u64, 0x3633e5b458d8d905u64, 0x92889fa7f164bbe6u64,
+  0x44ff7627f6b22bb8u64, 0xbace2a8a273d519cu64, 0xfcc6b989f5d1a0fbu64, 0x723284d28f50aea2u64,
+  0x6795505bf4f97b56u64, 0xfadf69e1abb760f2u64, 0xdf057d63dbb17512u64, 0x330d232fa1cf7d21u64,
+  0x57f696886d76dfbfu64, 0xcb65335bb7caf16au64, 0x99cb563ce7abb401u64, 0x90a8b67ed2e6d154u64,
+  0x890d88ce2c84596bu64, 0x1479376c2905d4bau64, 0xb167513853f5d433u64, 0x8f264368f04301d9u64,
+  0x9ab88e9bac307f42u64, 0x1e0554114ab0be7fu64, 0xf9d9bf0476fed794u64, 0x309d096507710d6cu64,
+  0x291f70f8de1e873bu64, 0x79e054f13a2f60efu64, 0xd81c5d76967a81d5u64, 0x8292903799c9e044u64,
+  0xd6372271f3f309bbu64, 0xc9196c4d333fcf6u64, 0xf0c2ef7a6f7838e5u64, 0xaad8f0b2bd30abdeu64,
+  0x58a60b22526c24deu64, 0x84bddb39f4acbb50u64, 0xa4d06222622d9d32u64, 0x28eabe22cee183ddu64,
+  0xb5f7d474aceb43f3u64, 0x7f7f90b086ccfd73u64, 0x533a9dd7ef778890u64, 0xaecdefd0c3358ecdu64,
+  0x1feb25a8fe399d2du64, 0xbfca43eb42c7f9f1u64, 0xcaeeac7aff3c2d67u64, 0x4db9267bb76c2c02u64,
+  0x631e0d8332fae1efu64, 0xdf5daed4c77e1b62u64, 0xd12ca4fd8a8d1e86u64, 0x4a23f26eb70f60aau64,
+  0x5a8add0fb9a43852u64, 0x82f1e9a3ccf762f1u64, 0xfd6d55fbbed899bdu64, 0xe378ca57b07eb88cu64,
+  0xe6b55f70b1038e42u64, 0x6645a5ea00b6172bu64, 0xeeabb561a27043ddu64, 0xcf1f4919c237ff97u64,
+  0x98466755b50611b8u64, 0xa9483f70013258a6u64, 0xec40eb1108f83d57u64, 0xae603051b2f4b86cu64,
+  0x6e002bac6c256ba7u64, 0xb8b8eb8282e9b113u64, 0x4a4e2007d760958eu64, 0x6f4fe34494b2b7c0u64,
+  0x8dadd6564f8bdb24u64, 0xf71f4d9467bd8cc0u64, 0x2a14dfd2049919e9u64, 0xd993d5634eb2fe6bu64,
+  0xa7a81c5215820ab3u64, 0x8762fe8c443ede72u64, 0x92b147fc90bd78d5u64, 0x5912d201398ff7aau64,
+  0x72d4b9631a940ec6u64, 0x42f00c51242cb425u64, 0xeeb3c41ec4bfbe65u64, 0x8ec52aaf717d6866u64,
+  0x8f68964473afc731u64, 0xfb31f982bd7b8099u64, 0xd414404bb9449e9au64, 0x204b0fa2723b8976u64,
+  0x5a33f3e1e9c7a564u64, 0x78d4ca79c7a0f19u64, 0xbed78bc4a505d5aau64, 0xf1d4b5a63341e09cu64,
+  0x6e1a714a556a746au64, 0xa366b992c3ca6374u64, 0x7f5c455b7a5d0d8eu64, 0x1652e6bfc7b988b0u64,
+  0xbf20e9dbfde99f32u64, 0x64b482a4d1478dc3u64, 0x1eed3d57da19c41u64, 0xbc1897c132fac0eau64,
+  0xdf980e4a9e3377fdu64, 0x3f3cfdcf9d86fd98u64, 0xe71730ea5256fb1fu64, 0x4a3866f5a0acfa06u64,
+  0x505772456795e4fbu64, 0xc6b54e59ea758a7cu64, 0xa784c4c2fcd92dc8u64, 0xfd30a5a0f49eb6b9u64,
+  0xe2a5a46ce018a10fu64, 0x94c4a202c67791dcu64, 0x32939d42b1f6dc9fu64, 0xa3e6042e8453358du64,
+  0x3a99332e41bc1e6cu64, 0x6f23971bc4ee7001u64, 0xa1a374f724d1a0e1u64, 0xf52e9f158bb99393u64,
+  0x24d6b1681bcb4ab3u64, 0x31be05b606aacd9eu64, 0x813007654d051eceu64, 0x23b85466b363eac3u64,
+  0xc9f3684bb171d322u64, 0xb19a755d33c56aafu64, 0x7af4013b68b15e9du64, 0x4efb7b91cc7824bdu64,
+  0xb5241c4e4b64f063u64, 0x80e5ad0ca277c90au64, 0x1cd81d47d5102d55u64, 0x92263f4837981810u64,
+  0x7891d6a3873f0555u64, 0xc89be1c387348111u64, 0x5fdc7982adc95ff2u64, 0x86e46e3fb68c5efcu64,
+  0x9fccba3951745e11u64, 0x4bc77b65e3440911u64, 0x21f685e46a86ec30u64, 0x4e21b447ed1e98c5u64,
+  0xb676499aab2d5fb4u64, 0xa81f82a835b36b2u64, 0x440c5cc18abc9210u64, 0xea1549aebeddb465u64,
+  0x48db17d60e86d0au64, 0xa60132e6f43a226u64, 0x413155f546f2e8b0u64, 0xddec0a025a9663e0u64,
+  0x34ee39baed4b614au64, 0x2b5c6d6f45a9a287u64, 0x106774276cfb2166u64, 0x716f979a224136f3u64,
+  0x9d49f3a2bfe65629u64, 0x4c267d3a80aeb227u64, 0x50ee5945043c2127u64, 0xdcb55a2ffcd0d49cu64,
+  0x8418fc7b4eff5689u64, 0x75a61b3b85c8be9du64, 0x6a1adfb19ba154bfu64, 0x366be3e5efe4fb13u64,
+  0xb36631a85db1754cu64, 0xcd31e84284e18a0bu64, 0x6acf05756b04ef31u64, 0x4faeec60921569c6u64,
+  0xa15887c61e9db9f3u64, 0xd514d30b53079410u64, 0x158f79e1b1c6d5c5u64, 0x147c6a6639b1f0d9u64,
+  0x5f06393a9e624254u64, 0xc9cc5eced88e5d92u64, 0xa0945b7537d0b097u64, 0x4fbdea5efdae479u64,
+  0xeeef56c13dd389d3u64, 0x835aef9303a857e1u64, 0x94daf85401e67505u64, 0x59b2d92d03c3f8e7u64,
+  0xbbc8342e43834661u64, 0x3528655f3e9dac6bu64, 0x1495d7892d64f0edu64, 0xfc6a2085fc4fe32u64,
+  0xe4b1065c0297c6f2u64, 0x493f226c33c44d5cu64, 0xd712de81acdc5185u64, 0xda67e377727f4369u64,
+  0x48137ee3ea491fa4u64, 0xb9d7e0e23ef18188u64, 0x85e881b960ba0db0u64, 0x549205601d9d9348u64,
+  0xb128a57ca4f6ba1du64, 0x42f19ae68f49bf1u64, 0x63d7207ad1f0aa6au64, 0xdac8c5e84250bfd0u64,
+  0x3002e0cde24cadd0u64, 0x29615e4d46781eeeu64, 0x62431517cce92266u64, 0x5e0e45a2999b2777u64,
+  0x629d779fe6b11b4eu64, 0x495e52eae6d4e988u64, 0x14cb24d3489c516bu64, 0x761eff9c6f11e2f0u64,
+  0x7bfa4300a79c0d8u64, 0x933b67cc71c9ad6eu64, 0xcc40a621b040e1c9u64, 0x298bdaf80b4d6ee6u64,
+  0x621bfa4d3c6137aau64, 0xa9ddb17011a86c6eu64, 0xa9979059fe9742c5u64, 0x2f22b24f0895c39eu64,
+  0xf464ade93d5e7ed9u64, 0x64769c771c168e81u64, 0x153dbcd1b07ca206u64, 0x6333d1a349153e80u64,
+  0x7e5ff425fa648c84u64, 0x1c65ad0c2b6d6056u64, 0xbc947336fd5b6d0fu64, 0x3664ca9e92a99457u64,
+  0xb2728bf33e336976u64, 0x1862807dea8bdab7u64, 0x8e3c0880c550cde0u64, 0x75ba92a13c8e5980u64,
+  0x31624700354dfaa3u64, 0x8d5467eb3bb8687bu64, 0x75ffa3855cb7ff81u64, 0x7db620652d1cb789u64,
+  0x91245b7a10544ae2u64, 0xb7f00d018311f1b9u64, 0x893ecc82caa8bf33u64, 0x6ed5ed9876e43f63u64,
+  0x44beff989b222f78u64, 0xa046d949986b74b3u64, 0x2d33b1e0096ffc8du64, 0x483853df9bd088dcu64,
+  0xbef81a3abca64847u64, 0xc70e4a691f6fef08u64, 0xe7ea275df46d1a1au64, 0xe9d179699da31fa2u64,
+  0x7f9fc42adabef231u64, 0x4b0d7b93c15a383du64, 0x19172f49288c0a04u64, 0xd28a800c845b2807u64,
+  0xee3f69b804a99946u64, 0x8a5b2ec962293dbcu64, 0x12794a3377573380u64, 0xcf9533456231fd5du64,
+  0xb6c0cbe97457baf2u64, 0xd4f0a32afe2c96a6u64, 0x43c6b0237e5054a4u64, 0x900e5b64342ccfd7u64,
+  0x31cb9dac2719e49u64, 0x72ba2da0dd40196eu64, 0x95b9fe818f3bc117u64, 0x4a6050ae3c9ed7e9u64,
+  0xe6d334ae457a1ab6u64, 0x38d5a995f488a3acu64, 0xcb268cc0526dcef8u64, 0x9538c23a9ff50f70u64,
+  0x11b142ba021fc9du64, 0xa73fd1d9a0c25ca1u64, 0xfb02562e8865d9bau64, 0x6bc6e2f1ef673537u64,
+  0xadb49e7cc51b31cu64, 0xb61bd4a567d5b560u64, 0xa0ec26db8f9427dfu64, 0xad52e1d38d071dfu64,
+  0x5358911c12f1a1aau64, 0xb56aac9f53dc1a3u64, 0xbf7fddd9fb0514fu64, 0xa51aaf6400aaf7b2u64,
+  0xde4808b960b1917cu64, 0x673a92beb7e1f813u64, 0x3d67a8e37766f01eu64, 0xfce0ac60029a619u64,
+  0x51d40267bd6f3954u64, 0x8c1d979470e8bf49u64, 0xe1062d2421174db0u64, 0xcf329873345d10e3u64,
+  0x3ca4ca0ec8a14e93u64, 0x4ccc7542baa2f48eu64, 0xbf4f8ed6ca56fe8cu64, 0x32d2d64080fafcdcu64,
+  0xfafd61385f3ba3e4u64, 0xd4d85432b7ff2f66u64, 0x69f717c95ec24bb9u64, 0x976ce6b311b80f03u64,
+  0x23fc12edc928c7d9u64, 0xa5368e24118412a0u64, 0x9c00f95a2b2449b8u64, 0x4898031e3320bce9u64,
+  0xc8ec40955f6911fcu64, 0x23c85215f6b4be83u64, 0x9ee40230f73afc61u64, 0x7b2e2b908667e85du64,
+  0xe894737de29b4873u64, 0xe2fafc9f0df272b9u64, 0xaa2efbf8d2dff549u64, 0x3dc46df133bf20b9u64,
+  0xcf46a2fced598deau64, 0x2031ce343d616e52u64, 0x58708861db6ab3aeu64, 0xa0a8f9c3f5002bf9u64,
+  0xda8a5b2744f6ac0cu64, 0xa4f5f547d1ab8fd3u64, 0x94c3d7f138cdf294u64, 0x93b3e9b0fcf59f8cu64,
+  0xab836ef9e2f2c907u64, 0xfad103d445ccb7d9u64, 0x224a66a2f2146e18u64, 0x4cd47cad3f80dc07u64,
+  0x8569159843755afdu64, 0xe952f2b477dd350cu64, 0x6d7878488c33eebcu64, 0xef21c15842af4a6u64,
+  0xd0e818a6708f7f37u64, 0xfd7f22d8460832f6u64, 0xe8c0c2c849785e3bu64, 0x378e6b19d71e4719u64,
+  0x583c42dde84869e7u64, 0xc45f6ba6f970a59bu64, 0x7a244de307a81311u64, 0x878fdefc78640f26u64,
+  0x5571e68ab4ac61a5u64, 0x7b6790850f51917eu64, 0x9b44c22685b46b43u64, 0x68cf6de8a34f5f0cu64
+]
+
+inline fun loadTbl4(tbl: &Array<U64, 512>, idx: U64): U256 {
+  val b = (idx & 127u64) << 2
+  U256(tbl[b], tbl[b + 1u64], tbl[b + 2u64], tbl[b + 3u64])
+}
+
+// ---- Jacobian a = 0 group law (4x64, in-place &mut) ----
+
+data KJac4(val x: U256, val y: U256, val z: U256, val inf: Bool)
+
+// dbl-2009-l (2M + 5S), in-place
+fun jac4Dbl(p: KJac4): KJac4 {
+  if (p.inf) { return p }
+  val a = fe4Sqr(p.x)                           // X^2
+  val b = fe4Sqr(p.y)                           // Y^2
+  val c = fe4Sqr(b)                             // Y^4
+  val d = fe4Dbl(fe4Sub(fe4Sub(fe4Sqr(fe4Add(p.x, b)), a), c))  // 2*((X+Y^2)^2 - X^2 - Y^4) = 4*X*Y^2
+  val e = fe4Add(fe4Dbl(a), a)                  // 3*X^2
+  val x3 = fe4Sub(fe4Sqr(e), fe4Dbl(d))         // E^2 - 2*D
+  val c8 = fe4Dbl(fe4Dbl(fe4Dbl(c)))            // 8*Y^4
+  val y3 = fe4Sub(fe4Mul(e, fe4Sub(d, x3)), c8)
+  val z3 = fe4Dbl(fe4Mul(p.y, p.z))
+  KJac4(x3, y3, z3, false)
+}
+
+// madd-2007-bl (7M + 4S), in-place, complete
+fun jac4AddMixed(p: KJac4, qx: U256, qy0: U256, neg: Bool): KJac4 {
+  val qy = if (neg) { fe4Neg(qy0) } else { qy0 }
+  if (p.inf) { return KJac4(qx, qy, u256(1u64), false) }
+  val z1z1 = fe4Sqr(p.z)                        // 1S
+  val u2 = fe4Mul(qx, z1z1)                     // 1M
+  val s2 = fe4Mul(qy, fe4Mul(p.z, z1z1))        // 3M
+  val h = fe4Sub(u2, p.x)
+  val r0 = fe4Sub(s2, p.y)
+  if (fe4IsZero(h)) {
+    if (fe4IsZero(r0)) { return jac4Dbl(p) }
+    return KJac4(z256(), u256(1u64), z256(), true)
+  }
+  val hh = fe4Sqr(h)                            // 2S
+  val i4 = fe4Dbl(fe4Dbl(hh))                   // 4*H^2
+  val j = fe4Mul(h, i4)                         // 4M: 4*H^3
+  val r = fe4Dbl(r0)                            // 2*(S2 - Y1)
+  val v = fe4Mul(p.x, i4)                       // 5M: 4*X1*H^2
+  val x3 = fe4Sub(fe4Sub(fe4Sqr(r), j), fe4Dbl(v)) // 3S
+  val y3 = fe4Sub(fe4Mul(r, fe4Sub(v, x3)), fe4Dbl(fe4Mul(p.y, j))) // 7M
+  val z3 = fe4Sub(fe4Sub(fe4Sqr(fe4Add(p.z, h)), z1z1), hh) // 4S: 2*Z1*H
+  KJac4(x3, y3, z3, false)
+}
+
+// Scaled mixed addition (8M + 4S) where p is on E'(Zg) and (qx, qy0) is on E
+fun jac4AddScaled(p: KJac4, qx: U256, qy0: U256, neg: Bool, zg: U256, zg2: U256, zg3: U256): KJac4 {
+  val qy = if (neg) { fe4Neg(qy0) } else { qy0 }
+  if (p.inf) { return KJac4(fe4Mul(qx, zg2), fe4Mul(qy, zg3), u256(1u64), false) }
+  val zt = fe4Mul(p.z, zg)                      // 1M
+  val zt2 = fe4Sqr(zt)                          // 1S
+  val u2 = fe4Mul(qx, zt2)                      // 2M
+  val s2 = fe4Mul(qy, fe4Mul(zt, zt2))          // 4M
+  val h = fe4Sub(u2, p.x)
+  val r0 = fe4Sub(s2, p.y)
+  if (fe4IsZero(h)) {
+    if (fe4IsZero(r0)) { return jac4Dbl(p) }
+    return KJac4(z256(), u256(1u64), z256(), true)
+  }
+  val hh = fe4Sqr(h)                            // 2S
+  val i4 = fe4Dbl(fe4Dbl(hh))
+  val j = fe4Mul(h, i4)                         // 5M
+  val r = fe4Dbl(r0)
+  val v = fe4Mul(p.x, i4)                       // 6M
+  val x3 = fe4Sub(fe4Sub(fe4Sqr(r), j), fe4Dbl(v)) // 3S
+  val y3 = fe4Sub(fe4Mul(r, fe4Sub(v, x3)), fe4Dbl(fe4Mul(p.y, j))) // 8M
+  val z3 = fe4Dbl(fe4Mul(p.z, h))               // 9M (Wait: (p.z + h)^2 - p.z^2 - hh needs p.z^2! So 2*p.z*h = 1M is SAME as 1S+1S!)
+  KJac4(x3, y3, z3, false)
+}
+
+fun jac4AddStep(p: KJac4, dx: U256, dy: U256): (KJac4, U256) {
+  val z1z1 = fe4Sqr(p.z)
+  val u2 = fe4Mul(dx, z1z1)
+  val s2 = fe4Mul(dy, fe4Mul(p.z, z1z1))
+  val h = fe4Sub(u2, p.x)
+  val r = fe4Sub(s2, p.y)
+  val hh = fe4Sqr(h)
+  val hhh = fe4Mul(h, hh)
+  val v = fe4Mul(p.x, hh)
+  val x3 = fe4Sub(fe4Sub(fe4Sqr(r), hhh), fe4Dbl(v))
+  val y3 = fe4Sub(fe4Mul(r, fe4Sub(v, x3)), fe4Mul(p.y, hhh))
+  val z3 = fe4Mul(p.z, h)
+  (KJac4(x3, y3, z3, false), h)
+}
+
+fun secp4Mul2(u1: U256, u2: U256, rx: U256, ry: U256): (Bool, U256, U256) {
+  val (s1, sn1, s2, sn2) = sc4GlvSplit(u1)
+  val (t1, tn1, t2, tn2) = sc4GlvSplit(u2)
+  var ws1: Array<I16, 129> = [0i16; 129]
+  var ws2: Array<I16, 129> = [0i16; 129]
+  var wt1: Array<I16, 129> = [0i16; 129]
+  var wt2: Array<I16, 129> = [0i16; 129]
+  val n_s1 = wnaf128_4(s1, sn1, 9u32, ws1)
+  val n_s2 = wnaf128_4(s2, sn2, 9u32, ws2)
+  val n_t1 = wnaf128_4(t1, tn1, 5u32, wt1)
+  val n_t2 = wnaf128_4(t2, tn2, 5u32, wt2)
+  var bits = n_s1
+  if (n_s2 > bits) { bits = n_s2 }
+  if (n_t1 > bits) { bits = n_t1 }
+  if (n_t2 > bits) { bits = n_t2 }
+  if (bits == 0u64 || bits > 129u64) { return (false, z256(), z256()) }
+
+  // 2R from affine R
+  val r_a = fe4Sqr(rx); val r_b = fe4Sqr(ry); val r_c = fe4Sqr(r_b)
+  val r_d = fe4Dbl(fe4Sub(fe4Sub(fe4Sqr(fe4Add(rx, r_b)), r_a), r_c))
+  val r_e = fe4Add(fe4Dbl(r_a), r_a)
+  val d2x = fe4Sub(fe4Sqr(r_e), fe4Dbl(r_d))
+  val d2y = fe4Sub(fe4Mul(r_e, fe4Sub(r_d, d2x)), fe4Dbl(fe4Dbl(fe4Dbl(r_c))))
+  val z2 = fe4Dbl(ry)
+  val z2_2 = fe4Sqr(z2); val z2_3 = fe4Mul(z2, z2_2)
+  var rtx: Array<U256, 8> = [z256(); 8]
+  var rty: Array<U256, 8> = [z256(); 8]
+  var zr: Array<U256, 8> = [u256(1u64); 8]
+  val r0x = fe4Mul(rx, z2_2); val r0y = fe4Mul(ry, z2_3)
+  rtx[0] = r0x; rty[0] = r0y
+  val h1 = fe4Sub(d2x, r0x); val rr1 = fe4Sub(d2y, r0y)
+  val hh1 = fe4Sqr(h1); val hhh1 = fe4Mul(h1, hh1); val v1 = fe4Mul(r0x, hh1)
+  val x3_1 = fe4Sub(fe4Sub(fe4Sqr(rr1), hhh1), fe4Dbl(v1))
+  val y3_1 = fe4Sub(fe4Mul(rr1, fe4Sub(v1, x3_1)), fe4Mul(r0y, hhh1))
+  var cur = KJac4(x3_1, y3_1, h1, false)
+  rtx[1] = x3_1; rty[1] = y3_1; zr[1] = h1
+  for (i in 2u64 until 8u64) {
+    val (nxt, hi) = jac4AddStep(cur, d2x, d2y); cur = nxt
+    rtx[i] = cur.x; rty[i] = cur.y; zr[i] = hi
+  }
+  val zg = fe4Mul(z2, cur.z)
+  var zs = zr[7]
+  for (t in 0u64 until 7u64) {
+    val i = 6u64 -% t
+    val zs2 = fe4Sqr(zs); val zs3 = fe4Mul(zs, zs2)
+    rtx[i] = fe4Mul(rtx[i], zs2); rty[i] = fe4Mul(rty[i], zs3)
+    if (i > 0u64) { zs = fe4Mul(zs, zr[i]) }
+  }
+  val beta = U256(FE_BETA_0, FE_BETA_1, FE_BETA_2, FE_BETA_3)
+  var prtx: Array<U256, 8> = [z256(); 8]
+  for (i in 0u64 until 8u64) { prtx[i] = fe4Mul(rtx[i], beta) }
+  val zg2 = fe4Sqr(zg); val zg3 = fe4Mul(zg, zg2)
+
+  var acc = KJac4(z256(), u256(1u64), z256(), true)
+  for (step in 0u64 until bits) {
+    val i = bits - 1u64 - step
+    if (!acc.inf) { acc = jac4Dbl(acc) }
+    val d1 = ws1[i]
+    if (d1 != 0i16) {
+      val neg = d1 < 0i16
+      val mag = (if (neg) { 0i16 -% d1 } else { d1 }).truncU16().toU64() >> 1
+      acc = jac4AddScaled(acc, loadTbl4(SECP4_G_X, mag), loadTbl4(SECP4_G_Y, mag), neg, zg, zg2, zg3)
+    }
+    val d2 = ws2[i]
+    if (d2 != 0i16) {
+      val neg = d2 < 0i16
+      val mag = (if (neg) { 0i16 -% d2 } else { d2 }).truncU16().toU64() >> 1
+      acc = jac4AddScaled(acc, loadTbl4(SECP4_PHIG_X, mag), loadTbl4(SECP4_G_Y, mag), neg, zg, zg2, zg3)
+    }
+    val d3 = wt1[i]
+    if (d3 != 0i16) {
+      val neg = d3 < 0i16
+      val mag = ((if (neg) { 0i16 -% d3 } else { d3 }).truncU16().toU64() >> 1) & 7u64
+      acc = jac4AddMixed(acc, rtx[mag], rty[mag], neg)
+    }
+    val d4 = wt2[i]
+    if (d4 != 0i16) {
+      val neg = d4 < 0i16
+      val mag = ((if (neg) { 0i16 -% d4 } else { d4 }).truncU16().toU64() >> 1) & 7u64
+      acc = jac4AddMixed(acc, prtx[mag], rty[mag], neg)
+    }
+  }
+  if (acc.inf) { return (false, z256(), z256()) }
+  val zTrue = fe4Mul(acc.z, zg)
+  if (fe4IsZero(zTrue)) { return (false, z256(), z256()) }
+  val zi = secp4InvMod(fe4Norm(zTrue), P62_0, P62_1, P62_2, P62_3, P62_4, P_INV62)
+  val zi2 = fe4Sqr(zi); val zi3 = fe4Mul(zi, zi2)
+  (true, fe4Norm(fe4Mul(acc.x, zi2)), fe4Norm(fe4Mul(acc.y, zi3)))
+}
+
+inline fun be32ToU256_4(b: &Array<U8, 32>): U256 =
+  U256(b.loadBe64(24u64), b.loadBe64(16u64), b.loadBe64(8u64), b.loadBe64(0u64))
+
+// Dedicated ecrecover: returns (ok, addr) for hash h, y-parity odd, (r, s), and optional EIP-2 lowS
+fun secp256k1RecoverAddr(h: &Array<U8, 32>, odd: Bool, r: &Array<U8, 32>, s: &Array<U8, 32>,
+                         lowS: Bool): (Bool, U256) {
+  val rw = be32ToU256_4(r)
+  val sw = be32ToU256_4(s)
+  if (isZero(rw) || sc4GeN(rw) || isZero(sw) || sc4GeN(sw)) { return (false, z256()) }
+  if (lowS) {
+    val halfN = U256(SC_HALF0, SC_HALF1, SC_HALF2, SC_HALF3)
+    if (lt256(halfN, sw)) { return (false, z256()) }
+  }
+  val rhs = fe4Add(fe4Mul(fe4Sqr(rw), rw), u256(7u64))
+  val (sok, ry0) = fe4Sqrt(rhs)
+  if (!sok || fe4IsZero(ry0)) { return (false, z256()) }
+  val yOdd = (ry0.w0 & 1u64) != 0u64
+  val ry = if (yOdd == odd) { ry0 } else { fe4Neg(ry0) }
+  val ew = sc4Reduce1(be32ToU256_4(h))
+  val ri = secp4InvMod(rw, N62_0, N62_1, N62_2, N62_3, N62_4, N_INV62)
+  val u1 = sc4Mul(sc4Neg(ew), ri)
+  val u2 = sc4Mul(sw, ri)
+  val (qok, qx, qy) = secp4Mul2(u1, u2, rw, ry)
+  if (!qok) { return (false, z256()) }
+  var st: Array<U64, 25> = [0u64; 25]
+  st[0] = byteSwap(qx.w3); st[1] = byteSwap(qx.w2); st[2] = byteSwap(qx.w1); st[3] = byteSwap(qx.w0)
+  st[4] = byteSwap(qy.w3); st[5] = byteSwap(qy.w2); st[6] = byteSwap(qy.w1); st[7] = byteSwap(qy.w0)
+  st[8] = 0x01u64; st[16] = 0x8000_0000_0000_0000u64
+  keccakP1600(st)
+  val digest = U256(byteSwap(st[3]), byteSwap(st[2]), byteSwap(st[1]), byteSwap(st[0]))
+  (true, U256(digest.w0, digest.w1, digest.w2 & 0xFFFF_FFFFu64, 0u64))
+}

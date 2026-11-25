@@ -123,6 +123,17 @@ fun rlpPutString(out: &mut Slice<U8>, o: U64, src: &Slice<U8>, s: U64, n: U64): 
     out[o] = src[s]
     return o + 1u64
   }
+  if (n < 56u64) {
+    if (o > out.len || out.len - o < 1u64 +% n) { return T_FULL }
+    out[o] = (0x80u64 +% n).truncU8()
+    val p = o + 1u64
+    if (n <= 8u64) {
+      for (i in 0u64 until n) { out[p + i] = src[s + i] }
+    } else {
+      out.sub(p, n).copyFrom(src.sub(s, n))
+    }
+    return p + n
+  }
   val p = rlpPutHeader(out, o, n, 0x80u64)
   if (p == T_FULL || p > out.len || out.len - p < n) { return T_FULL }
   out.sub(p, n).copyFrom(src.sub(s, n))

@@ -1,6 +1,7 @@
 // clever-evm's side of the RLP / trie differential test and benchmark (the formats of
 // ref/trie): `trie rlp`, `trie mpt` read lines on stdin; `trie mptbench N ITERS` times the
 // root of N pairs keccak256(be64(i)) -> rlp(i + 1), sorted by key.
+#define _POSIX_C_SOURCE 200809L
 #include "clever_evm.h"
 #include <stdio.h>
 #include <stdlib.h>

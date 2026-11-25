@@ -3,6 +3,7 @@
 // `class gas_used output logs | post` line out, post being the nonempty accounts sorted by
 // address as `addr:balance:nonce:codehash:k=v.k=v`. `unsupported` when the engine reports
 // ST_UNSUPPORTED (a precompile other than identity), `host N` / `invalid N` otherwise.
+#define _POSIX_C_SOURCE 200809L
 #include "clever_evm.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +11,7 @@
 #include <time.h>
 
 enum {
-  AT_W = 8 + 16 * 1024, ST_W = 8 + 16 * 8192, TT_W = 8 + 16 * 1024, CT_W = 8 + 8 * 4096,
+  AT_W = 8 + 16 * 8192, ST_W = 8 + 16 * 8192, TT_W = 8 + 16 * 8192, CT_W = 8 + 8 * 4096,
   CA_B = 1 << 22, JA_W = 1 << 17, JR_W = 1 << 22, FS_W = 48 * 1030, SS_W = 1 << 22,
   MEM_B = 1 << 26, INB_B = 1 << 24, RD_B = 1 << 24, LOG_W = 24 * (1 << 16), LD_B = 1 << 22
 };

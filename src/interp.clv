@@ -93,7 +93,7 @@ inline fun sset(stk: &mut Array<U64, 4096>, i: U64, v: U256) {
 
 // ---- environment ----
 
-fun envWord(env: &Slice<U64>, i: U64): U256 {
+inline fun envWord(env: &Slice<U64>, i: U64): U256 {
   val b = i << 2u32
   if (b > env.len || env.len - b < 4u64) { return z256() }
   U256(env[b], env[b + 1u64], env[b + 2u64], env[b + 3u64])
@@ -124,12 +124,12 @@ fun memGrow(mem: &mut Slice<U8>, msize: U64, ns: U64): Bool {
   true
 }
 
-fun memLoad(mem: &Slice<U8>, o: U64): U256 {
+inline fun memLoad(mem: &Slice<U8>, o: U64): U256 {
   if (o > mem.len || mem.len - o < 32u64) { return z256() }
   U256(mem.loadBe64(o + 24u64), mem.loadBe64(o + 16u64), mem.loadBe64(o + 8u64), mem.loadBe64(o))
 }
 
-fun memStore(mem: &mut Slice<U8>, o: U64, v: U256) {
+inline fun memStore(mem: &mut Slice<U8>, o: U64, v: U256) {
   if (o > mem.len || mem.len - o < 32u64) { return }
   mem.storeBe64(o, v.w3)
   mem.storeBe64(o + 8u64, v.w2)
@@ -212,7 +212,7 @@ fun evmAnalyze(code: &Slice<U8>, cpad: &mut Slice<U8>, jd: &mut Slice<U64>): U64
   n
 }
 
-fun isJumpdest(jd: &Slice<U64>, codeLen: U64, d: U256): Bool {
+inline fun isJumpdest(jd: &Slice<U64>, codeLen: U64, d: U256): Bool {
   if (!fits64(d) || d.w0 >= codeLen) { return false }
   val w = d.w0 >> 6
   if (w >= jd.len) { return false }
@@ -220,7 +220,7 @@ fun isJumpdest(jd: &Slice<U64>, codeLen: U64, d: U256): Bool {
 }
 
 // PUSHn's immediate: the n bytes after pc, big-endian (cpad is padded with zeros)
-fun pushValue(cpad: &Slice<U8>, p: U64, n: U64): U256 {
+inline fun pushValue(cpad: &Slice<U8>, p: U64, n: U64): U256 {
   if (p > cpad.len || cpad.len - p < 32u64) { return z256() }
   val a = cpad.loadBe64(p)
   if (n <= 8u64) {
@@ -525,6 +525,9 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
   }
   val codeLen = cpad.len - 33u64
   var cs: Array<U64, 16> = [0u64; 16]
+  cs[4] = res[R_REFUND]
+  cs[7] = res[R_LOGS]
+  cs[8] = res[R_LOGBYTES]
   cs[11] = res[R_SELF]
   cs[12] = res[R_RDLEN]
   cs[13] = res[R_STATIC]
@@ -534,11 +537,6 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
   val gas0 = res[R_GAS]
   var gas = gas0
   var msize = res[R_MSIZE]
-  var refund = res[R_REFUND].truncI64()
-  var retOff = 0u64
-  var retLen = 0u64
-  var nlogs = res[R_LOGS]
-  var lbytes = res[R_LOGBYTES]
   var status = ST_STOP
   val iters = if (gas0 == 0xFFFF_FFFF_FFFF_FFFFu64) { gas0 } else { gas0 +% 1u64 }
   for (it in 0u64 until iters) {
@@ -558,31 +556,69 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
     val top = sp -% 1u64
     var npc = pc +% 1u64
     when (op) {
-      OP_PUSH1, OP_PUSH2, OP_PUSH3, OP_PUSH4, OP_PUSH5, OP_PUSH6, OP_PUSH7, OP_PUSH8, OP_PUSH9, OP_PUSH10, OP_PUSH11, OP_PUSH12, OP_PUSH13, OP_PUSH14, OP_PUSH15, OP_PUSH16, OP_PUSH17, OP_PUSH18, OP_PUSH19, OP_PUSH20, OP_PUSH21, OP_PUSH22, OP_PUSH23, OP_PUSH24, OP_PUSH25, OP_PUSH26, OP_PUSH27, OP_PUSH28, OP_PUSH29, OP_PUSH30, OP_PUSH31, OP_PUSH32 -> {
+      OP_PUSH0 -> { sset(stk, sp, z256()); sp = sp +% 1u64 }
+      OP_PUSH1 -> {
+        sset(stk, sp, u256(cpad[pc + 1u64].toU64()))
+        sp = sp +% 1u64
+        npc = pc +% 2u64
+      }
+      OP_PUSH2 -> {
+        sset(stk, sp, u256((cpad[pc + 1u64].toU64() << 8) | cpad[pc + 2u64].toU64()))
+        sp = sp +% 1u64
+        npc = pc +% 3u64
+      }
+      OP_PUSH32 -> {
+        val p = pc + 1u64
+        sset(stk, sp, U256(cpad.loadBe64(p + 24u64), cpad.loadBe64(p + 16u64), cpad.loadBe64(p + 8u64), cpad.loadBe64(p)))
+        sp = sp +% 1u64
+        npc = pc +% 33u64
+      }
+      OP_PUSH3, OP_PUSH4, OP_PUSH5, OP_PUSH6, OP_PUSH7, OP_PUSH8, OP_PUSH9, OP_PUSH10, OP_PUSH11, OP_PUSH12, OP_PUSH13, OP_PUSH14, OP_PUSH15, OP_PUSH16, OP_PUSH17, OP_PUSH18, OP_PUSH19, OP_PUSH20, OP_PUSH21, OP_PUSH22, OP_PUSH23, OP_PUSH24, OP_PUSH25, OP_PUSH26, OP_PUSH27, OP_PUSH28, OP_PUSH29, OP_PUSH30, OP_PUSH31 -> {
         val n = (op -% 0x5Fu32).toU64()
         sset(stk, sp, pushValue(cpad, pc +% 1u64, n))
         sp = sp +% 1u64
         npc = pc +% 1u64 +% n
       }
-      OP_PUSH0 -> { sset(stk, sp, z256()); sp = sp +% 1u64 }
-      OP_DUP1, OP_DUP2, OP_DUP3, OP_DUP4, OP_DUP5, OP_DUP6, OP_DUP7, OP_DUP8, OP_DUP9, OP_DUP10, OP_DUP11, OP_DUP12, OP_DUP13, OP_DUP14, OP_DUP15, OP_DUP16 -> {
+      OP_DUP1 -> { sset(stk, sp, sget(stk, top)); sp = sp +% 1u64 }
+      OP_DUP2 -> { sset(stk, sp, sget(stk, top -% 1u64)); sp = sp +% 1u64 }
+      OP_DUP3, OP_DUP4, OP_DUP5, OP_DUP6, OP_DUP7, OP_DUP8, OP_DUP9, OP_DUP10, OP_DUP11, OP_DUP12, OP_DUP13, OP_DUP14, OP_DUP15, OP_DUP16 -> {
         sset(stk, sp, sget(stk, sp -% (op -% 0x7Fu32).toU64()))
         sp = sp +% 1u64
       }
-      OP_SWAP1, OP_SWAP2, OP_SWAP3, OP_SWAP4, OP_SWAP5, OP_SWAP6, OP_SWAP7, OP_SWAP8, OP_SWAP9, OP_SWAP10, OP_SWAP11, OP_SWAP12, OP_SWAP13, OP_SWAP14, OP_SWAP15, OP_SWAP16 -> {
+      OP_SWAP1 -> {
+        val a = sget(stk, top)
+        val i = top -% 1u64
+        sset(stk, top, sget(stk, i))
+        sset(stk, i, a)
+      }
+      OP_SWAP2, OP_SWAP3, OP_SWAP4, OP_SWAP5, OP_SWAP6, OP_SWAP7, OP_SWAP8, OP_SWAP9, OP_SWAP10, OP_SWAP11, OP_SWAP12, OP_SWAP13, OP_SWAP14, OP_SWAP15, OP_SWAP16 -> {
         val n = (op -% 0x8Fu32).toU64()
         val a = sget(stk, top)
         sset(stk, top, sget(stk, top -% n))
         sset(stk, top -% n, a)
       }
-      OP_LOG0, OP_LOG1, OP_LOG2, OP_LOG3, OP_LOG4 -> {
-        cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize; cs[4] = refund.truncU64()
-        cs[5] = retOff; cs[6] = retLen; cs[7] = nlogs; cs[8] = lbytes
-        coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr)
-        sp = cs[1]; gas = cs[2]; msize = cs[3]; refund = cs[4].truncI64()
-        retOff = cs[5]; retLen = cs[6]; nlogs = cs[7]; lbytes = cs[8]
-        npc = cs[0]
-        if (cs[9] != 0u64) { status = cs[10]; break }
+      OP_KECCAK256 -> {
+        val off = sget(stk, top)
+        val len = sget(stk, top -% 1u64)
+        if (isZero(len)) {
+          sset(stk, top -% 1u64, U256(0x7bfad8045d85a470u64, 0xe500b653ca82273bu64, 0x927e7db2dcc703c0u64, 0xc5d2460186f7233cu64))
+          sp = top
+        } else {
+          if (!fits64(len) || len.w0 > MAX_MEM) { status = ST_OOG; break }
+          val dg = words(len.w0) *% 6u64
+          if (gas < dg) { status = ST_OOG; break }
+          gas = gas -% dg
+          if (fits64(off) && off.w0 <= msize && msize - off.w0 >= len.w0) {
+            sset(stk, top -% 1u64, keccak256Of(mem, off.w0, len.w0))
+          } else {
+            val (ms, g2, m2) = memExpand(mem, msize, gas, off, len)
+            if (ms != 0u64) { status = ms; break }
+            gas = g2
+            msize = m2
+            sset(stk, top -% 1u64, keccak256Of(mem, off.w0, len.w0))
+          }
+          sp = top
+        }
       }
       OP_STOP -> { status = ST_STOP; break }
       OP_ADD -> { sset(stk, top -% 1u64, add256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
@@ -590,7 +626,17 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
       OP_SUB -> { sset(stk, top -% 1u64, sub256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
       OP_DIV -> { sset(stk, top -% 1u64, div256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
       OP_SDIV -> { sset(stk, top -% 1u64, sdiv256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_MOD -> { sset(stk, top -% 1u64, mod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_MOD -> {
+        val a = sget(stk, top)
+        val b = sget(stk, top -% 1u64)
+        // Fast inline path for b >= 2^255 (e.g. secp256k1 p in arith256)
+        if (b.w3 >= 0x8000_0000_0000_0000u64) {
+          sset(stk, top -% 1u64, if (lt256(a, b)) { a } else { sub256(a, b) })
+        } else {
+          sset(stk, top -% 1u64, mod256(a, b))
+        }
+        sp = top
+      }
       OP_SMOD -> { sset(stk, top -% 1u64, smod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
       OP_ADDMOD -> {
         sset(stk, top -% 2u64, addmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
@@ -674,11 +720,9 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
       OP_GAS -> { sset(stk, sp, u256(gas)); sp = sp +% 1u64 }
       OP_JUMPDEST -> { }
       else -> {
-        cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize; cs[4] = refund.truncU64()
-        cs[5] = retOff; cs[6] = retLen; cs[7] = nlogs; cs[8] = lbytes
+        cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize
         coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr)
-        sp = cs[1]; gas = cs[2]; msize = cs[3]; refund = cs[4].truncI64()
-        retOff = cs[5]; retLen = cs[6]; nlogs = cs[7]; lbytes = cs[8]
+        sp = cs[1]; gas = cs[2]; msize = cs[3]
         npc = cs[0]
         if (cs[9] != 0u64) { status = cs[10]; break }
       }
@@ -688,11 +732,11 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
   if (status >= ST_OOG && status < ST_HOST_WS) { gas = 0u64 }
   res[R_STATUS] = status
   res[R_GAS] = gas
-  res[R_REFUND] = refund.truncU64()
-  res[R_RETOFF] = retOff
-  res[R_RETLEN] = retLen
-  res[R_LOGS] = nlogs
-  res[R_LOGBYTES] = lbytes
+  res[R_REFUND] = cs[4]
+  res[R_RETOFF] = cs[5]
+  res[R_RETLEN] = cs[6]
+  res[R_LOGS] = cs[7]
+  res[R_LOGBYTES] = cs[8]
   res[R_PC] = pc
   res[R_SP] = sp
   res[R_MSIZE] = msize

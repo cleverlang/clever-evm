@@ -79,18 +79,31 @@ fun putBe32(b: &mut Slice<U8>, o: U64, v: U256): Bool {
   true
 }
 
-// keccak256 of the 32 big-endian bytes of v
+// keccak256 of the 32 big-endian bytes of v (direct 4 lanes into keccakP1600)
 fun hashWord(v: U256): U256 {
-  var b: Array<U8, 32> = [0u8; 32]
-  putBe32(b, 0u64, v)
-  keccak256Of(b, 0u64, 32u64)
+  var s: Array<U64, 25> = [0u64; 25]
+  s[0] = byteSwap(v.w3)
+  s[1] = byteSwap(v.w2)
+  s[2] = byteSwap(v.w1)
+  s[3] = byteSwap(v.w0)
+  s[4] = 0x01u64
+  s[16] = 0x8000_0000_0000_0000u64
+  keccakP1600(s)
+  U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
 }
 
-// keccak256 of the 20 bytes of address a
+// keccak256 of the 20 bytes of address a (direct 3 lanes into keccakP1600)
 fun hashAddr(a: U256): U256 {
-  var b: Array<U8, 32> = [0u8; 32]
-  putBe32(b, 0u64, a)
-  keccak256Of(b, 12u64, 20u64)
+  var s: Array<U64, 25> = [0u64; 25]
+  val b0 = byteSwap(a.w2) >> 32
+  val b1 = byteSwap(a.w1)
+  val b2 = byteSwap(a.w0)
+  s[0] = b0 | (b1 << 32)
+  s[1] = (b1 >> 32) | (b2 << 32)
+  s[2] = (b2 >> 32) | 0x0000_0001_0000_0000u64
+  s[16] = 0x8000_0000_0000_0000u64
+  keccakP1600(s)
+  U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
 }
 
 // the state root, or (status, 0)

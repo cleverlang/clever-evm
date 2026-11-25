@@ -7,18 +7,99 @@ package evm
 
 const KECCAK_RATE: U64 = 136u64
 
-// XOR the 17 little-endian lanes at src[off .. off + 136) into s (the caller guarantees
-// off + 136 <= src.len; a shorter slice reads zeros)
+// XOR the 17 little-endian lanes at src[off .. off + 136) into s (caller guarantees in-bounds)
 inline fun kAbsorbBlock(s: &mut Array<U64, 25>, src: &Slice<U8>, off: U64) {
   if (off > src.len || src.len - off < KECCAK_RATE) { return }
-  for (i in 0u64 until 17u64) { s[i] = s[i] ^ src.loadLe64(off + (i << 3)) }
+  s[0] = s[0] ^ src.loadLe64(off)
+  s[1] = s[1] ^ src.loadLe64(off + 8u64)
+  s[2] = s[2] ^ src.loadLe64(off + 16u64)
+  s[3] = s[3] ^ src.loadLe64(off + 24u64)
+  s[4] = s[4] ^ src.loadLe64(off + 32u64)
+  s[5] = s[5] ^ src.loadLe64(off + 40u64)
+  s[6] = s[6] ^ src.loadLe64(off + 48u64)
+  s[7] = s[7] ^ src.loadLe64(off + 56u64)
+  s[8] = s[8] ^ src.loadLe64(off + 64u64)
+  s[9] = s[9] ^ src.loadLe64(off + 72u64)
+  s[10] = s[10] ^ src.loadLe64(off + 80u64)
+  s[11] = s[11] ^ src.loadLe64(off + 88u64)
+  s[12] = s[12] ^ src.loadLe64(off + 96u64)
+  s[13] = s[13] ^ src.loadLe64(off + 104u64)
+  s[14] = s[14] ^ src.loadLe64(off + 112u64)
+  s[15] = s[15] ^ src.loadLe64(off + 120u64)
+  s[16] = s[16] ^ src.loadLe64(off + 128u64)
+}
+
+// Fast XOR of a partial final block src[pos .. pos + left) (left < 136, guaranteed in-bounds)
+// plus Keccak padding (0x01 at left, 0x80 at byte 135) directly into s, no 136-byte temp buffer.
+inline fun kAbsorbFinalInBounds(s: &mut Array<U64, 25>, src: &Slice<U8>, pos: U64, left: U64) {
+  val w = left >> 3
+  val w8 = w << 3
+  if (w < 17u64 && left < KECCAK_RATE && w8 <= left && pos <= src.len && src.len - pos >= left) {
+    for (i in 0u64 until w) {
+      s[i] = s[i] ^ src.loadLe64(pos + (i << 3))
+    }
+    val rem = left - w8
+    val base = pos + w8
+    if (rem < 8u64 && base <= src.len && src.len - base >= rem) {
+      var tail = 0x01u64 << (rem << 3)
+      for (j in 0u64 until rem) {
+        tail = tail | (src[base + j].toU64() << (j << 3))
+      }
+      s[w] = s[w] ^ tail
+      s[16] = s[16] ^ 0x8000_0000_0000_0000u64
+    }
+  }
 }
 
 // Keccak-256 of src[off .. off + len); bytes beyond src.len read as zero
 fun keccak256Of(src: &Slice<U8>, off: U64, len: U64): U256 {
   var s: Array<U64, 25> = [0u64; 25]
+  // Ultra-fast single-block paths (no division by 136, no 136B scratch array)
+  if (len < KECCAK_RATE && off <= src.len && src.len - off >= len) {
+    if (len == 64u64) {
+      s[0] = src.loadLe64(off)
+      s[1] = src.loadLe64(off + 8u64)
+      s[2] = src.loadLe64(off + 16u64)
+      s[3] = src.loadLe64(off + 24u64)
+      s[4] = src.loadLe64(off + 32u64)
+      s[5] = src.loadLe64(off + 40u64)
+      s[6] = src.loadLe64(off + 48u64)
+      s[7] = src.loadLe64(off + 56u64)
+      s[8] = 0x01u64
+      s[16] = 0x8000_0000_0000_0000u64
+      keccakP1600(s)
+      return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+    }
+    if (len == 32u64) {
+      s[0] = src.loadLe64(off)
+      s[1] = src.loadLe64(off + 8u64)
+      s[2] = src.loadLe64(off + 16u64)
+      s[3] = src.loadLe64(off + 24u64)
+      s[4] = 0x01u64
+      s[16] = 0x8000_0000_0000_0000u64
+      keccakP1600(s)
+      return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+    }
+    kAbsorbFinalInBounds(s, src, off, len)
+    keccakP1600(s)
+    return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+  }
   var pos = off
   var left = len
+  // Fast in-bounds multi-block loop (avoids 64-bit hardware division by 136)
+  if (off <= src.len && src.len - off >= len) {
+    for (k in 0u64 until len) {
+      if (left < KECCAK_RATE) { break }
+      kAbsorbBlock(s, src, pos)
+      keccakP1600(s)
+      pos = pos +% KECCAK_RATE
+      left = left -% KECCAK_RATE
+    }
+    kAbsorbFinalInBounds(s, src, pos, left)
+    keccakP1600(s)
+    return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+  }
+  // General fallback when src[off .. off + len) extends beyond src.len (zero-padded)
   val full = len / KECCAK_RATE
   for (k in 0u64 until full) {
     if (pos <= src.len && src.len - pos >= KECCAK_RATE) {
