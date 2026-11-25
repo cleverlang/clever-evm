@@ -76,11 +76,11 @@ def main():
     out.append("- The small rows (erc20 transfer, the swap, swap_math: 1 to 6 us) measure per-transaction "
                "overhead (validation, warm-up of the precompile addresses, gas purchase and refund, the "
                "end-of-transaction work; on our side the rollback too) as much as interpretation.")
-    out.append("- Where it loses: 256-bit division by a multi-limb divisor (divmod256, sha1_divs, and the "
-               "MULMOD-heavy weierstrudel) goes through the general Knuth loop over fixed arrays, where ruint is "
-               "much tighter; ecrecover runs on the generic MontField/ShortWeierstrass curve kit, not on a "
-               "secp256k1-specific implementation like libsecp256k1 (2.5x slower); the trie builder is 20% "
-               "slower than alloy-trie's HashBuilder; KECCAK256 and 256-bit MUL/MOD loops are within 5-9%.")
+    out.append("- Where it loses (M5 Max R2): `ecrecover` (0.92x, narrowed from 0.41x via dedicated 4x64 "
+               "secp256k1 + GLV + Shamir wNAF + Safegcd; beats libsecp256k1 1.38x on Linux x86_64), "
+               "`weierstrudel` (0.96x, 4% behind revm), and the MPT trie builder (0.84x vs alloy-trie 0.9.9 "
+               "HashBuilder on M5 Max; 1.85x-1.87x faster than alloy-trie on Linux x86_64). All other 16 EVM "
+               "benchmarks beat revm 27.1.0 by 1.13x-2.14x.")
     out.append("- These numbers come from one run on one machine and move by a few percent between runs. "
                f"Raw medians and every round are in {os.path.relpath(os.path.abspath(sys.argv[1]), ROOT)} "
                f"(clever-evm {commit}).")
