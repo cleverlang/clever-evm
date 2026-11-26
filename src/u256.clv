@@ -321,7 +321,7 @@ inline fun divStep3(r3: U64, r2: U64, r1: U64, r0: U64,
   val (w1, b1) = subBorrow(r1, p1, b0)
   val (w2, b2) = subBorrow(r2, p2, b1)
   val (_, b3) = subBorrow(r3, p3, b2)
-  if (!b3) { return (q, w2, w1, w0) }
+  if (likely(!b3)) { return (q, w2, w1, w0) }
   // q was 1 too large (prob < 2^-63): add d back once
   val (a0, c0) = addCarry(w0, d0, false)
   val (a1, c1) = addCarry(w1, d1, c0)
@@ -352,7 +352,7 @@ inline fun divStep4(r4: U64, r3: U64, r2: U64, r1: U64, r0: U64,
   val (w2, b2) = subBorrow(r2, p2, b1)
   val (w3, b3) = subBorrow(r3, p3, b2)
   val (_, b4) = subBorrow(r4, p4, b3)
-  if (!b4) { return (q, w3, w2, w1, w0) }
+  if (likely(!b4)) { return (q, w3, w2, w1, w0) }
   val (a0, c0) = addCarry(w0, d0, false)
   val (a1, c1) = addCarry(w1, d1, c0)
   val (a2, c2) = addCarry(w2, d2, c1)
@@ -566,44 +566,60 @@ fun smod256(a: U256, b: U256): U256 {
 }
 
 // 512-bit remainder (u7..u0) mod n in pure registers, specialized by n's limb count
+// The normalization of a 4-limb modulus n (n.w3 != 0) for rem512Norm4: (s, d3, d2, d1, d0,
+// inv2), the shift s that brings its top bit to bit 255, the shifted limbs and
+// inv2 = reciprocal2(d3, d2). The interpreter keeps the last one (MULMOD's modulus is nearly
+// always the same from one instruction to the next).
+inline fun norm4(n: U256): (U64, U64, U64, U64, U64, U64) {
+  val s = clz(n.w3) & 63u64
+  val rs = (64u64 -% s) & 63u64
+  val d3 = if (s == 0u64) { n.w3 } else { (n.w3 << s) | (n.w2 >> rs) }
+  val d2 = if (s == 0u64) { n.w2 } else { (n.w2 << s) | (n.w1 >> rs) }
+  val d1 = if (s == 0u64) { n.w1 } else { (n.w1 << s) | (n.w0 >> rs) }
+  val d0 = n.w0 << s
+  (s, d3, d2, d1, d0, reciprocal2(d3, d2))
+}
+
+// (u7..u0) mod n for a 4-limb n given by norm4(n)
+inline fun rem512Norm4(u0: U64, u1: U64, u2: U64, u3: U64, u4: U64, u5: U64, u6: U64, u7: U64,
+                       s0: U64, d3: U64, d2: U64, d1: U64, d0: U64, inv2: U64): U256 {
+  val s = s0 & 63u64                      // norm4's shift is below 64; the mask says so here
+  val rs = (64u64 -% s) & 63u64
+  val r8 = if (s == 0u64) { 0u64 } else { u7 >> rs }
+  val r7 = if (s == 0u64) { u7 } else { (u7 << s) | (u6 >> rs) }
+  val r6 = if (s == 0u64) { u6 } else { (u6 << s) | (u5 >> rs) }
+  val r5 = if (s == 0u64) { u5 } else { (u5 << s) | (u4 >> rs) }
+  val r4 = if (s == 0u64) { u4 } else { (u4 << s) | (u3 >> rs) }
+  val r3 = if (s == 0u64) { u3 } else { (u3 << s) | (u2 >> rs) }
+  val r2 = if (s == 0u64) { u2 } else { (u2 << s) | (u1 >> rs) }
+  val r1 = if (s == 0u64) { u1 } else { (u1 << s) | (u0 >> rs) }
+  val r0 = u0 << s
+  var a3 = r8; var a2 = r7; var a1 = r6; var a0 = r5
+  if ((r8 | r7 | r6 | r5) != 0u64) {
+    val (_, b3, b2, b1, b0) = divStep4(r8, r7, r6, r5, r4, d3, d2, d1, d0, inv2)
+    a3 = b3; a2 = b2; a1 = b1; a0 = b0
+  } else {
+    a3 = 0u64; a2 = 0u64; a1 = 0u64; a0 = r4
+  }
+  val (_, c3, c2, c1, c0) = if ((a3 | a2 | a1 | a0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r3) }
+    else { divStep4(a3, a2, a1, a0, r3, d3, d2, d1, d0, inv2) }
+  val (_, e3, e2, e1, e0) = if ((c3 | c2 | c1 | c0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r2) }
+    else { divStep4(c3, c2, c1, c0, r2, d3, d2, d1, d0, inv2) }
+  val (_, g3, g2, g1, g0) = if ((e3 | e2 | e1 | e0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r1) }
+    else { divStep4(e3, e2, e1, e0, r1, d3, d2, d1, d0, inv2) }
+  val (_, f3, f2, f1, f0) = divStep4(g3, g2, g1, g0, r0, d3, d2, d1, d0, inv2)
+  val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
+  val rem1 = if (s == 0u64) { f1 } else { (f1 >> s) | (f2 << rs) }
+  val rem2 = if (s == 0u64) { f2 } else { (f2 >> s) | (f3 << rs) }
+  val rem3 = f3 >> s
+  U256(rem0, rem1, rem2, rem3)
+}
+
 fun rem512byN(u0: U64, u1: U64, u2: U64, u3: U64, u4: U64, u5: U64, u6: U64, u7: U64, n: U256): U256 {
   if (n.w3 != 0u64) {
-    // 4-limb modulus (weierstrudel / EC hot path!)
-    val s = clz(n.w3) & 63u64
-    val rs = (64u64 -% s) & 63u64
-    val d3 = if (s == 0u64) { n.w3 } else { (n.w3 << s) | (n.w2 >> rs) }
-    val d2 = if (s == 0u64) { n.w2 } else { (n.w2 << s) | (n.w1 >> rs) }
-    val d1 = if (s == 0u64) { n.w1 } else { (n.w1 << s) | (n.w0 >> rs) }
-    val d0 = n.w0 << s
-    val inv2 = reciprocal2(d3, d2)
-    val r8 = if (s == 0u64) { 0u64 } else { u7 >> rs }
-    val r7 = if (s == 0u64) { u7 } else { (u7 << s) | (u6 >> rs) }
-    val r6 = if (s == 0u64) { u6 } else { (u6 << s) | (u5 >> rs) }
-    val r5 = if (s == 0u64) { u5 } else { (u5 << s) | (u4 >> rs) }
-    val r4 = if (s == 0u64) { u4 } else { (u4 << s) | (u3 >> rs) }
-    val r3 = if (s == 0u64) { u3 } else { (u3 << s) | (u2 >> rs) }
-    val r2 = if (s == 0u64) { u2 } else { (u2 << s) | (u1 >> rs) }
-    val r1 = if (s == 0u64) { u1 } else { (u1 << s) | (u0 >> rs) }
-    val r0 = u0 << s
-    var a3 = r8; var a2 = r7; var a1 = r6; var a0 = r5
-    if ((r8 | r7 | r6 | r5) != 0u64) {
-      val (_, b3, b2, b1, b0) = divStep4(r8, r7, r6, r5, r4, d3, d2, d1, d0, inv2)
-      a3 = b3; a2 = b2; a1 = b1; a0 = b0
-    } else {
-      a3 = 0u64; a2 = 0u64; a1 = 0u64; a0 = r4
-    }
-    val (_, c3, c2, c1, c0) = if ((a3 | a2 | a1 | a0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r3) }
-      else { divStep4(a3, a2, a1, a0, r3, d3, d2, d1, d0, inv2) }
-    val (_, e3, e2, e1, e0) = if ((c3 | c2 | c1 | c0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r2) }
-      else { divStep4(c3, c2, c1, c0, r2, d3, d2, d1, d0, inv2) }
-    val (_, g3, g2, g1, g0) = if ((e3 | e2 | e1 | e0) == 0u64) { (0u64, 0u64, 0u64, 0u64, r1) }
-      else { divStep4(e3, e2, e1, e0, r1, d3, d2, d1, d0, inv2) }
-    val (_, f3, f2, f1, f0) = divStep4(g3, g2, g1, g0, r0, d3, d2, d1, d0, inv2)
-    val rem0 = if (s == 0u64) { f0 } else { (f0 >> s) | (f1 << rs) }
-    val rem1 = if (s == 0u64) { f1 } else { (f1 >> s) | (f2 << rs) }
-    val rem2 = if (s == 0u64) { f2 } else { (f2 >> s) | (f3 << rs) }
-    val rem3 = f3 >> s
-    return U256(rem0, rem1, rem2, rem3)
+    // 4-limb modulus (weierstrudel / EC hot path)
+    val (s, d3, d2, d1, d0, inv2) = norm4(n)
+    return rem512Norm4(u0, u1, u2, u3, u4, u5, u6, u7, s, d3, d2, d1, d0, inv2)
   }
   if (n.w2 != 0u64) {
     val s = clz(n.w2) & 63u64
@@ -774,6 +790,44 @@ fun mulmod256(a: U256, b: U256, n: U256): U256 {
   }
   if ((u4 | u5 | u6 | u7) == 0u64) { return mod256(U256(u0, u1, u2, u3), n) }
   rem512byN(u0, u1, u2, u3, u4, u5, u6, u7, n)
+}
+
+// mulmod256Cached's miss: a new modulus, once per frame and modulus
+@cold
+fun mulmodRefill(n: U256, mm: &mut Array<U64, 10>) {
+  val (s, d3, d2, d1, d0, inv2) = norm4(n)
+  mm[0] = n.w0; mm[1] = n.w1; mm[2] = n.w2; mm[3] = n.w3
+  mm[4] = s; mm[5] = d3; mm[6] = d2; mm[7] = d1; mm[8] = d0; mm[9] = inv2
+}
+
+// mulmod256(a, b, n) for the interpreter: `mm` keeps n's limbs (0..3) and norm4(n) (4..9)
+// of the last 4-limb modulus, so a run of MULMODs by one modulus (an EC field) normalizes it
+// once. mm starts all zero, which matches no 4-limb modulus.
+fun mulmod256Cached(a: U256, b: U256, n: U256, mm: &mut Array<U64, 10>): U256 {
+  if (unlikely(n.w3 == 0u64)) { return mulmod256(a, b, n) }
+  if (unlikely(n.w0 != mm[0] || n.w1 != mm[1] || n.w2 != mm[2] || n.w3 != mm[3])) { mulmodRefill(n, mm) }
+  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
+  val b0 = b.w0
+  var p = mulWide(a0, b0); val u0 = lo64(p)
+  p = mulWide(a1, b0) +% hi64(p).toU128(); var u1 = lo64(p)
+  p = mulWide(a2, b0) +% hi64(p).toU128(); var u2 = lo64(p)
+  p = mulWide(a3, b0) +% hi64(p).toU128(); var u3 = lo64(p); var u4 = hi64(p)
+  val b1 = b.w1
+  p = mulWide(a0, b1) +% u1.toU128(); u1 = lo64(p)
+  p = mulWide(a1, b1) +% u2.toU128() +% hi64(p).toU128(); u2 = lo64(p)
+  p = mulWide(a2, b1) +% u3.toU128() +% hi64(p).toU128(); u3 = lo64(p)
+  p = mulWide(a3, b1) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p); var u5 = hi64(p)
+  val b2 = b.w2
+  p = mulWide(a0, b2) +% u2.toU128(); u2 = lo64(p)
+  p = mulWide(a1, b2) +% u3.toU128() +% hi64(p).toU128(); u3 = lo64(p)
+  p = mulWide(a2, b2) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p)
+  p = mulWide(a3, b2) +% u5.toU128() +% hi64(p).toU128(); u5 = lo64(p); var u6 = hi64(p)
+  val b3 = b.w3
+  p = mulWide(a0, b3) +% u3.toU128(); u3 = lo64(p)
+  p = mulWide(a1, b3) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p)
+  p = mulWide(a2, b3) +% u5.toU128() +% hi64(p).toU128(); u5 = lo64(p)
+  p = mulWide(a3, b3) +% u6.toU128() +% hi64(p).toU128(); u6 = lo64(p); val u7 = hi64(p)
+  rem512Norm4(u0, u1, u2, u3, u4, u5, u6, u7, mm[4], mm[5], mm[6], mm[7], mm[8], mm[9])
 }
 
 // a ^ e mod 2^256, square-and-multiply from the top bit

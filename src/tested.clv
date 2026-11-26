@@ -54,6 +54,28 @@ law mulmod_reduce(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64,
                     tw(n0, n1, n2, 0u64)))
   }
 
+// The interpreter's MULMOD (mulmod256Cached) against mulmod256: a miss on a fresh cache, a
+// hit on the same modulus, then a miss on another one, and a modulus below 2^192 (no cache)
+fun mulmodCachedAgrees(a: U256, b: U256, c: U256, n: U256, m: U256): Bool {
+  var mm: Array<U64, 10> = [0u64; 10]
+  val x = mulmod256Cached(a, b, n, mm)
+  val y = mulmod256Cached(c, a, n, mm)
+  val z = mulmod256Cached(b, c, m, mm)
+  val t = mulmod256Cached(a, c, tw(m.w0, m.w1, m.w2, 0u64), mm)
+  eq256(x, mulmod256(a, b, n)) && eq256(y, mulmod256(c, a, n)) && eq256(z, mulmod256(b, c, m))
+    && eq256(t, mulmod256(a, c, tw(m.w0, m.w1, m.w2, 0u64)))
+}
+
+law mulmod_cached(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b3: U64, c1: U64, c3: U64, n0: U64, n3: U64, m2: U64, m3: U64):
+  mulmodCachedAgrees(tw(a0, a1, a2, a3), tw(b0, a2, a1, b3), tw(a3, c1, b0, c3),
+                     tw(n0, a1, b3, n3 | 1u64), tw(c1, n0, m2, (m3 >> (c1 & 63u64)) | 1u64))
+
+// secp256k1 field: halving (jac4Dbl's 3X^2/2) is the inverse of doubling mod p, for every
+// 256-bit representative (values are kept in [0, 2^256), not reduced below p)
+law fe4_half(a0: U64, a1: U64, a2: U64, a3: U64):
+  eq256(fe4Norm(fe4Dbl(fe4Half(tw(a0, a1, a2, a3)))), fe4Norm(tw(a0, a1, a2, a3)))
+    && eq256(fe4Norm(fe4Half(fe4Dbl(tw(a0, a1, a2, a3)))), fe4Norm(tw(a0, a1, a2, a3)))
+
 // EXP: a^(e+1) = a^e * a
 law exp_step(a0: U64, a1: U64, a2: U64, a3: U64, e: U64):
   if (e == 0xFFFF_FFFF_FFFF_FFFFu64) { true } else {

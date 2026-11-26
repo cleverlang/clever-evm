@@ -4,4 +4,6 @@ sdivmod_euclid
 addmod_nocarry
 mulmod_small
 mulmod_reduce
+mulmod_cached
+fe4_half
 exp_step

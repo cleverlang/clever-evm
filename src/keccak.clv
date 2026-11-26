@@ -128,3 +128,21 @@ fun keccak256Of(src: &Slice<U8>, off: U64, len: U64): U256 {
   keccakP1600(s)
   U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
 }
+
+// Keccak-256 of src[o1 .. o1 + l1) and of src[o2 .. o2 + l2), two messages of one block each
+// (l1, l2 < 136, both in bounds), on `keccakP1600x2`: the C target runs both states in the
+// two lanes of one stream of Armv8.2 SHA-3 instructions, the cost of one. Anything else is
+// two keccak256Of.
+fun keccak256x2Of(src: &Slice<U8>, o1: U64, l1: U64, o2: U64, l2: U64): (U256, U256) {
+  if (l1 >= KECCAK_RATE || l2 >= KECCAK_RATE || o1 > src.len || src.len - o1 < l1
+      || o2 > src.len || src.len - o2 < l2) {
+    return (keccak256Of(src, o1, l1), keccak256Of(src, o2, l2))
+  }
+  var s: Array<U64, 25> = [0u64; 25]
+  var t: Array<U64, 25> = [0u64; 25]
+  kAbsorbFinalInBounds(s, src, o1, l1)
+  kAbsorbFinalInBounds(t, src, o2, l2)
+  keccakP1600x2(s, t)
+  (U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0])),
+   U256(byteSwap(t[3]), byteSwap(t[2]), byteSwap(t[1]), byteSwap(t[0])))
+}

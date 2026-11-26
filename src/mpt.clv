@@ -12,6 +12,8 @@ package evm
 //   * Prepend-header RLP list wrapping at p0 - hl (zero payload memmove!)
 //   * Fast 8-byte word copies for 33-byte child hashes
 //   * Fast validation path for 32-byte fixed-width keys (all Ethereum account/storage tries)
+//   * Sibling leaves (32-byte keys) hashed in pairs on keccakP1600x2: two Keccak states per
+//     stream of Armv8.2 SHA-3 instructions
 
 const MPT_OK: U64 = 0u64
 const MPT_BAD_INPUT: U64 = 1u64     // offsets, order or prefix-freedom violated
@@ -27,6 +29,7 @@ const F_PEND: U64 = 6u64
 const F_RL: U64 = 8u64
 const FR_WORDS: U64 = 24u64
 const REF_BYTES: U64 = 528u64
+const LEAF_PAIR_VAL: U64 = 64u64     // the largest value of a leaf hashed in a pair (a leaf then fits 120 bytes)
 
 inline fun offAt(o: &Slice<U64>, i: U64): U64 = if (i < o.len) { o[i] } else { 0u64 }
 
@@ -199,6 +202,42 @@ inline fun putRef(ws: &mut Slice<U8>, s: U64, len: U64, r: U64): U64 {
   33u64
 }
 
+// The refs of two nodes, ws[s1 .. s1 + l1) into ws[r1 ..) and ws[s2 .. s2 + l2) into
+// ws[r2 ..), as two putRef; when both are hashed and one block each, the two hashes share one
+// keccakP1600x2. Their lengths, or 0 for a buffer too small.
+fun putRef2(ws: &mut Slice<U8>, s1: U64, l1: U64, r1: U64, s2: U64, l2: U64, r2: U64): (U64, U64) {
+  if (l1 >= 32u64 && l2 >= 32u64 && l1 < KECCAK_RATE && l2 < KECCAK_RATE
+      && r1 <= ws.len && ws.len - r1 >= 33u64 && r2 <= ws.len && ws.len - r2 >= 33u64) {
+    val (h1, h2) = keccak256x2Of(ws, s1, l1, s2, l2)
+    ws[r1] = 0xA0u8
+    ws.storeBe64(r1 + 1u64, h1.w3)
+    ws.storeBe64(r1 + 9u64, h1.w2)
+    ws.storeBe64(r1 + 17u64, h1.w1)
+    ws.storeBe64(r1 + 25u64, h1.w0)
+    ws[r2] = 0xA0u8
+    ws.storeBe64(r2 + 1u64, h2.w3)
+    ws.storeBe64(r2 + 9u64, h2.w2)
+    ws.storeBe64(r2 + 17u64, h2.w1)
+    ws.storeBe64(r2 + 25u64, h2.w0)
+    return (33u64, 33u64)
+  }
+  (putRef(ws, s1, l1, r1), putRef(ws, s2, l2, r2))
+}
+
+// The leaf node of key i (at keys[ks ..)) below nibble ld, [hex-prefix(rest, leaf), value]:
+// the payload at ws[p ..), its list header just before p. (start, length), or (T_FULL, 0).
+inline fun putLeaf(ws: &mut Slice<U8>, p: U64, keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>,
+                   voff: &Slice<U64>, i: U64, ks: U64, ld: U64, fixed32: Bool): (U64, U64) {
+  val kl = if (fixed32) { 64u64 } else { nibLen(koff, i) }
+  val e1 = putPathDirect(ws, p, keys, ks, ld, kl -% ld, true)
+  if (e1 == T_FULL) { return (T_FULL, 0u64) }
+  val vs = offAt(voff, i)
+  val ve = offAt(voff, i +% 1u64)
+  val e2 = rlpPutString(ws, e1, vals, vs, ve -% vs)
+  if (e2 == T_FULL) { return (T_FULL, 0u64) }
+  prependListHeader(ws, p, e2 -% p)
+}
+
 // Validates input keys/vals and returns (ok, allKeys32Bytes)
 fun checkInput(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<U64>, n: U64): (Bool, Bool) {
   if (koff.len <= n || voff.len <= n) { return (false, false) }
@@ -293,6 +332,7 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
   var rootLen = 0u64
   var done = false
   val p0 = scr + 8u64                    // 8 bytes headroom before payload for zero-copy list header prepend
+  val p1 = scr + 720u64                  // the second leaf of a pair (32-byte keys, values <= LEAF_PAIR_VAL: a leaf is under 120 bytes)
   for (it in 0u64 until (n +% 1u64) *% 400u64) {
     if (done || depth == 0u64 || depth > maxF) { break }
     val f = depth - 1u64
@@ -346,20 +386,35 @@ fun mptRoot(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<
         val e = findChildEnd(keys, koff, cur, hi, bd, g, fixed32)
         fr[fb + F_CUR] = e
         if (e -% cur == 1u64) {
-          // Fast inline single-key leaf: zero frame push, zero 192-byte fr memset!
-          val kl = if (fixed32) { 64u64 } else { nibLen(koff, cur) }
+          // A single-key child is a leaf, encoded and referenced here (no frame). When the
+          // next child is one too, both are encoded (at p0 and p1) and their hashes share
+          // one keccakP1600x2.
           val ld = bd +% 1u64
-          val e1 = putPathDirect(ws, p0, keys, ksCur, ld, kl -% ld, true)
-          if (e1 == T_FULL) { return (MPT_WS, z256()) }
-          val vs = offAt(voff, cur)
-          val ve = offAt(voff, cur +% 1u64)
-          val e2 = rlpPutString(ws, e1, vals, vs, ve -% vs)
-          if (e2 == T_FULL) { return (MPT_WS, z256()) }
-          val (ns, nl) = prependListHeader(ws, p0, e2 -% p0)
-          if (ns == T_FULL) { return (MPT_WS, z256()) }
-          val rl = putRef(ws, ns, nl, (f * REF_BYTES) +% (g *% 33u64))
-          if (rl == 0u64) { return (MPT_WS, z256()) }
-          fr[fb + F_RL + g] = rl
+          var g2 = 16u64
+          if (fixed32 && e < hi && offAt(voff, cur +% 1u64) -% offAt(voff, cur) <= LEAF_PAIR_VAL) {
+            val ksE = if (fixed32) { e << 5 } else { offAt(koff, e) }
+            val gn = nibbleFast(keys, ksE, bd) & 15u64
+            val e2 = findChildEnd(keys, koff, e, hi, bd, gn, fixed32)
+            if (e2 -% e == 1u64 && offAt(voff, e +% 1u64) -% offAt(voff, e) <= LEAF_PAIR_VAL) {
+              val (ns, nl) = putLeaf(ws, p0, keys, koff, vals, voff, cur, ksCur, ld, fixed32)
+              if (ns == T_FULL) { return (MPT_WS, z256()) }
+              val (ms, ml) = putLeaf(ws, p1, keys, koff, vals, voff, e, ksE, ld, fixed32)
+              if (ms == T_FULL) { return (MPT_WS, z256()) }
+              val (rl, rm) = putRef2(ws, ns, nl, (f * REF_BYTES) +% (g *% 33u64), ms, ml, (f * REF_BYTES) +% (gn *% 33u64))
+              if (rl == 0u64 || rm == 0u64) { return (MPT_WS, z256()) }
+              fr[fb + F_RL + g] = rl
+              fr[fb + F_RL + gn] = rm
+              fr[fb + F_CUR] = e2
+              g2 = gn
+            }
+          }
+          if (g2 == 16u64) {
+            val (ns, nl) = putLeaf(ws, p0, keys, koff, vals, voff, cur, ksCur, ld, fixed32)
+            if (ns == T_FULL) { return (MPT_WS, z256()) }
+            val rl = putRef(ws, ns, nl, (f * REF_BYTES) +% (g *% 33u64))
+            if (rl == 0u64) { return (MPT_WS, z256()) }
+            fr[fb + F_RL + g] = rl
+          }
         } else {
           fr[fb + F_PEND] = g
           if (depth >= maxF) { return (MPT_WS, z256()) }

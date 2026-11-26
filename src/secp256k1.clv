@@ -108,6 +108,18 @@ inline fun fe4Sub(a: U256, b: U256): U256 {
   if (k3) { U256(r0 -% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
 }
 
+// a / 2 mod p for a in [0, 2^256): a / 2 when a is even, (a + p) / 2 when odd (the 257-bit
+// sum shifted right), so the result is below 2^256; branch-free
+inline fun fe4Half(a: U256): U256 {
+  val m = 0u64 -% (a.w0 & 1u64)
+  val (s0, c0) = addCarry(a.w0, FE_P0 & m, false)
+  val (s1, c1) = addCarry(a.w1, m, c0)
+  val (s2, c2) = addCarry(a.w2, m, c1)
+  val (s3, c3) = addCarry(a.w3, m, c2)
+  val top = if (c3) { 0x8000_0000_0000_0000u64 } else { 0u64 }
+  U256((s0 >> 1) | (s1 << 63), (s1 >> 1) | (s2 << 63), (s2 >> 1) | (s3 << 63), (s3 >> 1) | top)
+}
+
 inline fun fe4Neg(a: U256): U256 {
   val n = fe4Norm(a)
   if (isZero(n)) { return z256() }
@@ -143,6 +155,7 @@ inline fun fe4Reduce(t0: U64, t1: U64, t2: U64, t3: U64, t4: U64, t5: U64, t6: U
 }
 
 // 4x64 multiplication mod p: 16 + 5 = 21 mulWide, row-by-row for low register pressure
+@inline(always)
 fun fe4Mul(a: U256, b: U256): U256 {
   val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
   // Row 0: a * b.w0
@@ -173,6 +186,7 @@ fun fe4Mul(a: U256, b: U256): U256 {
 }
 
 // 4x64 squaring mod p: 10 + 5 = 15 mulWide
+@inline(always)
 fun fe4Sqr(a: U256): U256 {
   val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
   // Off-diagonal: a0*(a1,a2,a3), a1*(a2,a3), a2*a3
@@ -882,19 +896,18 @@ inline fun loadTbl4(tbl: &Array<U64, 512>, idx: U64): U256 {
 
 data KJac4(val x: U256, val y: U256, val z: U256, val inf: Bool)
 
-// dbl-2009-l (2M + 5S), in-place
+// Doubling for a = 0 in 3M + 4S and six additions (libsecp256k1's secp256k1_gej_double): the
+// usual 2P = (9X^4 - 8XY^2, 3X^2(4XY^2 - X3) - 8Y^4, 2YZ) scaled by 1/2, i.e. with
+// L = 3X^2/2 and T = XY^2: X3 = L^2 - 2T, Y3 = L(T - X3) - Y^4, Z3 = YZ
 fun jac4Dbl(p: KJac4): KJac4 {
   if (p.inf) { return p }
-  val a = fe4Sqr(p.x)                           // X^2
-  val b = fe4Sqr(p.y)                           // Y^2
-  val c = fe4Sqr(b)                             // Y^4
-  val d = fe4Dbl(fe4Sub(fe4Sub(fe4Sqr(fe4Add(p.x, b)), a), c))  // 2*((X+Y^2)^2 - X^2 - Y^4) = 4*X*Y^2
-  val e = fe4Add(fe4Dbl(a), a)                  // 3*X^2
-  val x3 = fe4Sub(fe4Sqr(e), fe4Dbl(d))         // E^2 - 2*D
-  val c8 = fe4Dbl(fe4Dbl(fe4Dbl(c)))            // 8*Y^4
-  val y3 = fe4Sub(fe4Mul(e, fe4Sub(d, x3)), c8)
-  val z3 = fe4Dbl(fe4Mul(p.y, p.z))
-  KJac4(x3, y3, z3, false)
+  val x2 = fe4Sqr(p.x)                          // X^2
+  val l = fe4Add(x2, fe4Half(x2))               // 3X^2 / 2
+  val s = fe4Sqr(p.y)                           // Y^2
+  val t = fe4Mul(p.x, s)                        // XY^2
+  val x3 = fe4Sub(fe4Sqr(l), fe4Dbl(t))
+  val y3 = fe4Sub(fe4Mul(l, fe4Sub(t, x3)), fe4Sqr(s))
+  KJac4(x3, y3, fe4Mul(p.y, p.z), false)
 }
 
 // madd-2007-bl (7M + 4S), in-place, complete

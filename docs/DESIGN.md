@@ -68,7 +68,13 @@ src/laws.clv     kernel-proved laws; src/tested.clv the property-tested ones
   LOG as multi-label arms), which clang turns into one jump table. The hot opcodes are
   inline in the loop. The cold ones (LOG, KECCAK256, copies, storage, RETURN/REVERT, EXP,
   the environment) are in `coldOp`, out of line, called from two sites so clang keeps it
-  out of the loop's registers. The frame state travels through a 16-word array.
+  out of the loop's registers. The frame state travels through a 16-word array. The
+  loop's guards carry no `likely`/`unlikely` (SPEC-v3 §6.13): with them clang laid the
+  dispatch out worse (fib 1.15x -> 0.90x against revm, measured in R3), and a `break` to
+  the exit is already cold to it. MULMOD keeps the last 4-limb modulus normalized
+  (shift, shifted limbs, Möller-Granlund reciprocal: `mulmod256Cached`, refilled by a
+  `@cold` function), so a run of MULMODs by one field modulus pays for the reciprocal
+  once per frame.
 - **Code.** Analysis copies the code into the code arena with 33 zero bytes of padding
   (as revm's `LegacyAnalyzedBytecode` does) and builds a JUMPDEST bitmap. PUSH1..PUSH32
   then read fixed windows with `loadBe64` without a per-byte bound. A code entry is made
@@ -105,9 +111,11 @@ src/laws.clv     kernel-proved laws; src/tested.clv the property-tested ones
   - the message, the refund capped at gas/5, the floor, the coinbase tip;
   - EIP-161 and EIP-6780 deletions.
 - **Precompiles** (`src/precomp.clv`):
-  - ecrecover runs on `MontField` / `ShortWeierstrass` vendored from cleverlang
-    lib/crypto at 1e23a4d5, with the trap sites that an EVM build exposed discharged
-    (`tools/vendor_diff.sh` shows the 20 changed lines);
+  - ecrecover runs on the dedicated 4x64 secp256k1 code of `src/secp256k1.clv`: field
+    elements in [0, 2^256) reduced by 2^256 - p = 2^32 + 977, GLV split, a precomputed
+    w = 9 wNAF table for G and phi(G), w = 5 for R, variable-time safegcd inversions, and
+    the a = 0 doubling in 3M + 4S (libsecp256k1's: 2P scaled by 1/2, so L = 3X^2/2 needs
+    a field halving, `fe4Half`);
   - SHA-256 runs on the Armv8 SHA instructions through the prelude intrinsics;
   - RIPEMD-160, identity and BLAKE2f (EIP-152) are written here;
   - modexp (EIP-198 / EIP-2565) is Knuth division over limb slices in a scratch area;
@@ -123,7 +131,11 @@ src/laws.clv     kernel-proved laws; src/tested.clv the property-tested ones
     point comes from the KZG ceremony (c-kzg 2.1.8's trusted_setup.txt).
 - **State root** (`src/root.clv`). Nonzero slots and existing accounts are collected
   into records, heap-sorted by hashed key, and built into tries by `mptRoot` (an
-  explicit-stack version of the recursive definition: leaf / extension / branch).
+  explicit-stack version of the recursive definition: leaf / extension / branch). Two
+  sibling leaves with 32-byte keys are encoded side by side and hashed together by the
+  prelude's `keccakP1600x2`, which runs both states in the two lanes of one stream of
+  Armv8.2 SHA-3 instructions (EOR3, RAX1, XAR, BCAX): on an M5 Max one state costs as
+  much as two, so most leaf hashes come at half price.
 - **Targets.** C (`clever c`), Wasm by both routes (`clever wasm` through LLVM, `clever
   wasm --direct`), and RV32IM. For RV32IM, `clever wasm-c` emits 32-bit C with no
   `__int128`; with its wasm32-only `#error` guard removed, it builds for
@@ -194,6 +206,6 @@ Every buffer can be sized from the gas limit G so that no host status can occur:
 | EEST v5.4.0 state tests (Cancun + Prague) | **35,716 pass, 0 fail, 0 skip** |
 | differential vs revm / alloy | single frames, transactions, RLP and tries: 0 disagreements in every run so far |
 | ASan/UBSan, both Wasm builds | in the gate (tests/run.sh) |
-| laws | 59 proven, each on its own (tools/prove_laws.sh) over the shipped u256/gas/pure/rlp/mpt code: ring and order laws for ADD/SUB/MUL/LT/SLT, bitwise, SHL/SHR/SAR, BYTE, SIGNEXTEND, DIV/SDIV/MOD/SMOD/ADDMOD/MULMOD by zero, EXP^0; SSTORE gas and refunds; EIP-150 call gas; memory size and cost (monotone, no underflow: Lean); stack height (opcode table by decide + the check by bv); RLP canonical decoding, rejections and roundtrips; trie nibbles. 11 by Lean's kernel, the rest by Clever's. Negative controls for every tactic. **Tested, not proven**: Euclid for DIV/MOD/SDIV/SMOD, ADDMOD/MULMOD reduction, EXP stepping (7 tested laws) |
-| benchmarks | BENCHMARKS.md: 7 wins, 4 ties, 10 losses against revm 27.1.0 / alloy-trie (losses: multi-limb division, ecrecover, the trie builder) |
+| laws | 90 proven, each on its own (tools/prove_laws.sh): the 59 of R1 (ring and order laws for ADD/SUB/MUL/LT/SLT, bitwise, shifts, BYTE, SIGNEXTEND, the division family by zero, EXP^0; SSTORE gas and refunds; EIP-150 call gas; memory size and cost; stack height; RLP; trie nibbles) and 31 of R2 (secp256k1 field and curve identities, tables, inversion, GLV; divmod/mulmod; Keccak and MPT). 24 by Lean's kernel, the rest by Clever's. Negative controls for every tactic. **Tested, not proven** (9): Euclid for DIV/MOD/SDIV/SMOD, ADDMOD/MULMOD reduction, the interpreter's cached MULMOD against mulmod256, the field halving of the R3 doubling, EXP stepping |
+| benchmarks | BENCHMARKS.md (R3, M5 Max): 20 wins, 0 ties, 1 loss against revm 27.1.0 / alloy-trie 0.9.9 (the loss: ecrecover, 0.95x) |
 | RV32IM | runs in clever-zkvm's executor, same results as native (tools/run_rv32.sh) |

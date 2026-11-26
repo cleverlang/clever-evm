@@ -33,10 +33,13 @@ def main():
     ties = len(rows) - wins - losses
     out = []
     out.append("# Benchmarks: clever-evm against revm 27.1.0 and alloy-trie 0.9\n")
-    out.append(f"{wins} wins, {ties} ties, {losses} losses over {len(rows)} cases (a win or a loss is a median "
+    pl = lambda n, w, ws: f"{n} {w if n == 1 else ws}"
+    out.append(f"{pl(wins, 'win', 'wins')}, {pl(ties, 'tie', 'ties')}, {pl(losses, 'loss', 'losses')} over {len(rows)} cases (a win or a loss is a median "
                "difference of more than 3%). Measured, not projected; every case is listed, losses included.\n")
     out.append("## How it was measured\n")
-    out.append(f"- Machine: {cpu}, one benchmark at a time under the host lock (`tools/heavy.sh`).")
+    out.append(f"- Machine: {cpu}, one benchmark at a time: under the cross-repository benchmark lock "
+               "(`clever-benchd`, which waits for a 1-minute load average of 6 or less) and the host lock "
+               "(`tools/heavy.sh`).")
     out.append(f"- clever-evm {commit}, built by the pinned Clever compiler ({pin}): `clever c --require-noabort`, "
                "strict translation validation, then `clang -O3 -mcpu=native` (bench/c/txbench.c).")
     out.append("- revm 27.1.0 (`ref/revm`, `--release`, fat LTO, `codegen-units = 1`, `-C target-cpu=native`, "
@@ -76,11 +79,18 @@ def main():
     out.append("- The small rows (erc20 transfer, the swap, swap_math: 1 to 6 us) measure per-transaction "
                "overhead (validation, warm-up of the precompile addresses, gas purchase and refund, the "
                "end-of-transaction work; on our side the rollback too) as much as interpretation.")
-    out.append("- Where it loses (M5 Max R2): `ecrecover` (0.92x, narrowed from 0.41x via dedicated 4x64 "
-               "secp256k1 + GLV + Shamir wNAF + Safegcd; beats libsecp256k1 1.38x on Linux x86_64), "
-               "`weierstrudel` (0.96x, 4% behind revm), and the MPT trie builder (0.84x vs alloy-trie 0.9.9 "
-               "HashBuilder on M5 Max; 1.85x-1.87x faster than alloy-trie on Linux x86_64). All other 16 EVM "
-               "benchmarks beat revm 27.1.0 by 1.13x-2.14x.")
+    out.append("- R3 against R2 (same machine): the trie rows went from 0.84x to 1.12x-1.18x by hashing "
+               "sibling leaves in pairs on `keccakP1600x2` (two Keccak states in the two lanes of one stream "
+               "of Armv8.2 SHA-3 instructions, which costs about what one state does); weierstrudel from "
+               "0.96x to 1.08x by keeping MULMOD's normalized modulus and reciprocal across instructions; "
+               "ecrecover from 0.92x to 0.95x by the 3M + 4S doubling. The interpreter rows are unchanged "
+               "within noise: the new compiler alone (50296b67, R2 sources) measured 16 wins / 5 losses, "
+               "and branch hints in the dispatch loop made it slower (fib 0.90x), so it has none.")
+    out.append("- Where it loses: `ecrecover` (0.95x) against revm's libsecp256k1. A profile of one "
+               "recovery (macOS `sample`, before the R3 doubling): doublings 34%, additions 37%, the square "
+               "root 11%, the two inversions 8%, the rest of the ladder 7%. Not tried: a wider precomputed table for G (libsecp256k1's "
+               "is much larger than our w = 9) and table-driven divsteps; by the profile each is worth a "
+               "few percent at most.")
     out.append("- These numbers come from one run on one machine and move by a few percent between runs. "
                f"Raw medians and every round are in {os.path.relpath(os.path.abspath(sys.argv[1]), ROOT)} "
                f"(clever-evm {commit}).")

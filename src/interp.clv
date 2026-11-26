@@ -525,6 +525,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
   }
   val codeLen = cpad.len - 33u64
   var cs: Array<U64, 16> = [0u64; 16]
+  var mm: Array<U64, 10> = [0u64; 10]   // MULMOD's last 4-limb modulus (mulmod256Cached)
   cs[4] = res[R_REFUND]
   cs[7] = res[R_LOGS]
   cs[8] = res[R_LOGBYTES]
@@ -643,7 +644,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
         sp = top -% 1u64
       }
       OP_MULMOD -> {
-        sset(stk, top -% 2u64, mulmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
+        sset(stk, top -% 2u64, mulmod256Cached(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64), mm))
         sp = top -% 1u64
       }
       OP_SIGNEXTEND -> { sset(stk, top -% 1u64, signextend256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
