@@ -1,7 +1,7 @@
 """BLS12-381 inputs for the EIP-2537 precompiles in tests/txtest.py's Prague cases: affine
 arithmetic over Fp and Fp2 in plain Python (enough for small multiples of the generators),
 on-curve points outside the order-r subgroup, and the padded encodings. The generators come
-from src/bls12381.clv (the vendored library's own constants)."""
+from src/bls12381.clvr (the vendored library's own constants)."""
 import os
 import re
 
@@ -11,7 +11,7 @@ R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001
 
 
 def _limbs():
-    s = open(os.path.join(ROOT, "src", "bls12381.clv")).read()
+    s = open(os.path.join(ROOT, "src", "bls12381.clvr")).read()
 
     def arr(i):
         return [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]+)", i)]

@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 d=${1:-dist}
 mkdir -p "$d"
-tools/clever.sh c src/api.clv --require-noabort -o "$d/clever_evm.c" > /dev/null
-tools/clever.sh header src/api.clv -o "$d/clever_evm.h"
-tools/clever.sh wasm src/api.clv --require-noabort -o "$d/clever_evm.wasm"
-tools/clever.sh wasm src/api.clv --direct --require-noabort -o "$d/clever_evm.direct.wasm"
+tools/clever.sh c src/api.clvr --require-noabort -o "$d/clever_evm.c" > /dev/null
+tools/clever.sh header src/api.clvr -o "$d/clever_evm.h"
+tools/clever.sh wasm src/api.clvr --require-noabort -o "$d/clever_evm.wasm"
+tools/clever.sh wasm src/api.clvr --direct --require-noabort -o "$d/clever_evm.direct.wasm"
 echo "dist: $d"

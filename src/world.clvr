@@ -4,7 +4,7 @@ package evm
 // (execution-specs src/ethereum/cancun and prague: vm/instructions/system.py,
 // environment.py, interpreter.py, fork.py).
 //
-// ACCOUNTS live in a slot table `at` (src/state.clv format) keyed by address (account key 0):
+// ACCOUNTS live in a slot table `at` (src/state.clvr format) keyed by address (account key 0):
 //   +0  flags: T_USED, T_WARM (accessed_addresses), A_EXISTS, A_CREATED (created in this
 //       transaction: EIP-6780), A_DESTRUCT (selfdestructed, deleted at the end), A_TOUCHED
 //   +2 .. 6  address (as a word; 20 bytes)

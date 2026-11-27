@@ -12,7 +12,7 @@ zkvm=${ZKVM:-$PWD/../clever-zkvm}
 L=${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}
 o=out/rv32
 mkdir -p $o
-tools/clever.sh wasm-c src/api.clv -o $o/clever_evm32.c > /dev/null
+tools/clever.sh wasm-c src/api.clvr -o $o/clever_evm32.c > /dev/null
 sed 's/^#error "Clever wasm32 C.*$//' $o/clever_evm32.c > $o/evm_rv.c
 # clean names for the exports: #define clever_evm_X clv_fN_clever_evm_X
 grep -oE 'export_name\("clever_evm_[a-z0-9_]+"\)\)\) [a-z0-9_]+ (clv_f[0-9]+_clever_evm_[a-z0-9_]+)\([^;]*\);' $o/evm_rv.c \

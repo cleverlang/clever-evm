@@ -1,8 +1,8 @@
 package evm
 
-// Pure word-level rules the engine charges and encodes with, kept here so that src/laws.clv
+// Pure word-level rules the engine charges and encodes with, kept here so that src/laws.clvr
 // states its laws about the very functions that ship (tools/prove_laws.sh proves them in a
-// package of src/u256.clv, src/optable.clv, src/gas.clv and this file).
+// package of src/u256.clvr, src/optable.clvr, src/gas.clvr and this file).
 
 // EIP-2200 / EIP-2929 / EIP-3529 SSTORE: (gas, refund delta) from the comparisons of the
 // slot's original value o, current value c and new value n (execution-specs sstore).

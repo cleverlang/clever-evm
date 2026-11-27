@@ -1,11 +1,11 @@
-// Vendored from cleverlang lib/crypto/towers.clv at 1e23a4d5 (package crypto -> evm), with the
+// Vendored from cleverlang lib/crypto/towers.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (range guards on the extension-field
 // part index and the scalar bit index; an explicit match for the Miller step's optional);
-// bn254.clv also gains bnMillerPair / bnFinalIsOne at the end. tools/vendor_diff.sh.
+// bn254.clvr also gains bnMillerPair / bnFinalIsOne at the end. tools/vendor_diff.sh.
 package evm
 
 // Extension fields as towers over any field instance with the field interface of
-// `MontField` (lib/crypto/montfield.clv; SPEC-v3 §16.4):
+// `MontField` (lib/crypto/montfield.clvr; SPEC-v3 §16.4):
 //
 //   QuadExt(F, BETA, BK)   F[u] / (u^2 - beta), elements c0 + c1 u
 //   CubicExt(F, XI, XK)    F[v] / (v^3 - xi),   elements c0 + c1 v + c2 v^2
@@ -13,7 +13,7 @@ package evm
 // Both provide the field interface themselves, so they stack: BLS12-381's
 // Fp2 = Fp[u]/(u^2 + 1), Fp6 = Fp2[v]/(v^3 - (u + 1)), Fp12 = Fp6[w]/(w^2 - v) are
 // `QuadExt(Fp, -1, 1)`, `CubicExt(Fp2, 1 + u, 1)`, `QuadExt(Fp6, v, 2)`
-// (lib/crypto/bls12381.clv).
+// (lib/crypto/bls12381.clvr).
 // An element is the flat array of its coefficients' words, c0 first. BETA and XI are given
 // in F's plain form (what `F.cmont` takes). The kinds say how to multiply by them:
 // BK = 1: beta = -1 (a negation); BK = 2: beta is F's generator over its own base
@@ -124,7 +124,7 @@ module QuadExt(F: MontField, BETA: Array<U64, F.W>, BK: U32) {
     }
   }
 
-  // ---- unreduced products (the wide domain; lib/crypto/montfield.clv) --------------------
+  // ---- unreduced products (the wide domain; lib/crypto/montfield.clvr) --------------------
   //
   // A wide value of this field is the pair of its coefficients' wide values (c0 first):
   // 2 F.WW words. The products below are Karatsuba's with every product of F unreduced;
@@ -304,7 +304,7 @@ module QuadExt(F: MontField, BETA: Array<U64, F.W>, BK: U32) {
     r
   }
   const fun charDiv(d: U64): Array<U64, PW> = F.charDiv(d)
-  // The field interface's Hasse test (lib/crypto/montfield.clv), for prime fields only:
+  // The field interface's Hasse test (lib/crypto/montfield.clvr), for prime fields only:
   // a curve over an extension field is taken to have a cofactor.
   const fun fullOrder(n: Array<U64, W>): Bool = false
   // u^((p-1)/2) (the generator's power for a tower above this one)
@@ -468,7 +468,7 @@ module CubicExt(F: QuadExt, XI: Array<U64, F.W>, XK: U32) {
     join3(F.half(part(a, 0)), F.half(part(a, 1)), F.half(part(a, 2)))
   inline fun addLazy(a: &Array<U64, W>, b: &Array<U64, W>): Array<U64, W> = add(a, b)
 
-  // ---- unreduced products (the wide domain; lib/crypto/montfield.clv) --------------------
+  // ---- unreduced products (the wide domain; lib/crypto/montfield.clvr) --------------------
   //
   // A wide value is the three coefficients' wide values, 3 F.WW words. `mulW` is the
   // product below with its six products of F unreduced (blst's `mul_fp6x2`): three

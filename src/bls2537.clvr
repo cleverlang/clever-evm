@@ -1,11 +1,11 @@
 package evm
 
 // EIP-2537 (Prague): the BLS12-381 precompiles over the vendored groups and pairing
-// (src/bls12381.clv). Encodings: an Fp element is 64 big-endian bytes whose top 16 are zero,
+// (src/bls12381.clvr). Encodings: an Fp element is 64 big-endian bytes whose top 16 are zero,
 // below p; a G1 point is x || y (128 bytes), a G2 point x.c0 || x.c1 || y.c0 || y.c1 (256
 // bytes); the point at infinity is all zeros; a scalar is 32 big-endian bytes (any value).
 // ADD checks that the points are on the curve; MSM and PAIRING also that they are in the
-// order-r subgroups. 0x10 / 0x11 map field elements to the groups (src/mapcurve.clv).
+// order-r subgroups. 0x10 / 0x11 map field elements to the groups (src/mapcurve.clvr).
 
 private const BLS_G1_DISCOUNT: Array<U16, 128> = [
   1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, 673, 669, 665,

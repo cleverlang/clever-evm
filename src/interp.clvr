@@ -11,7 +11,7 @@ package evm
 //   env    the environment, one 4-limb word per ENV_* index
 //   stk    the stack window, at least 4096 limbs
 //   mem    the memory arena (memory grows inside it; beyond it is ST_HOST_MEM)
-//   st     the storage table (src/state.clv), tt the transient storage table
+//   st     the storage table (src/state.clvr), tt the transient storage table
 //   logs   LOG records, 24 words each: account, topic count, data offset, data length,
 //          then four topics of 4 limbs
 //   ldata  the log data bytes
@@ -33,7 +33,7 @@ const ST_HOST_MEM: U64 = 65u64
 const ST_HOST_TABLE: U64 = 66u64
 const ST_HOST_INPUT: U64 = 67u64
 const ST_UNSUPPORTED: U64 = 68u64
-// a request (not an outcome): the op at res[R_PC] needs the world layer (src/world.clv):
+// a request (not an outcome): the op at res[R_PC] needs the world layer (src/world.clvr):
 // CALL*, CREATE*, SELFDESTRUCT, BALANCE, SELFBALANCE, EXTCODE*, BLOCKHASH. The stack and
 // the rest of res are as before the op; resume with evmResume after setting R_PC past it.
 const ST_WORLD: U64 = 80u64

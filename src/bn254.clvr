@@ -1,7 +1,7 @@
-// Vendored from cleverlang lib/crypto/bn254.clv at 1e23a4d5 (package crypto -> evm), with the
+// Vendored from cleverlang lib/crypto/bn254.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (range guards on the extension-field
 // part index and the scalar bit index; an explicit match for the Miller step's optional);
-// bn254.clv also gains bnMillerPair / bnFinalIsOne at the end. tools/vendor_diff.sh.
+// bn254.clvr also gains bnMillerPair / bnFinalIsOne at the end. tools/vendor_diff.sh.
 package evm
 
 // BN-254 fields and the D-type sextic twist used by historical Zcash.

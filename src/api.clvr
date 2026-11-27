@@ -3,12 +3,12 @@ package evm
 // The exports (C ABI and Wasm). Every one is @noabort(strict): it returns on every input,
 // and a buffer that is too small is a host status, never a trap.
 
-// code analysis: see evmAnalyze (src/interp.clv)
+// code analysis: see evmAnalyze (src/interp.clvr)
 @noabort(strict)
 export fun clever_evm_analyze(code: &Slice<U8>, cpad: &mut Slice<U8>, jd: &mut Slice<U64>): U64 =
   evmAnalyze(code, cpad, jd)
 
-// one frame of execution: see evmRunFrame (src/interp.clv)
+// one frame of execution: see evmRunFrame (src/interp.clvr)
 @noabort(strict)
 export fun clever_evm_run(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>,
                           gas: U64, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>,
@@ -49,7 +49,7 @@ export fun clever_evm_rlp_validate(b: &Slice<U8>): U64 = rlpValidate(b, 0u64, b.
 export fun clever_evm_rlp_encode_string(src: &Slice<U8>, out: &mut Slice<U8>): U64 =
   rlpPutString(out, 0u64, src, 0u64, src.len)
 
-// MPT: the trie root of n pairs (see src/mpt.clv) as 4 limbs in root; returns MPT_*
+// MPT: the trie root of n pairs (see src/mpt.clvr) as 4 limbs in root; returns MPT_*
 // (fr: at least 3120 words, ws: at least 69,664 bytes plus the longest leaf node)
 @noabort(strict)
 export fun clever_evm_mpt_root(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice<U8>, voff: &Slice<U64>,
@@ -63,7 +63,7 @@ export fun clever_evm_mpt_root(keys: &Slice<U8>, koff: &Slice<U64>, vals: &Slice
   s
 }
 
-// ---- the world (src/world.clv) ----
+// ---- the world (src/world.clvr) ----
 
 // an empty code table over all of ct; false when too small
 @noabort(strict)
@@ -100,7 +100,7 @@ export fun clever_evm_storage_put(at: &mut Slice<U64>, st: &mut Slice<U64>, a: &
   tPut(st, b, U256(k[0], k[1], k[2], k[3]), U256(v[0], v[1], v[2], v[3]))
 }
 
-// one transaction: see evmTransact (src/world.clv); fork 0 Cancun, 1 Prague; auths: EIP-7702
+// one transaction: see evmTransact (src/world.clvr); fork 0 Cancun, 1 Prague; auths: EIP-7702
 // authorizations, 24 words each (tx[31] of them)
 @noabort(strict)
 export fun clever_evm_transact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, auths: &Slice<U64>,
@@ -112,7 +112,7 @@ export fun clever_evm_transact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al
                                ldata: &mut Slice<U8>, out: &mut Slice<U64>): U64 =
   evmTransact(fork, tx, cdata, al, auths, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, out)
 
-// the state root of the world (src/root.clv) as 4 limbs into root; returns SR_* (0 ok)
+// the state root of the world (src/root.clvr) as 4 limbs into root; returns SR_* (0 ok)
 @noabort(strict)
 export fun clever_evm_state_root(at: &mut Slice<U64>, st: &Slice<U64>, ct: &Slice<U64>, rec: &mut Slice<U64>,
                                  kb: &mut Slice<U8>, vb: &mut Slice<U8>, ko: &mut Slice<U64>, vo: &mut Slice<U64>,
@@ -126,7 +126,7 @@ export fun clever_evm_state_root(at: &mut Slice<U64>, st: &Slice<U64>, ct: &Slic
   s
 }
 
-// undoes the last clever_evm_transact (see evmRollback, src/world.clv)
+// undoes the last clever_evm_transact (see evmRollback, src/world.clvr)
 @noabort(strict)
 export fun clever_evm_rollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mut Slice<U64>) {
   evmRollback(at, st, tt, jr)

@@ -5,7 +5,7 @@ package evm
 // (3-isogeny) to E1 (E2), then clear_cofactor (multiplication by h_eff, RFC 9380 §8.8).
 // The SWU map is the straightforward one of RFC 9380 §6.6.2, the isogeny evaluated in
 // affine coordinates with Horner's rule; the exceptional points of the isogeny (a zero
-// denominator) map to the identity (§6.6.3). Constants: src/mapconsts.clv.
+// denominator) map to the identity (§6.6.3). Constants: src/mapconsts.clvr.
 
 // coefficient i of an Fp polynomial table of n coefficients (flat, 6 words each)
 fun fpCoef(t: &Slice<U64>, i: U64): Array<U64, 6> {

@@ -122,7 +122,7 @@ fun tPut(t: &mut Slice<U64>, acct: U64, k: U256, v: U256): Bool {
 // Every state write that a revert must undo is journaled as (table, word index, old word):
 // jr[0] is the number of entries, entry k is jr[1 + 3k .. 4 + 3k). A frame remembers the
 // count when it starts; reverting it restores the words of the later entries in reverse
-// order (jRevert, src/world.clv). Table entries inserted by a lookup are not journaled: an
+// order (jRevert, src/world.clvr). Table entries inserted by a lookup are not journaled: an
 // inserted entry is zero, cold and without flags, which reads exactly like an absent one.
 
 const J_ST: U64 = 0u64     // the storage table

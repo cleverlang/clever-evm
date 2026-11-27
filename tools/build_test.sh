@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 mkdir -p out/c out/test out/bench
-tools/clever.sh c src/api.clv --require-noabort -o out/c/clever_evm.c > /dev/null
-tools/clever.sh header src/api.clv -o out/c/clever_evm.h
+tools/clever.sh c src/api.clvr --require-noabort -o out/c/clever_evm.c > /dev/null
+tools/clever.sh header src/api.clvr -o out/c/clever_evm.h
 CC=${CC:-clang}
 case "$(uname -m)" in
   arm64|aarch64) ARCH="-mcpu=native" ;;

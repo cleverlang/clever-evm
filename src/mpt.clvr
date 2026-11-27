@@ -33,7 +33,7 @@ const LEAF_PAIR_VAL: U64 = 64u64     // the largest value of a leaf hashed in a 
 
 inline fun offAt(o: &Slice<U64>, i: U64): U64 = if (i < o.len) { o[i] } else { 0u64 }
 
-// nibble d of key i (0 beyond the key) — kept public for src/laws.clv `mpt_nibbles`
+// nibble d of key i (0 beyond the key) — kept public for src/laws.clvr `mpt_nibbles`
 inline fun nibble(keys: &Slice<U8>, koff: &Slice<U64>, i: U64, d: U64): U64 {
   val s = offAt(koff, i)
   val e = offAt(koff, i +% 1u64)

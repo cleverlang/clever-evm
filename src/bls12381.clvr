@@ -1,4 +1,4 @@
-// Vendored from cleverlang lib/crypto/bls12381.clv at 1e23a4d5 (package crypto -> evm): the
+// Vendored from cleverlang lib/crypto/bls12381.clvr at 1e23a4d5 (package crypto -> evm): the
 // fields, groups and optimal ate pairing; its test exports (Secret-scalar helpers) are left
 // out. tools/vendor_diff.sh.
 package evm
@@ -6,7 +6,7 @@ package evm
 // BLS12-381 (draft-irtf-cfrg-pairing-friendly-curves-11 §4.2.1; the curve of Zcash and
 // Ethereum's consensus layer): the fields Fp, Fr and the tower Fp2, Fp6, Fp12, the groups
 // G1 over Fp and G2 over Fp2, and the optimal ate pairing e: G1 x G2 -> GT, all from the
-// curve kit's generic modules (lib/crypto/montfield.clv, towers.clv, weierstrass.clv;
+// curve kit's generic modules (lib/crypto/montfield.clvr, towers.clvr, weierstrass.clvr;
 // SPEC-v3 §16.4).
 //
 // The pairing (Vercauteren's optimal ate pairing for BLS12 curves) is f_{|x|,Q}(P),
@@ -102,7 +102,7 @@ fun blsAddStep(rx: &Array<U64, 12>, ry: &Array<U64, 12>, rz: &Array<U64, 12>, qx
     Bls12Fp2.sub(Bls12Fp2.mul(qx, o), Bls12Fp2.mul(qy, l)))
 }
 
-// a (b0 + b1 v) in Fp6, unreduced (a wide Fp6 value, lib/crypto/towers.clv): 5 Fp2 products
+// a (b0 + b1 v) in Fp6, unreduced (a wide Fp6 value, lib/crypto/towers.clvr): 5 Fp2 products
 // instead of 6 (blst's `mul_by_xy0_fp6x2`)
 fun blsMul01W(a: &Array<U64, 36>, b0: &Array<U64, 12>, b1: &Array<U64, 12>): Array<U64, 72> {
   val a0 = Bls12Fp6.part(a, 0)

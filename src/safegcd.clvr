@@ -1,4 +1,4 @@
-// Vendored from cleverlang lib/crypto/safegcd.clv at 1e23a4d5 (package crypto -> evm), with the
+// Vendored from cleverlang lib/crypto/safegcd.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (wrapping arithmetic where the value
 // provably fits, a zero-divisor guard in charDiv, a range guard in shr, no `requires` on
 // negInvWord): tools/vendor_diff.sh shows the changes.
@@ -6,13 +6,13 @@ package evm
 
 // Modular inversion by Bernstein-Yang "safegcd" (https://eprint.iacr.org/2019/266), in the
 // constant-time form of libsecp256k1's modinv64, for any odd modulus m below 2^255:
-// `module Safegcd(M)` with M the four little-endian 64-bit limbs of m. lib/crypto/x25519.clv
-// instantiates it for 2^255 - 19 and lib/crypto/vesta.clv for Pasta's q.
+// `module Safegcd(M)` with M the four little-endian 64-bit limbs of m. lib/crypto/x25519.clvr
+// instantiates it for 2^255 - 19 and lib/crypto/vesta.clvr for Pasta's q.
 //
 // `inv` runs 10 batches of 59 divsteps on the low word of (f, g), each batch giving a 2x2
 // matrix that is then applied to the full-width (f, g) and (d, e). 590 divsteps suffice for
 // 256-bit inputs, so the loop counts are fixed and nothing branches on the input. The
-// module's `updateDe` and `normalize` also serve vesta.clv's variable-time inverse.
+// module's `updateDe` and `normalize` also serve vesta.clvr's variable-time inverse.
 //
 // Full-width values are "signed62": five I64 limbs, limbs 0..3 in [0, 2^62), limb 4 signed,
 // value = sum l[i] * 2^(62 i). `>>` on a signed value is the arithmetic shift, so `x >> 63`

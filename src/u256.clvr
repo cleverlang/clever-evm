@@ -7,7 +7,7 @@ package evm
 // operations read the word as two's complement, DIV/MOD/SDIV/SMOD/ADDMOD/MULMOD by zero
 // give zero. Nothing here traps or allocates: every shift amount is masked or branched on,
 // every division has a nonzero divisor on its path, every array index is in range by its
-// loop bound or a mask. The laws of src/laws.clv are stated over these functions.
+// loop bound or a mask. The laws of src/laws.clvr are stated over these functions.
 
 data U256(val w0: U64, val w1: U64, val w2: U64, val w3: U64)
 
@@ -729,7 +729,7 @@ fun addmod256(a: U256, b: U256, n: U256): U256 {
   rem512byN(r0, r1, r2, r3, 1u64, 0u64, 0u64, 0u64, n)
 }
 
-// the full 512-bit product a * b, limbs least significant first (kept for world.clv)
+// the full 512-bit product a * b, limbs least significant first (kept for world.clvr)
 fun mulFull(a: U256, b: U256, out: &mut Array<U64, 8>) {
   val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
   val b0 = b.w0

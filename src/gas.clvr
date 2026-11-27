@@ -1,7 +1,7 @@
 package evm
 
 // Memory gas (Yellow Paper Appendix H, execution-specs gas.py): the pure functions the
-// interpreter charges with and src/laws.clv states laws about.
+// interpreter charges with and src/laws.clvr states laws about.
 
 inline fun words(n: U64): U64 = (n >> 5) +% (if ((n & 31u64) != 0u64) { 1u64 } else { 0u64 })
 

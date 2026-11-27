@@ -1,4 +1,4 @@
-// Vendored from cleverlang lib/crypto/weierstrass.clv at 1e23a4d5 (package crypto -> evm), with the
+// Vendored from cleverlang lib/crypto/weierstrass.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (wrapping arithmetic where the value
 // provably fits, a zero-divisor guard in charDiv, a range guard in shr, no `requires` on
 // negInvWord): tools/vendor_diff.sh shows the changes.
@@ -6,9 +6,9 @@ package evm
 
 // Short Weierstrass curves y^2 = x^3 + a x + b over a field F, with a prime-order group of
 // order n whose scalars live in the field S: `module ShortWeierstrass(F, S, A, B, GX, GY)`.
-// F is any instance with the field interface of `MontField` (lib/crypto/montfield.clv),
+// F is any instance with the field interface of `MontField` (lib/crypto/montfield.clvr),
 // so the same code serves secp256k1, P-256, P-384 and BLS12-381's G1 over a prime field,
-// and BLS12-381's G2 over the quadratic extension (lib/crypto/towers.clv). A, B and the
+// and BLS12-381's G2 over the quadratic extension (lib/crypto/towers.clvr). A, B and the
 // generator (GX, GY) are given as plain integers (or plain pairs over Fp2) and converted at
 // compile time.
 //

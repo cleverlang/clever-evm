@@ -2,7 +2,7 @@ package evm
 
 // Laws over the shipped functions, proven by the Clever kernel (`clever prove`: `proof by
 // bv` bit-blasts the claim, a SAT solver refutes its negation, the kernel checks the LRAT
-// certificate; no `sorry`). src/tested.clv holds the laws that are property-tested only
+// certificate; no `sorry`). src/tested.clvr holds the laws that are property-tested only
 // (division and the modular operations, whose 128/64-bit divisions inside the Knuth loop
 // are beyond bit-blasting); docs/DESIGN.md §6 lists which is which.
 

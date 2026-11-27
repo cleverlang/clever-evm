@@ -1,4 +1,4 @@
-// Vendored from cleverlang lib/crypto/montfield.clv at 1e23a4d5 (package crypto -> evm), with the
+// Vendored from cleverlang lib/crypto/montfield.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (wrapping arithmetic where the value
 // provably fits, a zero-divisor guard in charDiv, a range guard in shr, no `requires` on
 // negInvWord): tools/vendor_diff.sh shows the changes.
@@ -25,7 +25,7 @@ package evm
 //     makes the round (t >> 64) + k ((m + 1) >> 64): P-256's words of (m + 1) >> 64 are
 //     2^32, 0 and 2^64 - 2^32 + 1, so a round is two products instead of eight.
 //
-// Inversion: `inv` is Bernstein-Yang safegcd (lib/crypto/safegcd.clv generalised to L
+// Inversion: `inv` is Bernstein-Yang safegcd (lib/crypto/safegcd.clvr generalised to L
 // signed 62-bit limbs, L = BITS / 62 + 1), constant time; `invFermat` is a^(m-2), the slow
 // and obviously correct path. Square roots: p = 3 mod 4 and p = 5 mod 8 by one
 // exponentiation, otherwise the constant-time Tonelli-Shanks of RFC 9380 Appendix I.4. All
@@ -351,7 +351,7 @@ module MontField(N: U32, M: Array<U64, N>) {
   // CIOS for any modulus: per limb of b, one row t += a * b[i],
   // then one reduction round t <- (t + k m) / 2^64. Each is two carry chains, the low
   // halves of the products through one and the high halves (`mulHi`) through the other, as
-  // in lib/crypto/pasta.clv. t is N words plus `hi`, the word N (at most 2 before a row).
+  // in lib/crypto/pasta.clvr. t is N words plus `hi`, the word N (at most 2 before a row).
   inline fun mulCarry(a: &Array<U64, N>, b: &Array<U64, N>): Array<U64, N> {
     var t: Array<U64, N> = [0; N]
     var hi = 0u64
@@ -491,7 +491,7 @@ module MontField(N: U32, M: Array<U64, N>) {
   // the high half). `redc` takes a wide value to the element w / R mod m, so a sum of
   // products pays one Montgomery reduction instead of one per product (lazy reduction:
   // Aranha, Karabina, Longa, Gebotys and Lopez, EUROCRYPT 2011; blst's fp12_tower.c). The
-  // extension fields build theirs from these (lib/crypto/towers.clv). Offered when
+  // extension fields build theirs from these (lib/crypto/towers.clvr). Offered when
   // 4 m < R (HASW): then (a + a')(b + b') for unreduced sums of elements is below m R too.
   //
   // Bounds, each kept by construction (nothing is checked at run time, nothing assumed):
@@ -613,7 +613,7 @@ module MontField(N: U32, M: Array<U64, N>) {
     out
   }
 
-  // The field interface's maps for towers (lib/crypto/towers.clv): the p-power Frobenius
+  // The field interface's maps for towers (lib/crypto/towers.clvr): the p-power Frobenius
   // is the identity on GF(p); a prime field has no generator over a subfield, so
   // `mulByGen` is the identity too (towers built on GF(p) never call it).
   inline fun frob(a: Array<U64, N>): Array<U64, N> = a
@@ -744,7 +744,7 @@ module MontField(N: U32, M: Array<U64, N>) {
     e[0] = 1
     var zeta = -1i64
     for (i in 0u32 until BATCHES) {
-      val t = gcdSteps(zeta, f[0], g[0])      // lib/crypto/safegcd.clv
+      val t = gcdSteps(zeta, f[0], g[0])      // lib/crypto/safegcd.clvr
       zeta = t[0]
       updateDe(d, e, t)
       updateFg(f, g, t)
@@ -1001,7 +1001,7 @@ module MontField(N: U32, M: Array<U64, N>) {
   // ---- P-256 on secret limbs: the twins of `wideSq` and `redcP256` ---------------------
   //
   // ECDH multiplies secret points, so the products of P-256's Jacobian doubling and
-  // addition (lib/crypto/weierstrass.clv) run here; functions are not polymorphic in
+  // addition (lib/crypto/weierstrass.clvr) run here; functions are not polymorphic in
   // secrecy (SPEC-v1 §9.2), so these repeat the public ones line for line.
 
   // The 2N-word square (`wideSq`).

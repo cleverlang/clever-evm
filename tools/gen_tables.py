@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates src/optable.clv: the Cancun/Prague opcode table.
+"""Generates src/optable.clvr: the Cancun/Prague opcode table.
 
 Each entry packs, for one opcode:
   bits  0..15  static gas (the part every execution pays before the opcode runs; the
@@ -7,17 +7,17 @@ Each entry packs, for one opcode:
   bits 16..23  stack items the opcode needs (pops)
   bits 24..34  the largest stack height before the opcode that does not overflow 1024
   bit  40      defined (an undefined opcode is INVALID: all gas, exceptional halt)
-  bits 44..48  stack items the opcode pushes (src/laws.clv: the height stays within 1024)
+  bits 44..48  stack items the opcode pushes (src/laws.clvr: the height stays within 1024)
 
 Source: execution-specs src/ethereum/prague/vm/instructions/__init__.py and gas.py.
-    tools/gen_tables.py            write src/optable.clv
-    tools/gen_tables.py --check    exit 1 when src/optable.clv differs
+    tools/gen_tables.py            write src/optable.clvr
+    tools/gen_tables.py --check    exit 1 when src/optable.clvr differs
 """
 import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "src", "optable.clv")
+OUT = os.path.join(ROOT, "src", "optable.clvr")
 
 # name, opcode, static gas, pops, pushes
 OPS = [
@@ -91,7 +91,7 @@ def main():
     if "--check" in sys.argv:
         cur = open(OUT).read() if os.path.exists(OUT) else ""
         if cur != text:
-            print("src/optable.clv differs from tools/gen_tables.py")
+            print("src/optable.clvr differs from tools/gen_tables.py")
             sys.exit(1)
         print("tables: ok")
         return
