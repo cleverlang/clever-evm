@@ -4,6 +4,9 @@
 // address as `addr:balance:nonce:codehash:k=v.k=v`. `unsupported` when the engine reports
 // ST_UNSUPPORTED (a precompile other than identity), `host N` / `invalid N` otherwise.
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE   // libproc.h (the counters) needs the BSD types
+#endif
 #include "clever_evm.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +84,19 @@ static __attribute__((unused)) int cmp_slot(const void *x, const void *y) {
   return 0;
 }
 
+
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <unistd.h>
+// retired instructions and cycles of this process so far (TXBENCH_COUNTERS=1 prints them per tx)
+static void counters(unsigned long long *ins, unsigned long long *cyc) {
+  struct rusage_info_v4 r;
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0) { *ins = r.ri_instructions; *cyc = r.ri_cycles; }
+  else { *ins = 0; *cyc = 0; }
+}
+#else
+static void counters(unsigned long long *ins, unsigned long long *cyc) { *ins = 0; *cyc = 0; }
+#endif
 
 static double now(void) {
   struct timespec t;
@@ -171,9 +187,10 @@ int main(int argc, char **argv) {
   memcpy(ct0, ct, 64);
   uint64_t r = 0, gas_first = 0, st_first = 0;
   long warm = iters / 10 > 0 ? iters / 10 : 1;
+  unsigned long long i0 = 0, k0 = 0, i1 = 0, k1 = 0;
   double t0 = 0;
   for (long i = 0; i < warm + iters; i++) {
-    if (i == warm) t0 = now();
+    if (i == warm) { counters(&i0, &k0); t0 = now(); }
     r = clever_evm_transact(0, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, atw, st, stw, tt, ttw,
                             ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W, stk, mem, MEM_B,
                             inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
@@ -189,6 +206,9 @@ int main(int argc, char **argv) {
     }
   }
   double ns = (now() - t0) / iters;
+  counters(&i1, &k1);
+  if (getenv("TXBENCH_COUNTERS") && i1)
+    fprintf(stderr, "per tx: %.0f instructions, %.0f cycles\n", (double)(i1 - i0) / iters, (double)(k1 - k0) / iters);
   if (r == 64) fprintf(stderr, "txbench: host status %llu\n", (unsigned long long)out[1]);
   printf("%.1f %llu %s\n", ns, (unsigned long long)out[2],
          r != 0 ? "invalid" : out[1] <= 1 ? "ok" : out[1] == 2 ? "revert" : "halt");

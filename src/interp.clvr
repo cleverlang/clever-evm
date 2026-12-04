@@ -500,6 +500,21 @@ fun coldOp(op: U32, cs: &mut Array<U64, 16>, cpad: &Slice<U8>, jd: &Slice<U64>, 
 // ---- the loop ----
 
 // Runs one frame from pc 0 with `gas`; writes the outcome to res (R_*), returns the status.
+// The checks before an instruction with OPTAB row `info`, at stack height sp with gas left:
+// the opcode is defined, need <= sp <= limit (one unsigned compare: limit >= need for every
+// defined op), and its static gas is there. Returns (0, gas less the static gas), or the
+// status of the first check that fails and the gas unchanged.
+inline fun opPre(info: U64, sp: U64, gas: U64): (U64, U64) {
+  if ((info >> 40) == 0u64) { return (ST_INVALID, gas) }
+  val need = (info >> 16) & 0xFFu64
+  if (sp -% need > ((info >> 24) & 0x7FFu64) -% need) {
+    return (if (sp < need) { ST_UNDERFLOW } else { ST_OVERFLOW }, gas)
+  }
+  val g = info & 0xFFFFu64
+  if (gas < g) { return (ST_OOG, gas) }
+  (0u64, gas -% g)
+}
+
 fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>, gas0: U64,
                 stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
                 logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, jr: &mut Slice<U64>,
@@ -543,62 +558,63 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
   for (it in 0u64 until iters) {
     if (pc >= codeLen) { status = ST_STOP; break }
     val op = cpad[pc].toU32()
-    val info = OPTAB[op & 255u32]
-    if ((info >> 40) == 0u64) { status = ST_INVALID; break }
-    // need <= sp <= limit, as one unsigned compare (limit >= need for every defined op)
-    val need = (info >> 16) & 0xFFu64
-    if (sp -% need > ((info >> 24) & 0x7FFu64) -% need) {
-      status = if (sp < need) { ST_UNDERFLOW } else { ST_OVERFLOW }
-      break
-    }
-    val g = info & 0xFFFFu64
-    if (gas < g) { status = ST_OOG; break }
-    gas = gas -% g
+    // Each arm starts with opPre on its own row of OPTAB: the checks before an instruction, in
+    // the order they are specified. An arm for one opcode names it, so the C compiler folds the
+    // row to constants (an arm's checks become a compare with its stack need and a subtract of
+    // its gas), and the dispatch is only the load of the opcode and the jump.
     val top = sp -% 1u64
     var npc = pc +% 1u64
     when (op) {
-      OP_PUSH0 -> { sset(stk, sp, z256()); sp = sp +% 1u64 }
+      OP_PUSH0 -> { val (e0, g0) = opPre(OPTAB[OP_PUSH0], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, z256()); sp = sp +% 1u64 }
       OP_PUSH1 -> {
+        val (e0, g0) = opPre(OPTAB[OP_PUSH1], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         sset(stk, sp, u256(cpad[pc + 1u64].toU64()))
         sp = sp +% 1u64
         npc = pc +% 2u64
       }
       OP_PUSH2 -> {
+        val (e0, g0) = opPre(OPTAB[OP_PUSH2], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         sset(stk, sp, u256((cpad[pc + 1u64].toU64() << 8) | cpad[pc + 2u64].toU64()))
         sp = sp +% 1u64
         npc = pc +% 3u64
       }
       OP_PUSH32 -> {
+        val (e0, g0) = opPre(OPTAB[OP_PUSH32], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val p = pc + 1u64
         sset(stk, sp, U256(cpad.loadBe64(p + 24u64), cpad.loadBe64(p + 16u64), cpad.loadBe64(p + 8u64), cpad.loadBe64(p)))
         sp = sp +% 1u64
         npc = pc +% 33u64
       }
       OP_PUSH3, OP_PUSH4, OP_PUSH5, OP_PUSH6, OP_PUSH7, OP_PUSH8, OP_PUSH9, OP_PUSH10, OP_PUSH11, OP_PUSH12, OP_PUSH13, OP_PUSH14, OP_PUSH15, OP_PUSH16, OP_PUSH17, OP_PUSH18, OP_PUSH19, OP_PUSH20, OP_PUSH21, OP_PUSH22, OP_PUSH23, OP_PUSH24, OP_PUSH25, OP_PUSH26, OP_PUSH27, OP_PUSH28, OP_PUSH29, OP_PUSH30, OP_PUSH31 -> {
+        val (e0, g0) = opPre(OPTAB[op & 255u32], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val n = (op -% 0x5Fu32).toU64()
         sset(stk, sp, pushValue(cpad, pc +% 1u64, n))
         sp = sp +% 1u64
         npc = pc +% 1u64 +% n
       }
-      OP_DUP1 -> { sset(stk, sp, sget(stk, top)); sp = sp +% 1u64 }
-      OP_DUP2 -> { sset(stk, sp, sget(stk, top -% 1u64)); sp = sp +% 1u64 }
+      OP_DUP1 -> { val (e0, g0) = opPre(OPTAB[OP_DUP1], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, sget(stk, top)); sp = sp +% 1u64 }
+      OP_DUP2 -> { val (e0, g0) = opPre(OPTAB[OP_DUP2], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, sget(stk, top -% 1u64)); sp = sp +% 1u64 }
       OP_DUP3, OP_DUP4, OP_DUP5, OP_DUP6, OP_DUP7, OP_DUP8, OP_DUP9, OP_DUP10, OP_DUP11, OP_DUP12, OP_DUP13, OP_DUP14, OP_DUP15, OP_DUP16 -> {
+        val (e0, g0) = opPre(OPTAB[op & 255u32], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         sset(stk, sp, sget(stk, sp -% (op -% 0x7Fu32).toU64()))
         sp = sp +% 1u64
       }
       OP_SWAP1 -> {
+        val (e0, g0) = opPre(OPTAB[OP_SWAP1], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val a = sget(stk, top)
         val i = top -% 1u64
         sset(stk, top, sget(stk, i))
         sset(stk, i, a)
       }
       OP_SWAP2, OP_SWAP3, OP_SWAP4, OP_SWAP5, OP_SWAP6, OP_SWAP7, OP_SWAP8, OP_SWAP9, OP_SWAP10, OP_SWAP11, OP_SWAP12, OP_SWAP13, OP_SWAP14, OP_SWAP15, OP_SWAP16 -> {
+        val (e0, g0) = opPre(OPTAB[op & 255u32], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val n = (op -% 0x8Fu32).toU64()
         val a = sget(stk, top)
         sset(stk, top, sget(stk, top -% n))
         sset(stk, top -% n, a)
       }
       OP_KECCAK256 -> {
+        val (e0, g0) = opPre(OPTAB[OP_KECCAK256], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val off = sget(stk, top)
         val len = sget(stk, top -% 1u64)
         if (isZero(len)) {
@@ -621,13 +637,14 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
           sp = top
         }
       }
-      OP_STOP -> { status = ST_STOP; break }
-      OP_ADD -> { sset(stk, top -% 1u64, add256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_MUL -> { sset(stk, top -% 1u64, mul256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SUB -> { sset(stk, top -% 1u64, sub256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_DIV -> { sset(stk, top -% 1u64, div256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SDIV -> { sset(stk, top -% 1u64, sdiv256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_STOP -> { val (e0, g0) = opPre(OPTAB[OP_STOP], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; status = ST_STOP; break }
+      OP_ADD -> { val (e0, g0) = opPre(OPTAB[OP_ADD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, add256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_MUL -> { val (e0, g0) = opPre(OPTAB[OP_MUL], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, mul256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SUB -> { val (e0, g0) = opPre(OPTAB[OP_SUB], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, sub256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_DIV -> { val (e0, g0) = opPre(OPTAB[OP_DIV], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, div256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SDIV -> { val (e0, g0) = opPre(OPTAB[OP_SDIV], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, sdiv256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
       OP_MOD -> {
+        val (e0, g0) = opPre(OPTAB[OP_MOD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val a = sget(stk, top)
         val b = sget(stk, top -% 1u64)
         // Fast inline path for b >= 2^255 (e.g. secp256k1 p in arith256)
@@ -638,36 +655,39 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
         }
         sp = top
       }
-      OP_SMOD -> { sset(stk, top -% 1u64, smod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SMOD -> { val (e0, g0) = opPre(OPTAB[OP_SMOD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, smod256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
       OP_ADDMOD -> {
+        val (e0, g0) = opPre(OPTAB[OP_ADDMOD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         sset(stk, top -% 2u64, addmod256(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64)))
         sp = top -% 1u64
       }
       OP_MULMOD -> {
+        val (e0, g0) = opPre(OPTAB[OP_MULMOD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         sset(stk, top -% 2u64, mulmod256Cached(sget(stk, top), sget(stk, top -% 1u64), sget(stk, top -% 2u64), mm))
         sp = top -% 1u64
       }
-      OP_SIGNEXTEND -> { sset(stk, top -% 1u64, signextend256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_LT -> { sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
-      OP_GT -> { sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
-      OP_SLT -> { sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
-      OP_SGT -> { sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
-      OP_EQ -> { sset(stk, top -% 1u64, u256(if (eq256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
-      OP_ISZERO -> { sset(stk, top, u256(if (isZero(sget(stk, top))) { 1u64 } else { 0u64 })) }
-      OP_AND -> { sset(stk, top -% 1u64, and256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_OR -> { sset(stk, top -% 1u64, or256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_XOR -> { sset(stk, top -% 1u64, xor256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_NOT -> { sset(stk, top, not256(sget(stk, top))) }
-      OP_BYTE -> { sset(stk, top -% 1u64, byte256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
-      OP_SHL -> { sset(stk, top -% 1u64, shl256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
-      OP_SHR -> { sset(stk, top -% 1u64, shr256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
-      OP_SAR -> { sset(stk, top -% 1u64, sar256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
-      OP_ADDRESS -> { sset(stk, sp, envWord(env, ENV_ADDRESS)); sp = sp +% 1u64 }
-      OP_CALLER -> { sset(stk, sp, envWord(env, ENV_CALLER)); sp = sp +% 1u64 }
-      OP_CALLVALUE -> { sset(stk, sp, envWord(env, ENV_CALLVALUE)); sp = sp +% 1u64 }
-      OP_CALLDATALOAD -> { sset(stk, top, loadPadded(input, sget(stk, top))) }
-      OP_POP -> { sp = top }
+      OP_SIGNEXTEND -> { val (e0, g0) = opPre(OPTAB[OP_SIGNEXTEND], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, signextend256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_LT -> { val (e0, g0) = opPre(OPTAB[OP_LT], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
+      OP_GT -> { val (e0, g0) = opPre(OPTAB[OP_GT], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, u256(if (lt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
+      OP_SLT -> { val (e0, g0) = opPre(OPTAB[OP_SLT], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
+      OP_SGT -> { val (e0, g0) = opPre(OPTAB[OP_SGT], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, u256(if (slt256(sget(stk, top -% 1u64), sget(stk, top))) { 1u64 } else { 0u64 })); sp = top }
+      OP_EQ -> { val (e0, g0) = opPre(OPTAB[OP_EQ], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, u256(if (eq256(sget(stk, top), sget(stk, top -% 1u64))) { 1u64 } else { 0u64 })); sp = top }
+      OP_ISZERO -> { val (e0, g0) = opPre(OPTAB[OP_ISZERO], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top, u256(if (isZero(sget(stk, top))) { 1u64 } else { 0u64 })) }
+      OP_AND -> { val (e0, g0) = opPre(OPTAB[OP_AND], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, and256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_OR -> { val (e0, g0) = opPre(OPTAB[OP_OR], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, or256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_XOR -> { val (e0, g0) = opPre(OPTAB[OP_XOR], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, xor256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_NOT -> { val (e0, g0) = opPre(OPTAB[OP_NOT], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top, not256(sget(stk, top))) }
+      OP_BYTE -> { val (e0, g0) = opPre(OPTAB[OP_BYTE], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, byte256(sget(stk, top), sget(stk, top -% 1u64))); sp = top }
+      OP_SHL -> { val (e0, g0) = opPre(OPTAB[OP_SHL], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, shl256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
+      OP_SHR -> { val (e0, g0) = opPre(OPTAB[OP_SHR], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, shr256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
+      OP_SAR -> { val (e0, g0) = opPre(OPTAB[OP_SAR], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top -% 1u64, sar256(sget(stk, top -% 1u64), sget(stk, top))); sp = top }
+      OP_ADDRESS -> { val (e0, g0) = opPre(OPTAB[OP_ADDRESS], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, envWord(env, ENV_ADDRESS)); sp = sp +% 1u64 }
+      OP_CALLER -> { val (e0, g0) = opPre(OPTAB[OP_CALLER], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, envWord(env, ENV_CALLER)); sp = sp +% 1u64 }
+      OP_CALLVALUE -> { val (e0, g0) = opPre(OPTAB[OP_CALLVALUE], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, envWord(env, ENV_CALLVALUE)); sp = sp +% 1u64 }
+      OP_CALLDATALOAD -> { val (e0, g0) = opPre(OPTAB[OP_CALLDATALOAD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, top, loadPadded(input, sget(stk, top))) }
+      OP_POP -> { val (e0, g0) = opPre(OPTAB[OP_POP], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sp = top }
       OP_MLOAD -> {
+        val (e0, g0) = opPre(OPTAB[OP_MLOAD], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val off = sget(stk, top)
         if (fits64(off) && off.w0 <= msize && msize - off.w0 >= 32u64) {
           sset(stk, top, memLoad(mem, off.w0))
@@ -680,6 +700,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
         }
       }
       OP_MSTORE -> {
+        val (e0, g0) = opPre(OPTAB[OP_MSTORE], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val off = sget(stk, top)
         if (fits64(off) && off.w0 <= msize && msize - off.w0 >= 32u64) {
           memStore(mem, off.w0, sget(stk, top -% 1u64))
@@ -693,6 +714,7 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
         sp = top -% 1u64
       }
       OP_MSTORE8 -> {
+        val (e0, g0) = opPre(OPTAB[OP_MSTORE8], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val off = sget(stk, top)
         val (ms, g2, m2) = memExpand(mem, msize, gas, off, u256(1u64))
         if (ms != 0u64) { status = ms; break }
@@ -702,12 +724,14 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
         sp = top -% 1u64
       }
       OP_JUMP -> {
+        val (e0, g0) = opPre(OPTAB[OP_JUMP], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val d = sget(stk, top)
         if (!isJumpdest(jd, codeLen, d)) { status = ST_BAD_JUMP; break }
         npc = d.w0
         sp = top
       }
       OP_JUMPI -> {
+        val (e0, g0) = opPre(OPTAB[OP_JUMPI], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         val d = sget(stk, top)
         val c = sget(stk, top -% 1u64)
         sp = top -% 1u64
@@ -716,11 +740,12 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
           npc = d.w0
         }
       }
-      OP_PC -> { sset(stk, sp, u256(pc)); sp = sp +% 1u64 }
-      OP_MSIZE -> { sset(stk, sp, u256(msize)); sp = sp +% 1u64 }
-      OP_GAS -> { sset(stk, sp, u256(gas)); sp = sp +% 1u64 }
-      OP_JUMPDEST -> { }
+      OP_PC -> { val (e0, g0) = opPre(OPTAB[OP_PC], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, u256(pc)); sp = sp +% 1u64 }
+      OP_MSIZE -> { val (e0, g0) = opPre(OPTAB[OP_MSIZE], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, u256(msize)); sp = sp +% 1u64 }
+      OP_GAS -> { val (e0, g0) = opPre(OPTAB[OP_GAS], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, u256(gas)); sp = sp +% 1u64 }
+      OP_JUMPDEST -> { val (e0, g0) = opPre(OPTAB[OP_JUMPDEST], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0 }
       else -> {
+        val (e0, g0) = opPre(OPTAB[op & 255u32], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize
         coldOp(op, cs, cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr)
         sp = cs[1]; gas = cs[2]; msize = cs[3]

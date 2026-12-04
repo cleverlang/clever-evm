@@ -151,6 +151,22 @@ fn run_tx(line: &str) -> String {
     heads.join(" ; ")
 }
 
+/// Retired instructions and cycles of this process so far (macOS proc_pid_rusage,
+/// RUSAGE_INFO_V4: ri_instructions at byte 248, ri_cycles at 256), or None elsewhere.
+#[cfg(target_os = "macos")]
+fn counters() -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        fn getpid() -> i32;
+    }
+    let mut b = [0u64; 37];
+    (unsafe { proc_pid_rusage(getpid(), 4, b.as_mut_ptr()) } == 0).then(|| (b[31], b[32]))
+}
+#[cfg(not(target_os = "macos"))]
+fn counters() -> Option<(u64, u64)> {
+    None
+}
+
 fn txbench(path: &str, iters: u64) {
     let line = std::fs::read_to_string(path).unwrap();
     let (spec, accs, txs) = split(line.trim());
@@ -161,6 +177,7 @@ fn txbench(path: &str, iters: u64) {
         let r = evm.transact(&tx).unwrap().discard();
         std::hint::black_box(&r);
     }
+    let c0 = counters();
     let t0 = Instant::now();
     for _ in 0..iters {
         let r = evm.transact(&tx).unwrap().discard();
@@ -169,6 +186,11 @@ fn txbench(path: &str, iters: u64) {
         std::hint::black_box(&r);
     }
     let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+    if let (Some((i0, k0)), Some((i1, k1))) = (c0, counters()) {
+        if std::env::var_os("EVM2REF_COUNTERS").is_some() {
+            eprintln!("per tx: {:.0} instructions, {:.0} cycles", (i1 - i0) as f64 / iters as f64, (k1 - k0) as f64 / iters as f64);
+        }
+    }
     println!("{:.1} {} {}", ns, used, status);
 }
 
