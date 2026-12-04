@@ -9,6 +9,9 @@
 //! front selects Prague, otherwise Cancun. The block, the gas price (10) and the chain are
 //! revmref's, so the three engines (clever-evm, revm, evm2) run the same transaction.
 //!
+//! Keccak: evm2's default build caches Keccak-256 results process-wide (see main); a repeated
+//! transaction then finds its hashes instead of computing them.
+//!
 //! Timed scope, as revmref's: one `Evm` over the prestate, and per iteration `transact` then
 //! `discard` (the state diff is dropped, so each iteration starts from the prestate). Jump
 //! analysis is done when the code is loaded, outside the timed loop (as evm2's own benches do).
@@ -170,6 +173,12 @@ fn txbench(path: &str, iters: u64) {
 }
 
 fn main() {
+    // alloy-primitives' process-global Keccak cache (keccak-cache-global, on in evm2's default
+    // features): 2^17 entries unless EVM2REF_KECCAK_CACHE gives another power of two. A small
+    // one (256) makes a repeated transaction compute its hashes instead of finding them.
+    if let Some(n) = std::env::var("EVM2REF_KECCAK_CACHE").ok().filter(|n| !n.is_empty()) {
+        alloy_primitives::utils::init_keccak_cache(n.parse().unwrap());
+    }
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("tx") => {

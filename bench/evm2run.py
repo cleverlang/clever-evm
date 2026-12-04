@@ -17,6 +17,11 @@ Then each engine runs ROUNDS times, alternating which goes first, ITERS transact
 
     tools/heavy.sh python3 -I bench/evm2run.py [--rounds 5] [--only NAME,NAME] [--revm] [--json OUT]
         [--evm2 ref/evm2/evm2ref-stable]
+
+evm2's default build caches Keccak-256 results process-wide (alloy-primitives keccak-cache-global,
+2^17 entries), so a repeated transaction finds its hashes instead of computing them. Set
+EVM2REF_KECCAK_CACHE=256 to time evm2 computing them (a cache too small to hold them); the
+JSON records which.
 """
 import argparse
 import json
@@ -141,7 +146,8 @@ def main():
     w = sum(r["verdict"] == "win" for r in rows); l = sum(r["verdict"] == "loss" for r in rows)
     print(f"\n{w} wins, {len(rows) - w - l} ties, {l} losses over {len(rows)} cases; {len(skipped)} not run")
     if a.json:
-        json.dump({"rows": rows, "not_run": skipped, "evm2": os.path.basename(a.evm2)}, open(a.json, "w"), indent=1)
+        json.dump({"rows": rows, "not_run": skipped, "evm2": os.path.basename(a.evm2),
+                   "evm2_keccak_cache": os.environ.get("EVM2REF_KECCAK_CACHE") or "default (2^17)"}, open(a.json, "w"), indent=1)
 
 
 if __name__ == "__main__":

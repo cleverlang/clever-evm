@@ -1,0 +1,1908 @@
+{
+ "rows": [
+  {
+   "name": "weth",
+   "gas": 51318,
+   "status": "ok",
+   "clever_ns": 1119.4,
+   "evm2_ns": 620.4,
+   "evm2_over_clever": 0.5542254779346077,
+   "verdict": "loss",
+   "clever_runs": [
+    1117.1,
+    1126.5,
+    1119.4
+   ],
+   "evm2_runs": [
+    620.4,
+    623.7,
+    617.2
+   ],
+   "iters": 263458
+  },
+  {
+   "name": "fibonacci-calldata",
+   "gas": 84203,
+   "status": "ok",
+   "clever_ns": 19889.4,
+   "evm2_ns": 11447.2,
+   "evm2_over_clever": 0.5755427514153267,
+   "verdict": "loss",
+   "clever_runs": [
+    19846.7,
+    19889.4,
+    19904.9
+   ],
+   "evm2_runs": [
+    11447.2,
+    11511.9,
+    11424.0
+   ],
+   "iters": 27169
+  },
+  {
+   "name": "onchain-lm-v2",
+   "gas": 456640284,
+   "status": "ok",
+   "clever_ns": 196619666.7,
+   "evm2_ns": 101272264.0,
+   "evm2_over_clever": 0.5150668074039615,
+   "verdict": "loss",
+   "clever_runs": [
+    196619666.7,
+    196360666.7,
+    196823666.7
+   ],
+   "evm2_runs": [
+    101233903.0,
+    101272264.0,
+    101480027.7
+   ],
+   "iters": 3
+  },
+  {
+   "name": "snailtracer",
+   "gas": 205087902,
+   "status": "ok",
+   "clever_ns": 34011933.3,
+   "evm2_ns": 20131169.5,
+   "evm2_over_clever": 0.5918854809702924,
+   "verdict": "loss",
+   "clever_runs": [
+    34213533.3,
+    33799400.0,
+    34011933.3
+   ],
+   "evm2_runs": [
+    20131169.5,
+    20281586.1,
+    20019316.7
+   ],
+   "iters": 15
+  },
+  {
+   "name": "burntpix",
+   "gas": 92419348,
+   "status": "ok",
+   "clever_ns": 27474315.8,
+   "evm2_ns": 15142543.8,
+   "evm2_over_clever": 0.5511527169677507,
+   "verdict": "loss",
+   "clever_runs": [
+    27377000.0,
+    27619105.3,
+    27474315.8
+   ],
+   "evm2_runs": [
+    14998969.3,
+    15142543.8,
+    15392230.3
+   ],
+   "iters": 19
+  },
+  {
+   "name": "erc20_transfer",
+   "gas": 13529850,
+   "status": "ok",
+   "clever_ns": 2934779.7,
+   "evm2_ns": 935913.7,
+   "evm2_over_clever": 0.31890424347694646,
+   "verdict": "loss",
+   "clever_runs": [
+    2943769.5,
+    2934779.7,
+    2923016.9
+   ],
+   "evm2_runs": [
+    933808.6,
+    945379.1,
+    935913.7
+   ],
+   "iters": 295
+  },
+  {
+   "name": "factorial",
+   "gas": 87203,
+   "status": "ok",
+   "clever_ns": 21736.7,
+   "evm2_ns": 12024.2,
+   "evm2_over_clever": 0.5531750449700277,
+   "verdict": "loss",
+   "clever_runs": [
+    21563.6,
+    21800.7,
+    21736.7
+   ],
+   "evm2_runs": [
+    12024.2,
+    11987.3,
+    12185.1
+   ],
+   "iters": 26373
+  },
+  {
+   "name": "curve-stableswap-2pool",
+   "gas": 157780,
+   "status": "ok",
+   "clever_ns": 43975.0,
+   "evm2_ns": 24580.6,
+   "evm2_over_clever": 0.5589675952245594,
+   "verdict": "loss",
+   "clever_runs": [
+    44117.7,
+    43975.0,
+    43782.2
+   ],
+   "evm2_runs": [
+    24432.0,
+    24580.6,
+    24724.3
+   ],
+   "iters": 11933
+  },
+  {
+   "name": "hash_10k",
+   "gas": 2572907,
+   "status": "ok",
+   "clever_ns": 1682789.2,
+   "evm2_ns": 1460491.0,
+   "evm2_over_clever": 0.8678989620327965,
+   "verdict": "loss",
+   "clever_runs": [
+    1592730.4,
+    1682789.2,
+    1687446.1
+   ],
+   "evm2_runs": [
+    1459269.6,
+    1463378.5,
+    1460491.0
+   ],
+   "iters": 204
+  },
+  {
+   "name": "airdrop",
+   "gas": 23435,
+   "status": "ok",
+   "clever_ns": 389.6,
+   "evm2_ns": 344.9,
+   "evm2_over_clever": 0.8852669404517453,
+   "verdict": "loss",
+   "clever_runs": [
+    393.4,
+    387.8,
+    389.6
+   ],
+   "evm2_runs": [
+    344.9,
+    344.0,
+    346.5
+   ],
+   "iters": 480000
+  },
+  {
+   "name": "balancer_vault",
+   "gas": 61668,
+   "status": "ok",
+   "clever_ns": 13435.6,
+   "evm2_ns": 11388.6,
+   "evm2_over_clever": 0.8476435737890381,
+   "verdict": "loss",
+   "clever_runs": [
+    13499.5,
+    13317.1,
+    13435.6
+   ],
+   "evm2_runs": [
+    11129.9,
+    11388.6,
+    11549.9
+   ],
+   "iters": 18815
+  },
+  {
+   "name": "bswap64",
+   "gas": 21986,
+   "status": "ok",
+   "clever_ns": 635.0,
+   "evm2_ns": 484.2,
+   "evm2_over_clever": 0.7625196850393701,
+   "verdict": "loss",
+   "clever_runs": [
+    634.1,
+    635.8,
+    635.0
+   ],
+   "evm2_runs": [
+    477.1,
+    484.2,
+    485.4
+   ],
+   "iters": 385752
+  },
+  {
+   "name": "bswap64_opt",
+   "gas": 21836,
+   "status": "ok",
+   "clever_ns": 586.5,
+   "evm2_ns": 444.9,
+   "evm2_over_clever": 0.7585677749360613,
+   "verdict": "loss",
+   "clever_runs": [
+    586.0,
+    586.5,
+    587.5
+   ],
+   "evm2_runs": [
+    444.9,
+    448.2,
+    444.2
+   ],
+   "iters": 449977
+  },
+  {
+   "name": "counter",
+   "gas": 43363,
+   "status": "ok",
+   "clever_ns": 378.1,
+   "evm2_ns": 328.9,
+   "evm2_over_clever": 0.8698756942607775,
+   "verdict": "loss",
+   "clever_runs": [
+    378.1,
+    388.2,
+    377.1
+   ],
+   "evm2_runs": [
+    329.1,
+    328.9,
+    328.1
+   ],
+   "iters": 480000
+  },
+  {
+   "name": "curve_3pool",
+   "gas": 59630,
+   "status": "ok",
+   "clever_ns": 12374.6,
+   "evm2_ns": 7640.4,
+   "evm2_over_clever": 0.6174260178106766,
+   "verdict": "loss",
+   "clever_runs": [
+    12360.5,
+    12374.6,
+    12393.5
+   ],
+   "evm2_runs": [
+    7640.4,
+    7626.9,
+    7696.2
+   ],
+   "iters": 34068
+  },
+  {
+   "name": "curve_tricrypto2",
+   "gas": 100307,
+   "status": "ok",
+   "clever_ns": 29486.9,
+   "evm2_ns": 17949.0,
+   "evm2_over_clever": 0.6087109869128324,
+   "verdict": "loss",
+   "clever_runs": [
+    29430.2,
+    29544.5,
+    29486.9
+   ],
+   "evm2_runs": [
+    17930.9,
+    18030.6,
+    17949.0
+   ],
+   "iters": 14835
+  },
+  {
+   "name": "eip2935",
+   "gas": 43363,
+   "status": "ok",
+   "clever_ns": 360.7,
+   "evm2_ns": 305.4,
+   "evm2_over_clever": 0.8466869975048517,
+   "verdict": "loss",
+   "clever_runs": [
+    356.9,
+    360.7,
+    364.5
+   ],
+   "evm2_runs": [
+    304.7,
+    305.4,
+    308.3
+   ],
+   "iters": 526962
+  },
+  {
+   "name": "eip4788",
+   "gas": 25496,
+   "status": "ok",
+   "clever_ns": 359.1,
+   "evm2_ns": 326.6,
+   "evm2_over_clever": 0.9094959621275411,
+   "verdict": "loss",
+   "clever_runs": [
+    359.1,
+    359.6,
+    356.0
+   ],
+   "evm2_runs": [
+    328.1,
+    326.6,
+    325.6
+   ],
+   "iters": 490998
+  },
+  {
+   "name": "fiat_token",
+   "gas": 23445,
+   "status": "ok",
+   "clever_ns": 383.0,
+   "evm2_ns": 344.3,
+   "evm2_over_clever": 0.8989556135770236,
+   "verdict": "loss",
+   "clever_runs": [
+    383.0,
+    387.3,
+    380.6
+   ],
+   "evm2_runs": [
+    343.9,
+    344.4,
+    344.3
+   ],
+   "iters": 469704
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/100k_rounds",
+   "gas": 122716,
+   "status": "ok",
+   "clever_ns": 687222.0,
+   "evm2_ns": 605106.4,
+   "evm2_over_clever": 0.8805108101894293,
+   "verdict": "loss",
+   "clever_runs": [
+    687602.0,
+    685392.0,
+    687222.0
+   ],
+   "evm2_runs": [
+    613433.2,
+    604712.5,
+    605106.4
+   ],
+   "iters": 500
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/1024_rounds",
+   "gas": 23716,
+   "status": "ok",
+   "clever_ns": 7257.0,
+   "evm2_ns": 6427.8,
+   "evm2_over_clever": 0.88573790822654,
+   "verdict": "loss",
+   "clever_runs": [
+    7301.6,
+    7244.7,
+    7257.0
+   ],
+   "evm2_runs": [
+    6427.8,
+    6455.6,
+    6410.0
+   ],
+   "iters": 46351
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/10_rounds",
+   "gas": 22702,
+   "status": "ok",
+   "clever_ns": 287.2,
+   "evm2_ns": 294.7,
+   "evm2_over_clever": 1.0261142061281336,
+   "verdict": "tie",
+   "clever_runs": [
+    286.0,
+    290.1,
+    287.2
+   ],
+   "evm2_runs": [
+    295.5,
+    294.6,
+    294.7
+   ],
+   "iters": 696540
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/12_rounds",
+   "gas": 22704,
+   "status": "ok",
+   "clever_ns": 299.3,
+   "evm2_ns": 308.2,
+   "evm2_over_clever": 1.0297360507851654,
+   "verdict": "tie",
+   "clever_runs": [
+    298.6,
+    299.3,
+    300.6
+   ],
+   "evm2_runs": [
+    306.7,
+    308.2,
+    310.0
+   ],
+   "iters": 635189
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/200k_rounds",
+   "gas": 222716,
+   "status": "ok",
+   "clever_ns": 1374311.7,
+   "evm2_ns": 1207710.0,
+   "evm2_over_clever": 0.8787744439634765,
+   "verdict": "loss",
+   "clever_runs": [
+    1375323.9,
+    1368757.1,
+    1374311.7
+   ],
+   "evm2_runs": [
+    1207710.0,
+    1206829.1,
+    1211847.7
+   ],
+   "iters": 247
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/2_rounds",
+   "gas": 22694,
+   "status": "ok",
+   "clever_ns": 234.1,
+   "evm2_ns": 246.4,
+   "evm2_over_clever": 1.0525416488680053,
+   "verdict": "win",
+   "clever_runs": [
+    234.4,
+    233.7,
+    234.1
+   ],
+   "evm2_runs": [
+    244.9,
+    247.3,
+    246.4
+   ],
+   "iters": 675219
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/4_rounds",
+   "gas": 22864,
+   "status": "ok",
+   "clever_ns": 246.5,
+   "evm2_ns": 258.5,
+   "evm2_over_clever": 1.0486815415821502,
+   "verdict": "win",
+   "clever_runs": [
+    246.5,
+    250.4,
+    241.9
+   ],
+   "evm2_runs": [
+    258.5,
+    260.0,
+    258.5
+   ],
+   "iters": 675219
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/512_rounds",
+   "gas": 23204,
+   "status": "ok",
+   "clever_ns": 3730.4,
+   "evm2_ns": 3334.3,
+   "evm2_over_clever": 0.8938183572807206,
+   "verdict": "loss",
+   "clever_runs": [
+    3737.6,
+    3728.2,
+    3730.4
+   ],
+   "evm2_runs": [
+    3334.3,
+    3341.6,
+    3332.6
+   ],
+   "iters": 87804
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/64_rounds",
+   "gas": 22756,
+   "status": "ok",
+   "clever_ns": 656.0,
+   "evm2_ns": 622.5,
+   "evm2_over_clever": 0.9489329268292683,
+   "verdict": "loss",
+   "clever_runs": [
+    650.9,
+    656.0,
+    664.1
+   ],
+   "evm2_runs": [
+    622.5,
+    623.7,
+    619.5
+   ],
+   "iters": 385604
+  },
+  {
+   "name": "precompile-blake2/precompile/blake2/ethpandaops",
+   "gas": 22693,
+   "status": "ok",
+   "clever_ns": 223.6,
+   "evm2_ns": 241.8,
+   "evm2_over_clever": 1.0813953488372094,
+   "verdict": "win",
+   "clever_runs": [
+    223.6,
+    229.7,
+    219.1
+   ],
+   "evm2_runs": [
+    242.1,
+    241.8,
+    239.8
+   ],
+   "iters": 771208
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_add",
+   "gas": 24328,
+   "status": "ok",
+   "clever_ns": 225.8,
+   "evm2_ns": 217.4,
+   "evm2_over_clever": 0.9627989371124889,
+   "verdict": "loss",
+   "clever_runs": [
+    225.8,
+    228.5,
+    222.6
+   ],
+   "evm2_runs": [
+    219.6,
+    217.4,
+    217.1
+   ],
+   "iters": 800000
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_msm_1",
+   "gas": 23176,
+   "status": "ok",
+   "clever_ns": 211.5,
+   "evm2_ns": 216.4,
+   "evm2_over_clever": 1.0231678486997635,
+   "verdict": "tie",
+   "clever_runs": [
+    211.5,
+    216.9,
+    211.5
+   ],
+   "evm2_runs": [
+    216.4,
+    216.4,
+    216.3
+   ],
+   "iters": 938379
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_msm_128",
+   "gas": 298736,
+   "status": "ok",
+   "clever_ns": 2634.0,
+   "evm2_ns": 444.4,
+   "evm2_over_clever": 0.16871678056188305,
+   "verdict": "loss",
+   "clever_runs": [
+    2634.0,
+    2627.2,
+    2684.7
+   ],
+   "evm2_runs": [
+    442.0,
+    444.4,
+    454.6
+   ],
+   "iters": 568504
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_msm_2",
+   "gas": 25352,
+   "status": "ok",
+   "clever_ns": 236.4,
+   "evm2_ns": 222.7,
+   "evm2_over_clever": 0.9420473773265651,
+   "verdict": "loss",
+   "clever_runs": [
+    244.8,
+    235.4,
+    236.4
+   ],
+   "evm2_runs": [
+    222.6,
+    223.2,
+    222.7
+   ],
+   "iters": 831024
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_msm_256",
+   "gas": 576232,
+   "status": "ok",
+   "clever_ns": 5160.2,
+   "evm2_ns": 693.6,
+   "evm2_over_clever": 0.13441339482965778,
+   "verdict": "loss",
+   "clever_runs": [
+    5164.9,
+    5155.3,
+    5160.2
+   ],
+   "evm2_runs": [
+    693.4,
+    693.6,
+    695.1
+   ],
+   "iters": 366166
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_add",
+   "gas": 27644,
+   "status": "ok",
+   "clever_ns": 262.3,
+   "evm2_ns": 224.2,
+   "evm2_over_clever": 0.8547464735036218,
+   "verdict": "loss",
+   "clever_runs": [
+    262.3,
+    264.5,
+    260.7
+   ],
+   "evm2_runs": [
+    223.7,
+    225.2,
+    224.2
+   ],
+   "iters": 830334
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_msm_1",
+   "gas": 24840,
+   "status": "ok",
+   "clever_ns": 240.8,
+   "evm2_ns": 223.4,
+   "evm2_over_clever": 0.9277408637873754,
+   "verdict": "loss",
+   "clever_runs": [
+    231.3,
+    240.8,
+    240.9
+   ],
+   "evm2_runs": [
+    222.2,
+    223.4,
+    223.4
+   ],
+   "iters": 800000
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_msm_128",
+   "gas": 510780,
+   "status": "ok",
+   "clever_ns": 4683.0,
+   "evm2_ns": 644.8,
+   "evm2_over_clever": 0.1376895152679906,
+   "verdict": "loss",
+   "clever_runs": [
+    4683.0,
+    4694.3,
+    4625.5
+   ],
+   "evm2_runs": [
+    644.8,
+    658.4,
+    636.8
+   ],
+   "iters": 366166
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_msm_2",
+   "gas": 28656,
+   "status": "ok",
+   "clever_ns": 263.4,
+   "evm2_ns": 221.2,
+   "evm2_over_clever": 0.8397873955960516,
+   "verdict": "loss",
+   "clever_runs": [
+    261.3,
+    263.4,
+    264.6
+   ],
+   "evm2_runs": [
+    220.5,
+    221.6,
+    221.2
+   ],
+   "iters": 863806
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_msm_256",
+   "gas": 1000668,
+   "status": "ok",
+   "clever_ns": 9182.6,
+   "evm2_ns": 1075.9,
+   "evm2_over_clever": 0.11716725110535144,
+   "verdict": "loss",
+   "clever_runs": [
+    9022.3,
+    9187.6,
+    9182.6
+   ],
+   "evm2_runs": [
+    1077.0,
+    1075.9,
+    1074.0
+   ],
+   "iters": 260190
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/map_fp2_to_g2",
+   "gas": 22664,
+   "status": "ok",
+   "clever_ns": 212.5,
+   "evm2_ns": 221.9,
+   "evm2_over_clever": 1.0442352941176472,
+   "verdict": "win",
+   "clever_runs": [
+    212.5,
+    218.9,
+    211.8
+   ],
+   "evm2_runs": [
+    221.0,
+    221.9,
+    222.6
+   ],
+   "iters": 771803
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/map_fp_to_g1",
+   "gas": 21832,
+   "status": "ok",
+   "clever_ns": 210.6,
+   "evm2_ns": 221.5,
+   "evm2_over_clever": 1.0517568850902184,
+   "verdict": "win",
+   "clever_runs": [
+    218.3,
+    209.5,
+    210.6
+   ],
+   "evm2_runs": [
+    221.8,
+    220.9,
+    221.5
+   ],
+   "iters": 831024
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/pairing_1",
+   "gas": 25980,
+   "status": "ok",
+   "clever_ns": 247.5,
+   "evm2_ns": 223.7,
+   "evm2_over_clever": 0.9038383838383838,
+   "verdict": "loss",
+   "clever_runs": [
+    247.5,
+    249.7,
+    240.7
+   ],
+   "evm2_runs": [
+    224.8,
+    223.7,
+    222.9
+   ],
+   "iters": 831024
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/pairing_16",
+   "gas": 100596,
+   "status": "ok",
+   "clever_ns": 954.5,
+   "evm2_ns": 288.9,
+   "evm2_over_clever": 0.30267155578837085,
+   "verdict": "loss",
+   "clever_runs": [
+    960.7,
+    954.3,
+    954.5
+   ],
+   "evm2_runs": [
+    293.9,
+    287.2,
+    288.9
+   ],
+   "iters": 616903
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/pairing_2",
+   "gas": 30984,
+   "status": "ok",
+   "clever_ns": 294.5,
+   "evm2_ns": 226.9,
+   "evm2_over_clever": 0.7704584040747029,
+   "verdict": "loss",
+   "clever_runs": [
+    294.5,
+    291.8,
+    321.7
+   ],
+   "evm2_runs": [
+    226.3,
+    232.3,
+    226.9
+   ],
+   "iters": 831024
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/pairing_8",
+   "gas": 60876,
+   "status": "ok",
+   "clever_ns": 578.8,
+   "evm2_ns": 251.1,
+   "evm2_over_clever": 0.4338286109191431,
+   "verdict": "loss",
+   "clever_runs": [
+    579.2,
+    578.8,
+    577.2
+   ],
+   "evm2_runs": [
+    251.3,
+    250.7,
+    251.1
+   ],
+   "iters": 831024
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_add/ethpandaops",
+   "gas": 24316,
+   "status": "ok",
+   "clever_ns": 232.0,
+   "evm2_ns": 222.9,
+   "evm2_over_clever": 0.9607758620689656,
+   "verdict": "loss",
+   "clever_runs": [
+    230.5,
+    235.3,
+    232.0
+   ],
+   "evm2_runs": [
+    223.3,
+    222.9,
+    222.2
+   ],
+   "iters": 800000
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g1_msm/ethpandaops",
+   "gas": 23140,
+   "status": "ok",
+   "clever_ns": 218.4,
+   "evm2_ns": 222.5,
+   "evm2_over_clever": 1.0187728937728937,
+   "verdict": "tie",
+   "clever_runs": [
+    218.4,
+    214.5,
+    224.1
+   ],
+   "evm2_runs": [
+    222.7,
+    222.5,
+    222.3
+   ],
+   "iters": 981354
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_add/ethpandaops",
+   "gas": 27656,
+   "status": "ok",
+   "clever_ns": 262.4,
+   "evm2_ns": 224.9,
+   "evm2_over_clever": 0.8570884146341464,
+   "verdict": "loss",
+   "clever_runs": [
+    263.0,
+    259.2,
+    262.4
+   ],
+   "evm2_runs": [
+    225.1,
+    224.9,
+    223.6
+   ],
+   "iters": 831024
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/g2_msm/ethpandaops",
+   "gas": 24804,
+   "status": "ok",
+   "clever_ns": 233.8,
+   "evm2_ns": 222.3,
+   "evm2_over_clever": 0.9508126603934988,
+   "verdict": "loss",
+   "clever_runs": [
+    236.9,
+    233.8,
+    232.8
+   ],
+   "evm2_runs": [
+    222.4,
+    222.3,
+    220.0
+   ],
+   "iters": 900090
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/map_fp_to_g1/ethpandaops",
+   "gas": 21832,
+   "status": "ok",
+   "clever_ns": 207.6,
+   "evm2_ns": 219.2,
+   "evm2_over_clever": 1.0558766859344895,
+   "verdict": "win",
+   "clever_runs": [
+    212.9,
+    207.6,
+    202.8
+   ],
+   "evm2_runs": [
+    220.1,
+    219.2,
+    219.0
+   ],
+   "iters": 863806
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/map_fp2_to_g2/ethpandaops",
+   "gas": 22664,
+   "status": "ok",
+   "clever_ns": 213.5,
+   "evm2_ns": 219.0,
+   "evm2_over_clever": 1.0257611241217799,
+   "verdict": "tie",
+   "clever_runs": [
+    208.1,
+    213.5,
+    214.9
+   ],
+   "evm2_runs": [
+    219.2,
+    219.0,
+    218.6
+   ],
+   "iters": 863806
+  },
+  {
+   "name": "precompile-bls12-381/precompile/bls12_381/pairing/ethpandaops",
+   "gas": 25980,
+   "status": "ok",
+   "clever_ns": 243.1,
+   "evm2_ns": 220.0,
+   "evm2_over_clever": 0.9049773755656109,
+   "verdict": "loss",
+   "clever_runs": [
+    247.5,
+    241.9,
+    243.1
+   ],
+   "evm2_runs": [
+    220.4,
+    219.9,
+    220.0
+   ],
+   "iters": 939555
+  },
+  {
+   "name": "precompile-bn254/precompile/bn254/add",
+   "gas": 23198,
+   "status": "ok",
+   "clever_ns": 1756.1,
+   "evm2_ns": 1472.8,
+   "evm2_over_clever": 0.8386766129491487,
+   "verdict": "loss",
+   "clever_runs": [
+    1749.2,
+    1756.1,
+    1757.4
+   ],
+   "evm2_runs": [
+    1518.9,
+    1472.8,
+    1466.0
+   ],
+   "iters": 161203
+  },
+  {
+   "name": "precompile-bn254/precompile/bn254/mul",
+   "gas": 28536,
+   "status": "ok",
+   "clever_ns": 29337.4,
+   "evm2_ns": 20373.0,
+   "evm2_over_clever": 0.6944378165754292,
+   "verdict": "loss",
+   "clever_runs": [
+    29381.2,
+    29337.4,
+    29288.4
+   ],
+   "evm2_runs": [
+    20342.7,
+    20373.0,
+    20383.3
+   ],
+   "iters": 14089
+  },
+  {
+   "name": "precompile-bn254/precompile/bn254/pairing",
+   "gas": 140120,
+   "status": "ok",
+   "clever_ns": 1339340.7,
+   "evm2_ns": 331703.6,
+   "evm2_over_clever": 0.24766185332828308,
+   "verdict": "loss",
+   "clever_runs": [
+    1341039.8,
+    1339340.7,
+    1337349.6
+   ],
+   "evm2_runs": [
+    332790.1,
+    331703.6,
+    330688.2
+   ],
+   "iters": 904
+  },
+  {
+   "name": "precompile-bn254/precompile/bn254/add/ethpandaops",
+   "gas": 23198,
+   "status": "ok",
+   "clever_ns": 1748.2,
+   "evm2_ns": 1464.4,
+   "evm2_over_clever": 0.8376615947832056,
+   "verdict": "loss",
+   "clever_runs": [
+    1748.2,
+    1756.2,
+    1748.1
+   ],
+   "evm2_runs": [
+    1464.4,
+    1484.1,
+    1457.0
+   ],
+   "iters": 162399
+  },
+  {
+   "name": "precompile-bn254/precompile/bn254/mul/ethpandaops",
+   "gas": 28536,
+   "status": "ok",
+   "clever_ns": 29270.6,
+   "evm2_ns": 20526.3,
+   "evm2_over_clever": 0.7012599673392415,
+   "verdict": "loss",
+   "clever_runs": [
+    29270.6,
+    29341.4,
+    29243.8
+   ],
+   "evm2_runs": [
+    20525.6,
+    20527.5,
+    20526.3
+   ],
+   "iters": 13944
+  },
+  {
+   "name": "precompile-bn254/precompile/bn254/pairing/ethpandaops",
+   "gas": 7589276,
+   "status": "ok",
+   "clever_ns": 92020750.0,
+   "evm2_ns": 18687945.3,
+   "evm2_over_clever": 0.2030840359375467,
+   "verdict": "loss",
+   "clever_runs": [
+    92020750.0,
+    91918312.5,
+    92089187.5
+   ],
+   "evm2_runs": [
+    18707364.6,
+    18667622.4,
+    18687945.3
+   ],
+   "iters": 16
+  },
+  {
+   "name": "precompile-ecrecover/precompile/ecrecover",
+   "gas": 25676,
+   "status": "ok",
+   "clever_ns": 14966.8,
+   "evm2_ns": 14469.4,
+   "evm2_over_clever": 0.9667664430606409,
+   "verdict": "loss",
+   "clever_runs": [
+    15025.7,
+    14949.8,
+    14966.8
+   ],
+   "evm2_runs": [
+    14469.4,
+    14492.2,
+    14444.2
+   ],
+   "iters": 20950
+  },
+  {
+   "name": "precompile-ecrecover/precompile/ecrecover/ethpandaops",
+   "gas": 25676,
+   "status": "ok",
+   "clever_ns": 12594.2,
+   "evm2_ns": 13895.5,
+   "evm2_over_clever": 1.1033253402359815,
+   "verdict": "win",
+   "clever_runs": [
+    12591.8,
+    12594.2,
+    12611.1
+   ],
+   "evm2_runs": [
+    13864.1,
+    13913.3,
+    13895.5
+   ],
+   "iters": 21343
+  },
+  {
+   "name": "precompile-identity/precompile/identity/size_0",
+   "gas": 21015,
+   "status": "ok",
+   "clever_ns": 187.7,
+   "evm2_ns": 222.7,
+   "evm2_over_clever": 1.186467767714438,
+   "verdict": "win",
+   "clever_runs": [
+    187.7,
+    186.6,
+    189.4
+   ],
+   "evm2_runs": [
+    222.8,
+    222.1,
+    222.7
+   ],
+   "iters": 800000
+  },
+  {
+   "name": "precompile-identity/precompile/identity/size_32",
+   "gas": 21530,
+   "status": "ok",
+   "clever_ns": 194.5,
+   "evm2_ns": 227.6,
+   "evm2_over_clever": 1.1701799485861182,
+   "verdict": "win",
+   "clever_runs": [
+    197.0,
+    192.9,
+    194.5
+   ],
+   "evm2_runs": [
+    228.1,
+    227.4,
+    227.6
+   ],
+   "iters": 771803
+  },
+  {
+   "name": "precompile-identity/precompile/identity/size_256",
+   "gas": 25135,
+   "status": "ok",
+   "clever_ns": 215.6,
+   "evm2_ns": 236.3,
+   "evm2_over_clever": 1.0960111317254175,
+   "verdict": "win",
+   "clever_runs": [
+    215.7,
+    213.0,
+    215.6
+   ],
+   "evm2_runs": [
+    240.6,
+    236.3,
+    235.8
+   ],
+   "iters": 719942
+  },
+  {
+   "name": "precompile-identity/precompile/identity/size_1024",
+   "gas": 37471,
+   "status": "ok",
+   "clever_ns": 309.8,
+   "evm2_ns": 260.9,
+   "evm2_over_clever": 0.8421562298256939,
+   "verdict": "loss",
+   "clever_runs": [
+    307.5,
+    310.6,
+    309.8
+   ],
+   "evm2_runs": [
+    259.3,
+    260.9,
+    261.8
+   ],
+   "iters": 771208
+  },
+  {
+   "name": "precompile-identity/precompile/identity/ethpandaops",
+   "gas": 21530,
+   "status": "ok",
+   "clever_ns": 195.4,
+   "evm2_ns": 228.6,
+   "evm2_over_clever": 1.1699078812691914,
+   "verdict": "win",
+   "clever_runs": [
+    195.4,
+    189.0,
+    201.6
+   ],
+   "evm2_runs": [
+    228.6,
+    228.8,
+    227.9
+   ],
+   "iters": 771803
+  },
+  {
+   "name": "precompile-kzg-point-evaluation/precompile/kzg_point_evaluation",
+   "gas": 73988,
+   "status": "ok",
+   "clever_ns": 898419.3,
+   "evm2_ns": 430724.9,
+   "evm2_over_clever": 0.47942525277451187,
+   "verdict": "loss",
+   "clever_runs": [
+    883706.8,
+    899216.7,
+    898419.3
+   ],
+   "evm2_runs": [
+    431566.7,
+    430724.9,
+    430415.3
+   ],
+   "iters": 706
+  },
+  {
+   "name": "precompile-kzg-point-evaluation/precompile/kzg_point_evaluation/ethpandaops",
+   "gas": 74072,
+   "status": "ok",
+   "clever_ns": 900470.8,
+   "evm2_ns": 430585.6,
+   "evm2_over_clever": 0.4781783040604981,
+   "verdict": "loss",
+   "clever_runs": [
+    901477.9,
+    899915.8,
+    900470.8
+   ],
+   "evm2_runs": [
+    428510.8,
+    434011.4,
+    430585.6
+   ],
+   "iters": 701
+  },
+  {
+   "name": "precompile-modexp/precompile/modexp/marius_1_even",
+   "gas": 25641,
+   "status": "ok",
+   "clever_ns": 62830.5,
+   "evm2_ns": 27662.6,
+   "evm2_over_clever": 0.44027343408058184,
+   "verdict": "loss",
+   "clever_runs": [
+    62304.1,
+    62830.5,
+    63593.2
+   ],
+   "evm2_runs": [
+    27571.7,
+    27674.6,
+    27662.6
+   ],
+   "iters": 10762
+  },
+  {
+   "name": "precompile-modexp/precompile/modexp/mod_1024_exp_2",
+   "gas": 59281,
+   "status": "ok",
+   "clever_ns": 54183.7,
+   "evm2_ns": 28483.6,
+   "evm2_over_clever": 0.5256857689674201,
+   "verdict": "loss",
+   "clever_runs": [
+    54183.7,
+    54210.6,
+    53824.2
+   ],
+   "evm2_runs": [
+    28416.6,
+    28515.0,
+    28483.6
+   ],
+   "iters": 9858
+  },
+  {
+   "name": "precompile-modexp/precompile/modexp/mod_even_32b_exp_256",
+   "gas": 24304,
+   "status": "ok",
+   "clever_ns": 34306.6,
+   "evm2_ns": 8124.3,
+   "evm2_over_clever": 0.2368144905062,
+   "verdict": "loss",
+   "clever_runs": [
+    33913.2,
+    34306.6,
+    34835.7
+   ],
+   "evm2_runs": [
+    8124.3,
+    8123.3,
+    8155.5
+   ],
+   "iters": 34894
+  },
+  {
+   "name": "precompile-modexp/precompile/modexp/mod_even_8b_exp_896",
+   "gas": 23754,
+   "status": "ok",
+   "clever_ns": 19114.4,
+   "evm2_ns": 5312.7,
+   "evm2_over_clever": 0.27794228435106516,
+   "verdict": "loss",
+   "clever_runs": [
+    19114.4,
+    20042.8,
+    19048.2
+   ],
+   "evm2_runs": [
+    5255.0,
+    5312.7,
+    5405.5
+   ],
+   "iters": 46654
+  },
+  {
+   "name": "precompile-modexp/precompile/modexp/mod_odd_256b_exp_1024",
+   "gas": 380844,
+   "status": "ok",
+   "clever_ns": 3475183.3,
+   "evm2_ns": 597371.6,
+   "evm2_over_clever": 0.17189642917540493,
+   "verdict": "loss",
+   "clever_runs": [
+    3459527.9,
+    3475183.3,
+    3526155.4
+   ],
+   "evm2_runs": [
+    597371.6,
+    599979.0,
+    594436.3
+   ],
+   "iters": 502
+  },
+  {
+   "name": "precompile-modexp/precompile/modexp/ethpandaops",
+   "gas": 24316,
+   "status": "ok",
+   "clever_ns": 41653.7,
+   "evm2_ns": 8389.8,
+   "evm2_over_clever": 0.20141788124464333,
+   "verdict": "loss",
+   "clever_runs": [
+    41528.8,
+    41653.7,
+    42373.9
+   ],
+   "evm2_runs": [
+    8384.5,
+    8389.8,
+    8400.0
+   ],
+   "iters": 34123
+  },
+  {
+   "name": "precompile-p256verify/precompile/p256verify",
+   "gas": 23560,
+   "status": "ok",
+   "clever_ns": 215.7,
+   "evm2_ns": 222.8,
+   "evm2_over_clever": 1.03291608715809,
+   "verdict": "win",
+   "clever_runs": [
+    220.3,
+    215.7,
+    215.4
+   ],
+   "evm2_runs": [
+    223.2,
+    222.5,
+    222.8
+   ],
+   "iters": 900090
+  },
+  {
+   "name": "precompile-p256verify/precompile/p256verify/ethpandaops",
+   "gas": 23536,
+   "status": "ok",
+   "clever_ns": 216.9,
+   "evm2_ns": 221.7,
+   "evm2_over_clever": 1.0221300138312586,
+   "verdict": "tie",
+   "clever_runs": [
+    216.9,
+    213.9,
+    219.9
+   ],
+   "evm2_runs": [
+    221.7,
+    221.4,
+    222.5
+   ],
+   "iters": 800000
+  },
+  {
+   "name": "precompile-ripemd160/precompile/ripemd160/size_0",
+   "gas": 21600,
+   "status": "ok",
+   "clever_ns": 325.5,
+   "evm2_ns": 387.9,
+   "evm2_over_clever": 1.191705069124424,
+   "verdict": "win",
+   "clever_runs": [
+    325.5,
+    332.9,
+    324.2
+   ],
+   "evm2_runs": [
+    391.3,
+    387.9,
+    384.3
+   ],
+   "iters": 526962
+  },
+  {
+   "name": "precompile-ripemd160/precompile/ripemd160/size_32",
+   "gas": 22232,
+   "status": "ok",
+   "clever_ns": 336.1,
+   "evm2_ns": 385.0,
+   "evm2_over_clever": 1.1454924129723296,
+   "verdict": "win",
+   "clever_runs": [
+    336.1,
+    337.0,
+    333.3
+   ],
+   "evm2_runs": [
+    383.3,
+    385.0,
+    385.5
+   ],
+   "iters": 502512
+  },
+  {
+   "name": "precompile-ripemd160/precompile/ripemd160/size_64",
+   "gas": 22864,
+   "status": "ok",
+   "clever_ns": 468.7,
+   "evm2_ns": 536.7,
+   "evm2_over_clever": 1.145082142095157,
+   "verdict": "win",
+   "clever_runs": [
+    464.4,
+    468.7,
+    477.0
+   ],
+   "evm2_runs": [
+    536.7,
+    534.0,
+    538.7
+   ],
+   "iters": 407608
+  },
+  {
+   "name": "precompile-ripemd160/precompile/ripemd160/size_256",
+   "gas": 26656,
+   "status": "ok",
+   "clever_ns": 905.1,
+   "evm2_ns": 996.9,
+   "evm2_over_clever": 1.101425256877693,
+   "verdict": "win",
+   "clever_runs": [
+    904.2,
+    911.8,
+    905.1
+   ],
+   "evm2_runs": [
+    996.0,
+    998.2,
+    996.9
+   ],
+   "iters": 257135
+  },
+  {
+   "name": "precompile-ripemd160/precompile/ripemd160/size_1024",
+   "gas": 41800,
+   "status": "ok",
+   "clever_ns": 2654.5,
+   "evm2_ns": 2836.4,
+   "evm2_over_clever": 1.068525145978527,
+   "verdict": "win",
+   "clever_runs": [
+    2654.5,
+    2661.1,
+    2647.3
+   ],
+   "evm2_runs": [
+    2847.5,
+    2836.4,
+    2835.6
+   ],
+   "iters": 100000
+  },
+  {
+   "name": "precompile-ripemd160/precompile/ripemd160/ethpandaops",
+   "gas": 22864,
+   "status": "ok",
+   "clever_ns": 467.3,
+   "evm2_ns": 536.0,
+   "evm2_over_clever": 1.147014765675155,
+   "verdict": "win",
+   "clever_runs": [
+    467.3,
+    467.0,
+    468.4
+   ],
+   "evm2_runs": [
+    536.0,
+    533.6,
+    537.1
+   ],
+   "iters": 415339
+  },
+  {
+   "name": "precompile-sha256/precompile/sha256/size_0",
+   "gas": 21060,
+   "status": "ok",
+   "clever_ns": 213.8,
+   "evm2_ns": 257.8,
+   "evm2_over_clever": 1.205799812909261,
+   "verdict": "win",
+   "clever_runs": [
+    216.0,
+    211.2,
+    213.8
+   ],
+   "evm2_runs": [
+    257.8,
+    258.2,
+    256.7
+   ],
+   "iters": 719942
+  },
+  {
+   "name": "precompile-sha256/precompile/sha256/size_32",
+   "gas": 21584,
+   "status": "ok",
+   "clever_ns": 221.3,
+   "evm2_ns": 253.2,
+   "evm2_over_clever": 1.1441482150926343,
+   "verdict": "win",
+   "clever_runs": [
+    226.0,
+    218.5,
+    221.3
+   ],
+   "evm2_runs": [
+    252.9,
+    253.2,
+    255.2
+   ],
+   "iters": 719942
+  },
+  {
+   "name": "precompile-sha256/precompile/sha256/size_64",
+   "gas": 22108,
+   "status": "ok",
+   "clever_ns": 227.8,
+   "evm2_ns": 268.1,
+   "evm2_over_clever": 1.1769095697980685,
+   "verdict": "win",
+   "clever_runs": [
+    227.2,
+    230.9,
+    227.8
+   ],
+   "evm2_runs": [
+    268.1,
+    264.2,
+    268.8
+   ],
+   "iters": 697188
+  },
+  {
+   "name": "precompile-sha256/precompile/sha256/size_256",
+   "gas": 25252,
+   "status": "ok",
+   "clever_ns": 306.7,
+   "evm2_ns": 323.5,
+   "evm2_over_clever": 1.0547766547114446,
+   "verdict": "win",
+   "clever_runs": [
+    303.6,
+    306.7,
+    311.1
+   ],
+   "evm2_runs": [
+    321.3,
+    323.5,
+    325.8
+   ],
+   "iters": 617283
+  },
+  {
+   "name": "precompile-sha256/precompile/sha256/size_1024",
+   "gas": 37804,
+   "status": "ok",
+   "clever_ns": 633.7,
+   "evm2_ns": 566.3,
+   "evm2_over_clever": 0.8936405239072115,
+   "verdict": "loss",
+   "clever_runs": [
+    633.7,
+    630.9,
+    635.9
+   ],
+   "evm2_runs": [
+    564.4,
+    566.3,
+    567.0
+   ],
+   "iters": 423549
+  },
+  {
+   "name": "precompile-sha256/precompile/sha256/ethpandaops",
+   "gas": 22108,
+   "status": "ok",
+   "clever_ns": 227.7,
+   "evm2_ns": 265.8,
+   "evm2_over_clever": 1.1673254281949936,
+   "verdict": "win",
+   "clever_runs": [
+    224.2,
+    228.4,
+    227.7
+   ],
+   "evm2_runs": [
+    265.3,
+    281.4,
+    265.8
+   ],
+   "iters": 654593
+  },
+  {
+   "name": "push0_proxy",
+   "gas": 23652,
+   "status": "ok",
+   "clever_ns": 392.7,
+   "evm2_ns": 328.0,
+   "evm2_over_clever": 0.8352431881843647,
+   "verdict": "loss",
+   "clever_runs": [
+    392.7,
+    394.3,
+    390.7
+   ],
+   "evm2_runs": [
+    328.0,
+    327.6,
+    330.2
+   ],
+   "iters": 502260
+  },
+  {
+   "name": "seaport",
+   "gas": 24051,
+   "status": "ok",
+   "clever_ns": 550.4,
+   "evm2_ns": 385.9,
+   "evm2_over_clever": 0.7011264534883721,
+   "verdict": "loss",
+   "clever_runs": [
+    550.2,
+    550.4,
+    550.7
+   ],
+   "evm2_runs": [
+    384.5,
+    385.9,
+    388.0
+   ],
+   "iters": 407608
+  },
+  {
+   "name": "succinct_staking",
+   "gas": 49735,
+   "status": "ok",
+   "clever_ns": 4204.2,
+   "evm2_ns": 2546.5,
+   "evm2_over_clever": 0.6057038199895343,
+   "verdict": "loss",
+   "clever_runs": [
+    4237.2,
+    4204.2,
+    4194.4
+   ],
+   "evm2_runs": [
+    2546.5,
+    2552.0,
+    2542.8
+   ],
+   "iters": 57907
+  },
+  {
+   "name": "uniswap_v2_pair",
+   "gas": 23568,
+   "status": "ok",
+   "clever_ns": 457.5,
+   "evm2_ns": 402.6,
+   "evm2_over_clever": 0.88,
+   "verdict": "loss",
+   "clever_runs": [
+    455.9,
+    457.5,
+    460.2
+   ],
+   "evm2_runs": [
+    402.6,
+    402.8,
+    401.3
+   ],
+   "iters": 407608
+  },
+  {
+   "name": "uniswap_v3_pool",
+   "gas": 33062,
+   "status": "ok",
+   "clever_ns": 3112.5,
+   "evm2_ns": 2170.0,
+   "evm2_over_clever": 0.6971887550200804,
+   "verdict": "loss",
+   "clever_runs": [
+    3132.2,
+    3093.8,
+    3112.5
+   ],
+   "evm2_runs": [
+    2209.1,
+    2170.0,
+    2157.3
+   ],
+   "iters": 90763
+  },
+  {
+   "name": "univ2_router",
+   "gas": 22601,
+   "status": "ok",
+   "clever_ns": 701.3,
+   "evm2_ns": 536.0,
+   "evm2_over_clever": 0.7642948809354058,
+   "verdict": "loss",
+   "clever_runs": [
+    700.4,
+    701.3,
+    701.9
+   ],
+   "evm2_runs": [
+    531.1,
+    536.7,
+    536.0
+   ],
+   "iters": 337457
+  },
+  {
+   "name": "usdc_proxy",
+   "gas": 28144,
+   "status": "ok",
+   "clever_ns": 561.7,
+   "evm2_ns": 428.8,
+   "evm2_over_clever": 0.7633968310486025,
+   "verdict": "loss",
+   "clever_runs": [
+    554.0,
+    561.7,
+    566.5
+   ],
+   "evm2_runs": [
+    433.0,
+    427.2,
+    428.8
+   ],
+   "iters": 366166
+  }
+ ],
+ "not_run": [
+  [
+   "aggregation_router_v6",
+   "evm2/revm differ: invalid_InvalidNonce_{_expected:_39,_got:_0_} || revert 594151 - 0"
+  ],
+  [
+   "entry_point_v0_7",
+   "evm2/revm differ: invalid_InvalidNonce_{_expected:_121781,_got:_0_} || ok 251245 - 8 7a270f29ae17e8e2304ff1245deb50c3b6206bca82928d904f3e284d35c5ffd2.5dd25d5caf743d03705e252e2f4281a04e1eb90c4360cfce44be6917f2361c43.0000000000000000"
+  ],
+  [
+   "uniswap_v4_pool_manager",
+   "evm2/revm differ: invalid_InvalidNonce_{_expected:_3,_got:_0_} || ok 100521 000000000000000000000000000000000000000000000000000000000002cf98 1 dd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438.792eb2838c16f85722"
+  ],
+  [
+   "universal_router",
+   "evm2/revm differ: invalid_InvalidNonce_{_expected:_15990,_got:_0_} || ok 116932 - 2 40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f.db4c4d91f12ce76f5c9ac0eae193cf3b4d6684cd5f09bf35d03dd9ae6d8a43b1.0000000000000000"
+  ],
+  [
+   "usdt",
+   "evm2/revm differ: invalid_InvalidNonce_{_expected:_1,_got:_0_} || ok 41285 - 1 ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef.000000000000000000000000d6b798604297535729c65a177f188695d48ee7b3.00000000000000000"
+  ]
+ ],
+ "evm2": "evm2ref-stable",
+ "evm2_keccak_cache": "256"
+}
