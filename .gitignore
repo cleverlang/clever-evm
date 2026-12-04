@@ -6,3 +6,5 @@ ref/*/target/
 bench/*/target/
 __pycache__/
 *.pyc
+deps/evm2/
+ref/evm2/evm2ref-*
