@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Add a dispatch at the generated evmResume loop head.
+
+The runner's initialization, instruction bodies and result epilogue are used
+verbatim. A native side exit resumes at that PC in the same loop iteration.
+Match the pinned generator's structure and fail closed if it changes.
+"""
+import pathlib
+import re
+import sys
+
+
+def unique(pattern, text):
+    matches = list(re.finditer(pattern, text, re.MULTILINE))
+    if len(matches) != 1:
+        raise SystemExit(f"evmResume integration expected one match for {pattern!r}, found {len(matches)}")
+    return matches[0]
+
+
+def integrate(source):
+    start = unique(r"^/\* Flow function evm__evmResume \*/\n", source).end()
+    end = source.index("\n/* Flow function ", start)
+    body = source[start:end]
+    unique(r"^uint64_t clv_f\d+_evm__evmResume\(.*\) \{$", body)
+    unique(r"^.*\bv8_stk, .*\bv9_mem, .*\bv10_mem_len, .*\bv23_res, .*\bv24_res_len\)", body)
+    table = unique(r"^  v\d+_evm__OPTAB = \(uint8_t \*\)(clv_d\d+_evm__OPTAB);$", body)[1]
+    loop = unique(
+        r"^      (v\d+_t) = (v\d+_pc) >= v\d+_t;\n"
+        r"      if \(\1\) \{\n(?:        .*\n)+?      \}\n"
+        r"      v\d+_snap = \2;\n"
+        r"      v\d+_ld = clv_ld8\(\(\(uint8_t \*\)v0_cpad\)",
+        body,
+    )
+    pc = loop[2]
+    sp = unique(r"^    (v\d+_sp) = UINT64_C\(1024\);$", body)[1]
+    gas = unique(r"^  (v\d+_gas) = v\d+_ld;$", body)[1]
+    msize = unique(r"^  (v\d+_msize) = v\d+_ld;$", body)[1]
+    before = unique(r"^  \{ /\* block for_end0 \*/\n    L\d+_for1:; /\* loop for1 \*/", body)
+    frame = f"""#ifdef CLEVER_EVM_JIT
+  const CleverJitProgram *jit_program = v7_env_len >= 52 && {msize} <= v10_mem_len
+      ? clever_jit_prepare(v0_cpad, v1_cpad_len, v2_jd, v3_jd_len, {table}) : NULL;
+  CleverJitFrame jit_frame = {{
+    .stack = v8_stk, .memory = v9_mem, .input = v4_input,
+    .env = v6_env, .input_len = v5_input_len
+  }};
+#endif
+"""
+    hook = f"""#ifdef CLEVER_EVM_JIT
+      if (jit_program) {{
+        jit_frame.pc = {pc};
+        jit_frame.sp = {sp};
+        jit_frame.gas = {gas};
+        jit_frame.msize = {msize};
+        clever_jit_run(jit_program, &jit_frame);
+        {pc} = jit_frame.pc;
+        {sp} = jit_frame.sp;
+        {gas} = jit_frame.gas;
+        {msize} = jit_frame.msize;
+      }}
+#endif
+"""
+    return (
+        '#ifdef CLEVER_EVM_JIT\n#include "arm64_jit.h"\n#endif\n'
+        + source[:start] + body[:before.start()] + frame
+        + body[before.start():loop.start()] + hook + body[loop.start():] + source[end:]
+    )
+
+
+if __name__ == "__main__":
+    original, output = (pathlib.Path(arg) for arg in sys.argv[1:])
+    output.write_text(integrate(original.read_text()))

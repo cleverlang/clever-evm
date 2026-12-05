@@ -187,6 +187,17 @@ int main(int argc, char **argv) {
   memcpy(ct0, ct, 64);
   uint64_t r = 0, gas_first = 0, st_first = 0;
   long warm = iters / 10 > 0 ? iters / 10 : 1;
+#ifdef CLEVER_EVM_JIT
+  // Time the first transaction in a fresh process, with compilation included.
+  const char *cold = getenv("CLEVER_JIT_COLD");
+  if (cold && strcmp(cold, "1") == 0) {
+    if (iters != 1 || setenv("CLEVER_JIT_THRESHOLD", "1", 1) != 0) {
+      fprintf(stderr, "txbench: cold JIT timing requires ITERS=1\n");
+      return 2;
+    }
+    warm = 0;
+  }
+#endif
   unsigned long long i0 = 0, k0 = 0, i1 = 0, k1 = 0;
   double t0 = 0;
   for (long i = 0; i < warm + iters; i++) {
