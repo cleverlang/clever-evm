@@ -1,7 +1,7 @@
 // Vendored from cleverlang lib/crypto/bn254.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (range guards on the extension-field
 // part index and the scalar bit index; an explicit match for the Miller step's optional);
-// bn254.clvr also gains bnMillerPair / bnFinalIsOne at the end. tools/vendor_diff.sh.
+// bn254.clvr also gains bnAteMiller / bnAteFinalIsOne / bnG2InSubgroup at the end. tools/vendor_diff.sh.
 package evm
 
 // BN-254 fields and the D-type sextic twist used by historical Zcash.
@@ -430,29 +430,262 @@ fun bn254G1MulSecret(p: BnG1.SecretPoint, k: &Array<Secret<U8>, 32>): BnG1.Secre
 fun bn254G2MulSecret(q: BnG2.SecretPoint, k: &Array<Secret<U8>, 32>): BnG2.SecretPoint =
   BnG2.mulSecret(q, bnScalarBESecret(k))
 
-// (clever-evm) The Miller loop of one pair, for a product over any number of pairs without
-// a heap buffer: the caller multiplies the results and applies bnMillerIsOne once. An
-// identity point contributes one; a degenerate step (never for subgroup points) zero.
-fun bnMillerPair(p: BnG1.Point, q: BnG2.Point): Array<U64, 48> {
-  val term0 = prepareBnMillerTerm(BnPair(p, q))
-  var term = BnMillerTerm(BnG1.IDENTITY, BnG2.IDENTITY, BnJacobian(BnFp.ZERO, BnFp.ZERO, BnFp.ZERO))
-  when (term0) {
-    is Some -> { term = term0.value }
-    is None -> { return BnFp12.ONE }
-  }
-  var product = BnFp12.ONE
-  for (i in 0u64 until 253u64) {
-    val bit = 252u64 - i
-    val addBit = bnMillerHasAddition(bit)
-    product = BnFp12.sq(product)
-    val next = bnMillerStep(term, product, addBit, true)
-    when (next) {
-      is Some -> { term = next.value }
-      is None -> { return BnFp12.ZERO }
-    }
-  }
-  product
+// ---- (clever-evm) the optimal ate pairing --------------------------------------------------
+//
+// The pairing check of EIP-197 by the optimal ate pairing (Vercauteren, "Optimal pairings",
+// IEEE Trans. Inf. Theory 56, 2010): f_{6x+2,Q}(P) l_{[6x+2]Q,pi(Q)}(P) l_{[6x+2]Q+pi(Q),-pi^2(Q)}(P)
+// for the BN parameter x = 4965661367192848881, a loop of 65 doublings on the twist instead
+// of the Tate pairing's 253 on the curve:
+//   * T on the twist E'(Fp2): y^2 = x^3 + 3 / (9 + u) in homogeneous projective coordinates
+//     (Costello, Lange and Naehrig, PKC 2010; the formulas of ePrint 2013/722 section 4.3,
+//     as in arkworks' ark-ec `bn::g2`). Untwisting is (x', y') -> (x' w^2, y' w^3), so a line
+//     of slope lambda' through T, at P = (xP, yP) and cleared of its denominators (elements
+//     of Fp2, which the final exponentiation removes), is c0 yP + c3 xP w + c4 v w: three of
+//     Fp12's six coefficients over Fp2 (`bnMul034`, 13 products of Fp2 instead of 18);
+//   * every pair of one check shares the accumulator and so its 65 squarings (`bnAteMiller`,
+//     16 pairs at a time in fixed-size state);
+//   * the final exponentiation's hard part by three powers of x in the cyclotomic subgroup
+//     (Fuentes-Castaneda, Knapp and Rodriguez-Henriquez, SAC 2011; arkworks' chain), with
+//     Granger and Scott's squaring: the exponent is a multiple of (p^4 - p^2 + 1) / r prime
+//     to r, which is all a comparison with one needs.
+// Membership of G2 is checked with the twist's endomorphism psi = twist o Frobenius o untwist
+// (`bnG2InSubgroup`). Variable time: every input of the precompile is public.
+
+// 6x + 2 and x in non-adjacent form, the least significant digit first; 2 stands for -1
+const BN_ATE_NAF: Array<U8, 66> = [
+  0, 0, 0, 1, 0, 1, 0, 2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 2, 0, 2, 0, 0,
+  0, 1, 0, 2, 0, 0, 0, 0, 2, 0, 0, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0,
+  2, 0, 0, 2, 0, 1, 0, 2, 0, 0, 0, 2, 0, 2, 0, 0, 0, 1, 0, 2, 0, 1]
+const BN_X_NAF: Array<U8, 63> = [
+  1, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 2,
+  0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 2, 0, 2, 0, 1, 0,
+  1, 0, 0, 2, 0, 1, 0, 1, 0, 2, 0, 0, 1, 0, 1, 0, 0, 0, 1]
+
+// psi(x', y') = (conj(x') xi^((p - 1) / 3), conj(y') xi^((p - 1) / 2)) for xi = 9 + u
+const BN_PSI_X: Array<U64, 8> = BnFp6.FROB1
+const BN_PSI_Y: Array<U64, 8> = BnFp2.cpow(BnFp6.XIM, BnFp2.charDiv(2))
+
+// T after a Miller step and the step's line (c0, c3, c4)
+data BnAteStep(val x: Array<U64, 8>, val y: Array<U64, 8>, val z: Array<U64, 8>,
+  val c0: Array<U64, 8>, val c3: Array<U64, 8>, val c4: Array<U64, 8>)
+
+// Doubling: with A = X Y / 2, B = Y^2, C = Z^2, E = 3 b' C, F = 3 E, G = (B + F) / 2 and
+// H = (Y + Z)^2 - B - C: X3 = A (B - F), Y3 = G^2 - 3 E^2, Z3 = B H; the tangent, times
+// -2 Y Z, is -H yP + 3 X^2 xP w + (E - B) v w.
+fun bnAteDbl(rx: &Array<U64, 8>, ry: &Array<U64, 8>, rz: &Array<U64, 8>): BnAteStep {
+  val a = BnFp2.half(BnFp2.mul(rx, ry))
+  val b = BnFp2.sq(ry)
+  val c = BnFp2.sq(rz)
+  val e = BnFp2.mul(BnG2.BM, BnFp2.add(BnFp2.dbl(c), c))
+  val f = BnFp2.add(BnFp2.dbl(e), e)
+  val g = BnFp2.half(BnFp2.add(b, f))
+  val h = BnFp2.sub(BnFp2.sq(BnFp2.add(ry, rz)), BnFp2.add(b, c))
+  val j = BnFp2.sq(rx)
+  val ee = BnFp2.sq(e)
+  BnAteStep(BnFp2.mul(a, BnFp2.sub(b, f)), BnFp2.sub(BnFp2.sq(g), BnFp2.add(BnFp2.dbl(ee), ee)),
+    BnFp2.mul(b, h), BnFp2.neg(h), BnFp2.add(BnFp2.dbl(j), j), BnFp2.sub(e, b))
 }
 
-// (clever-evm) Whether the product of Miller values is one after the final exponentiation.
-fun bnFinalIsOne(f: &Array<U64, 48>): Bool = bnMillerIsOne(f, true)
+// Mixed addition T + Q for affine Q = (qx, qy): with theta = Y - qy Z, lambda = X - qx Z,
+// E = lambda^3, G = X lambda^2 and H = E + Z theta^2 - 2 G: X3 = lambda H,
+// Y3 = theta (G - H) - E Y, Z3 = Z E; the chord, times lambda, is
+// lambda yP - theta xP w + (theta qx - lambda qy) v w.
+fun bnAteAdd(rx: &Array<U64, 8>, ry: &Array<U64, 8>, rz: &Array<U64, 8>, qx: &Array<U64, 8>,
+  qy: &Array<U64, 8>): BnAteStep {
+  val theta = BnFp2.sub(ry, BnFp2.mul(qy, rz))
+  val lambda = BnFp2.sub(rx, BnFp2.mul(qx, rz))
+  val d = BnFp2.sq(lambda)
+  val e = BnFp2.mul(lambda, d)
+  val g = BnFp2.mul(rx, d)
+  val h = BnFp2.sub(BnFp2.add(e, BnFp2.mul(rz, BnFp2.sq(theta))), BnFp2.dbl(g))
+  BnAteStep(BnFp2.mul(lambda, h), BnFp2.sub(BnFp2.mul(theta, BnFp2.sub(g, h)), BnFp2.mul(e, ry)),
+    BnFp2.mul(rz, e), lambda, BnFp2.neg(theta),
+    BnFp2.sub(BnFp2.mul(theta, qx), BnFp2.mul(lambda, qy)))
+}
+
+// a (b0 + b1 v) in Fp6: 5 products of Fp2
+fun bnFp6Mul01(a: &Array<U64, 24>, b0: &Array<U64, 8>, b1: &Array<U64, 8>): Array<U64, 24> {
+  val a0 = BnFp6.part(a, 0u32)
+  val a1 = BnFp6.part(a, 1u32)
+  val a2 = BnFp6.part(a, 2u32)
+  val v0 = BnFp2.mul(a0, b0)
+  val v1 = BnFp2.mul(a1, b1)
+  val c0 = BnFp2.add(v0, BnFp6.mulXi(BnFp2.mul(a2, b1)))
+  val c1 = BnFp2.sub(BnFp2.sub(BnFp2.mul(BnFp2.add(a0, a1), BnFp2.add(b0, b1)), v0), v1)
+  val c2 = BnFp2.add(BnFp2.mul(a2, b0), v1)
+  BnFp6.join3(c0, c1, c2)
+}
+
+// f (d0 + (d3 + d4 v) w), the sparse product by a line
+fun bnMul034(f: &Array<U64, 48>, d0: &Array<U64, 8>, d3: &Array<U64, 8>, d4: &Array<U64, 8>): Array<U64, 48> {
+  val f0 = BnFp12.c0(f)
+  val f1 = BnFp12.c1(f)
+  val a = BnFp6.join3(BnFp2.mul(BnFp6.part(f0, 0u32), d0), BnFp2.mul(BnFp6.part(f0, 1u32), d0),
+    BnFp2.mul(BnFp6.part(f0, 2u32), d0))
+  val b = bnFp6Mul01(f1, d3, d4)
+  val e = bnFp6Mul01(BnFp6.add(f0, f1), BnFp2.add(d0, d3), d4)
+  BnFp12.join(BnFp6.add(BnFp6.mulByGen(b), a), BnFp6.sub(e, BnFp6.add(a, b)))
+}
+
+// f times the line of a step at P = (px, py)
+inline fun bnAteEll(f: &Array<U64, 48>, s: &BnAteStep, px: &Array<U64, 4>, py: &Array<U64, 4>): Array<U64, 48> =
+  bnMul034(f, BnFp2.mulBase(py, s.c0), BnFp2.mulBase(px, s.c3), s.c4)
+
+// The product of the Miller functions of the first cnt <= 16 pairs (P_j, Q_j): affine, in
+// Montgomery form, P_j on the curve and Q_j in G2, none the identity.
+fun bnAteMiller(px: &Array<Array<U64, 4>, 16>, py: &Array<Array<U64, 4>, 16>, qx: &Array<Array<U64, 8>, 16>,
+  qy: &Array<Array<U64, 8>, 16>, cnt: U64): Array<U64, 48> {
+  var tx: Array<Array<U64, 8>, 16> = [BnFp2.ZERO; 16]
+  var ty: Array<Array<U64, 8>, 16> = [BnFp2.ZERO; 16]
+  var tz: Array<Array<U64, 8>, 16> = [BnFp2.ONE; 16]
+  for (j in 0u64 until 16u64) {
+    tx[j] = qx[j]
+    ty[j] = qy[j]
+  }
+  var f = BnFp12.ONE
+  for (s in 0u64 until 65u64) {
+    if (s != 0u64) { f = BnFp12.sq(f) }
+    for (j in 0u64 until 16u64) {
+      if (j >= cnt) { break }
+      val d = bnAteDbl(tx[j], ty[j], tz[j])
+      f = bnAteEll(f, d, px[j], py[j])
+      tx[j] = d.x
+      ty[j] = d.y
+      tz[j] = d.z
+    }
+    val dg = BN_ATE_NAF[64u64 - s]
+    if (dg != 0u8) {
+      for (j in 0u64 until 16u64) {
+        if (j >= cnt) { break }
+        val a = bnAteAdd(tx[j], ty[j], tz[j], qx[j], if (dg == 2u8) { BnFp2.neg(qy[j]) } else { qy[j] })
+        f = bnAteEll(f, a, px[j], py[j])
+        tx[j] = a.x
+        ty[j] = a.y
+        tz[j] = a.z
+      }
+    }
+  }
+  // the two lines through pi(Q) and -pi^2(Q)
+  for (j in 0u64 until 16u64) {
+    if (j >= cnt) { break }
+    val q1x = BnFp2.mul(BnFp2.conj(qx[j]), BN_PSI_X)
+    val q1y = BnFp2.mul(BnFp2.conj(qy[j]), BN_PSI_Y)
+    val a = bnAteAdd(tx[j], ty[j], tz[j], q1x, q1y)
+    f = bnAteEll(f, a, px[j], py[j])
+    val q2x = BnFp2.mul(BnFp2.conj(q1x), BN_PSI_X)
+    val q2y = BnFp2.neg(BnFp2.mul(BnFp2.conj(q1y), BN_PSI_Y))
+    val b = bnAteAdd(a.x, a.y, a.z, q2x, q2y)
+    f = bnAteEll(f, b, px[j], py[j])
+  }
+  f
+}
+
+// f^x for f in the cyclotomic subgroup (where the conjugate is the inverse)
+fun bnExpX(f: &Array<U64, 48>): Array<U64, 48> {
+  val fc = BnFp12.conj(f)
+  var r: Array<U64, 48> = [0u64; 48]
+  for (j in 0u64 until 48u64) { r[j] = f[j] }
+  for (s in 1u64 until 63u64) {
+    r = bnCycSq(r)
+    val d = BN_X_NAF[62u64 - s]
+    if (d == 1u8) { r = BnFp12.mul(r, f) } else if (d == 2u8) { r = BnFp12.mul(r, fc) }
+  }
+  r
+}
+
+// Whether a product of Miller values is one after the final exponentiation (zero, which no
+// Miller loop of valid points gives, is not).
+fun bnAteFinalIsOne(f: &Array<U64, 48>): Bool {
+  if (BnFp12.isZero(f)) { return false }
+  // the easy part, to (p^6 - 1)(p^2 + 1): into the cyclotomic subgroup
+  val t = BnFp12.mul(BnFp12.conj(f), BnFp12.inv(f))
+  val r = BnFp12.mul(BnFp12.frob(BnFp12.frob(t)), t)
+  if (BnFp12.eq(r, BnFp12.ONE)) { return true }
+  val y0 = BnFp12.conj(bnExpX(r))
+  val y1 = bnCycSq(y0)
+  val y3 = BnFp12.mul(bnCycSq(y1), y1)
+  val y4 = BnFp12.conj(bnExpX(y3))
+  val y6 = BnFp12.conj(bnExpX(bnCycSq(y4)))
+  val y8 = BnFp12.mul(BnFp12.mul(BnFp12.conj(y6), y4), BnFp12.conj(y3))
+  val y9 = BnFp12.mul(y8, y1)
+  val y11 = BnFp12.mul(BnFp12.mul(y8, y4), r)
+  val y13 = BnFp12.mul(BnFp12.frob(y9), y11)
+  val y14 = BnFp12.mul(BnFp12.frob(BnFp12.frob(y8)), y13)
+  val y15 = BnFp12.frob(BnFp12.frob(BnFp12.frob(BnFp12.mul(BnFp12.conj(r), y9))))
+  BnFp12.eq(BnFp12.mul(y15, y14), BnFp12.ONE)
+}
+
+// ---- (clever-evm) membership of G2 -------------------------------------------------------
+//
+// Jacobian points of the twist (BnG2.Point as (X, Y, Z), x = X / Z^2, y = Y / Z^3, Z = 0 the
+// identity) with every special case of the addition decided by a branch: the point tested
+// is any point of the twist, of any order.
+
+// T + (qx, qy) for an affine point of the twist
+fun bnJ2AddAff(t: BnG2.Point, qx: &Array<U64, 8>, qy: &Array<U64, 8>): BnG2.Point {
+  if (BnFp2.isZero(t.z)) { return BnG2.Point(qx, qy, BnFp2.ONE) }
+  val zz = BnFp2.sq(t.z)
+  val h = BnFp2.sub(BnFp2.mul(qx, zz), t.x)
+  val rr = BnFp2.sub(BnFp2.mul(qy, BnFp2.mul(t.z, zz)), t.y)
+  if (BnFp2.isZero(h)) {
+    if (BnFp2.isZero(rr)) { return BnG2.dblJ(t) }
+    return BnG2.Point(BnFp2.ZERO, BnFp2.ONE, BnFp2.ZERO)
+  }
+  val hh = BnFp2.sq(h)
+  val hhh = BnFp2.mul(h, hh)
+  val v = BnFp2.mul(t.x, hh)
+  val x3 = BnFp2.sub(BnFp2.sub(BnFp2.sq(rr), hhh), BnFp2.dbl(v))
+  BnG2.Point(x3, BnFp2.sub(BnFp2.mul(rr, BnFp2.sub(v, x3)), BnFp2.mul(t.y, hhh)), BnFp2.mul(t.z, h))
+}
+
+fun bnJ2Add(p: BnG2.Point, q: BnG2.Point): BnG2.Point {
+  if (BnFp2.isZero(p.z)) { return q }
+  if (BnFp2.isZero(q.z)) { return p }
+  val z1z1 = BnFp2.sq(p.z)
+  val z2z2 = BnFp2.sq(q.z)
+  val u1 = BnFp2.mul(p.x, z2z2)
+  val s1 = BnFp2.mul(BnFp2.mul(p.y, q.z), z2z2)
+  val h = BnFp2.sub(BnFp2.mul(q.x, z1z1), u1)
+  val rr = BnFp2.sub(BnFp2.mul(BnFp2.mul(q.y, p.z), z1z1), s1)
+  if (BnFp2.isZero(h)) {
+    if (BnFp2.isZero(rr)) { return BnG2.dblJ(p) }
+    return BnG2.Point(BnFp2.ZERO, BnFp2.ONE, BnFp2.ZERO)
+  }
+  val hh = BnFp2.sq(h)
+  val hhh = BnFp2.mul(h, hh)
+  val v = BnFp2.mul(u1, hh)
+  val x3 = BnFp2.sub(BnFp2.sub(BnFp2.sq(rr), hhh), BnFp2.dbl(v))
+  BnG2.Point(x3, BnFp2.sub(BnFp2.mul(rr, BnFp2.sub(v, x3)), BnFp2.mul(s1, hhh)),
+    BnFp2.mul(BnFp2.mul(p.z, q.z), h))
+}
+
+fun bnJ2Psi(p: BnG2.Point): BnG2.Point =
+  BnG2.Point(BnFp2.mul(BnFp2.conj(p.x), BN_PSI_X), BnFp2.mul(BnFp2.conj(p.y), BN_PSI_Y), BnFp2.conj(p.z))
+
+fun bnJ2Eq(p: BnG2.Point, q: BnG2.Point): Bool {
+  if (BnFp2.isZero(p.z) || BnFp2.isZero(q.z)) { return BnFp2.isZero(p.z) && BnFp2.isZero(q.z) }
+  val z1z1 = BnFp2.sq(p.z)
+  val z2z2 = BnFp2.sq(q.z)
+  BnFp2.eq(BnFp2.mul(p.x, z2z2), BnFp2.mul(q.x, z1z1)) &&
+    BnFp2.eq(BnFp2.mul(BnFp2.mul(p.y, q.z), z2z2), BnFp2.mul(BnFp2.mul(q.y, p.z), z1z1))
+}
+
+// Whether the affine point Q = (qx, qy) of the twist has order r:
+// [x + 1] Q + psi([x] Q) + psi^2([x] Q) = psi^3([2x] Q) (Dai, Lin, Zhao and Zhou, "Fast subgroup
+// membership testings for G1, G2 and GT on pairing-friendly curves", 2022; gnark-crypto's
+// bn254 `IsInSubGroup`), one multiplication by the 63-bit x instead of one by the 254-bit r.
+// It holds on G2, where psi is [p]; and a point it holds for is killed by the norm of
+// (x + 1) + x psi + x psi^2 - 2x psi^3 in Z[psi] / (psi^2 - t psi + p), whose greatest common
+// divisor with the twist's order r (2p - r) is r.
+fun bnG2InSubgroup(qx: &Array<U64, 8>, qy: &Array<U64, 8>): Bool {
+  val nqy = BnFp2.neg(qy)
+  var a = BnG2.Point(qx, qy, BnFp2.ONE)
+  for (s in 1u64 until 63u64) {
+    a = BnG2.dblJ(a)
+    val d = BN_X_NAF[62u64 - s]
+    if (d == 1u8) { a = bnJ2AddAff(a, qx, qy) } else if (d == 2u8) { a = bnJ2AddAff(a, qx, nqy) }
+  }
+  // psi is additive: psi(a) + psi^2(a) = psi(a + psi(a))
+  val lhs = bnJ2Add(bnJ2AddAff(a, qx, qy), bnJ2Psi(bnJ2Add(a, bnJ2Psi(a))))
+  bnJ2Eq(lhs, bnJ2Psi(bnJ2Psi(bnJ2Psi(BnG2.dblJ(a)))))
+}

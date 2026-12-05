@@ -1,7 +1,7 @@
 // Vendored from cleverlang lib/crypto/towers.clvr at 1e23a4d5 (package crypto -> evm), with the
 // trap sites that remained in an EVM build discharged (range guards on the extension-field
 // part index and the scalar bit index; an explicit match for the Miller step's optional);
-// bn254.clvr also gains bnMillerPair / bnFinalIsOne at the end. tools/vendor_diff.sh.
+// bn254.clvr also gains bnAteMiller / bnAteFinalIsOne / bnG2InSubgroup at the end. tools/vendor_diff.sh.
 package evm
 
 // Extension fields as towers over any field instance with the field interface of

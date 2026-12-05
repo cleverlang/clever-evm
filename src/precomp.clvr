@@ -307,21 +307,31 @@ fun bnG1At(src: &Slice<U8>, n: U64, o: U64): (Bool, BnG1.Point) {
   (true, BnG1.fromAffine(x.v, y.v))
 }
 
+// an input point of the pairing check: `inf` for the identity (all zeros), else affine
+data BnG1In(val ok: Bool, val inf: Bool, val x: Array<U64, 4>, val y: Array<U64, 4>)
+data BnG2In(val ok: Bool, val inf: Bool, val x: Array<U64, 8>, val y: Array<U64, 8>)
+
+fun bnG1InAt(src: &Slice<U8>, n: U64, o: U64): BnG1In {
+  val x = bnFpAt(src, n, o)
+  val y = bnFpAt(src, n, o +% 32u64)
+  if (!x.ok || !y.ok) { return BnG1In(false, false, BnFp.ZERO, BnFp.ZERO) }
+  if (BnFp.isZero(x.v) && BnFp.isZero(y.v)) { return BnG1In(true, true, BnFp.ZERO, BnFp.ZERO) }
+  BnG1In(BnG1.onCurve(x.v, y.v), false, x.v, y.v)
+}
+
 // a G2 point at src[o ..]: x = (x1, x0), y = (y1, y0), the imaginary part first (EIP-197);
 // all zero is the identity; on the twist and in the order-r subgroup or not ok
-fun bnG2At(src: &Slice<U8>, n: U64, o: U64): (Bool, BnG2.Point) {
+fun bnG2InAt(src: &Slice<U8>, n: U64, o: U64): BnG2In {
   val x1 = bnFpAt(src, n, o)
   val x0 = bnFpAt(src, n, o +% 32u64)
   val y1 = bnFpAt(src, n, o +% 64u64)
   val y0 = bnFpAt(src, n, o +% 96u64)
-  if (!x0.ok || !x1.ok || !y0.ok || !y1.ok) { return (false, BnG2.IDENTITY) }
+  if (!x0.ok || !x1.ok || !y0.ok || !y1.ok) { return BnG2In(false, false, BnFp2.ZERO, BnFp2.ZERO) }
   val x = BnFp2.join(x0.v, x1.v)
   val y = BnFp2.join(y0.v, y1.v)
-  if (BnFp2.isZero(x) && BnFp2.isZero(y)) { return (true, BnG2.IDENTITY) }
-  if (!BnG2.onCurve(x, y)) { return (false, BnG2.IDENTITY) }
-  val q = BnG2.fromAffine(x, y)
-  if (!BnG2.isIdentity(BnG2.mulPlain(q, BnFr.M))) { return (false, BnG2.IDENTITY) }
-  (true, q)
+  if (BnFp2.isZero(x) && BnFp2.isZero(y)) { return BnG2In(true, true, BnFp2.ZERO, BnFp2.ZERO) }
+  if (!BnG2.onCurve(x, y)) { return BnG2In(false, false, BnFp2.ZERO, BnFp2.ZERO) }
+  BnG2In(bnG2InSubgroup(x, y), false, x, y)
 }
 
 // the affine encoding of p (64 bytes; the identity is zeros)
@@ -357,17 +367,41 @@ fun ecmul(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
   true
 }
 
-// 1 when the product of the pairings is one, 0 when not, 2 for an invalid input
+// 1 when the product of the pairings is one, 0 when not, 2 for an invalid input. The pairs
+// without an identity go through one Miller loop 16 at a time (src/bn254.clvr).
 fun ecpairing(src: &Slice<U8>, n: U64): U64 {
   if (n % 192u64 != 0u64) { return 2u64 }
+  var px: Array<Array<U64, 4>, 16> = [BnFp.ZERO; 16]
+  var py: Array<Array<U64, 4>, 16> = [BnFp.ZERO; 16]
+  var qx: Array<Array<U64, 8>, 16> = [BnFp2.ZERO; 16]
+  var qy: Array<Array<U64, 8>, 16> = [BnFp2.ZERO; 16]
+  var cnt = 0u64
   var f = BnFp12.ONE
+  var any = false
   for (i in 0u64 until n / 192u64) {
-    val (op, p) = bnG1At(src, n, i *% 192u64)
-    val (oq, q) = bnG2At(src, n, i *% 192u64 +% 64u64)
-    if (!op || !oq) { return 2u64 }
-    f = BnFp12.mul(f, bnMillerPair(p, q))
+    val p = bnG1InAt(src, n, i *% 192u64)
+    if (!p.ok) { return 2u64 }
+    val q = bnG2InAt(src, n, i *% 192u64 +% 64u64)
+    if (!q.ok) { return 2u64 }
+    if (!p.inf && !q.inf) {
+      px[cnt & 15u64] = p.x
+      py[cnt & 15u64] = p.y
+      qx[cnt & 15u64] = q.x
+      qy[cnt & 15u64] = q.y
+      cnt = cnt +% 1u64
+      if (cnt == 16u64) {
+        val m = bnAteMiller(px, py, qx, qy, 16u64)
+        f = if (any) { BnFp12.mul(f, m) } else { m }
+        any = true
+        cnt = 0u64
+      }
+    }
   }
-  if (bnFinalIsOne(f)) { 1u64 } else { 0u64 }
+  if (cnt != 0u64) {
+    val m = bnAteMiller(px, py, qx, qy, cnt)
+    f = if (any) { BnFp12.mul(f, m) } else { m }
+  }
+  if (bnAteFinalIsOne(f)) { 1u64 } else { 0u64 }
 }
 
 // ---- dispatch ----
@@ -457,22 +491,34 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
 
 // ---- 0x05 modexp (EIP-198, gas EIP-2565) ----
 //
-// Arbitrary-length integers as little-endian 64-bit limbs in a scratch slice `ws`. The work
-// is quadratic in the modulus length per exponent bit, which the gas formula bounds (about
-// a dozen limb operations per unit of gas).
+// Arbitrary-length integers as little-endian 64-bit limbs in a scratch slice `ws`, addressed
+// by offsets. B^E mod M with M = 2^s Mo (Mo odd):
+//   * modulo Mo by Montgomery multiplication (a product or a square, then a reduction with
+//     no division) under a sliding window over the exponent's bits; one limb and up to four
+//     limbs have their own fixed-size versions, and a short exponent against a long modulus
+//     multiplies and divides directly (the two conversions would cost more);
+//   * modulo 2^s by truncated products, the exponent cut to its low s bits (an odd base has
+//     order dividing 2^(s - 1); an even one gives 0 once E >= s);
+//   * the two residues joined by Garner's formula: x1 + Mo ((x2 - x1) / Mo mod 2^s).
+// The work per exponent bit is quadratic in the modulus length, which the gas formula bounds.
 
-// the big-endian bytes src[o .. o + n) (zero beyond the input) as limbs into w[at .. at + l)
+// the big-endian bytes src[o .. o + len) (zero beyond the input's n bytes) as limbs into
+// w[at .. at + l): a limb inside the input is one load
 fun bnLoad(src: &Slice<U8>, n: U64, o: U64, len: U64, w: &mut Slice<U64>, at: U64, l: U64) {
-  for (i in 0u64 until l) { wrw(w, at +% i, 0u64) }
-  for (k in 0u64 until len) {
-    // byte k from the end is bits 8k .. 8k + 8
-    val bi = o +% len -% 1u64 -% k
-    val b = if (bi >= o && bi < n) { inByte(src, n, bi) } else { 0u8 }
-    if (b != 0u8) {
-      val li = at +% (k >> 3)
-      wrw(w, li, rdw(w, li) | (b.toU64() << ((k & 7u64) << 3)))
+  for (j in 0u64 until l) {
+    val k = j << 3                                 // the limb is bytes k .. k + 8 from the end
+    var v = 0u64
+    if (k +% 8u64 <= len) {
+      val p = o +% len -% k -% 8u64
+      if (n <= src.len && p <= n && n - p >= 8u64) { v = src.loadBe64(p) } else {
+        for (t in 0u64 until 8u64) { v = v | (inByte(src, n, p +% 7u64 -% t).toU64() << (t << 3)) }
+      }
+    } else {
+      for (t in 0u64 until 8u64) {
+        if (k +% t < len) { v = v | (inByte(src, n, o +% len -% 1u64 -% k -% t).toU64() << (t << 3)) }
+      }
     }
-    if ((k >> 3) >= l) { break }
+    wrw(w, at +% j, v)
   }
 }
 
@@ -486,22 +532,386 @@ fun bnLen(w: &Slice<U64>, at: U64, l: U64): U64 {
   n
 }
 
-// w[o .. o + an + bn) = w[a .. a + an) * w[b .. b + bn)
-fun bnMul(w: &mut Slice<U64>, a: U64, an: U64, b: U64, bn: U64, o: U64) {
-  for (i in 0u64 until an +% bn) { wrw(w, o +% i, 0u64) }
-  for (i in 0u64 until an) {
-    val ai = rdw(w, a +% i)
-    var carry = 0u64
-    if (ai != 0u64) {
-      for (j in 0u64 until bn) {
-        val k = o +% i +% j
-        val p = mulWide(ai, rdw(w, b +% j)) +% rdw(w, k).toU128() +% carry.toU128()
-        wrw(w, k, lo64(p))
-        carry = hi64(p)
-      }
-    }
-    wrw(w, o +% i +% bn, carry)
+// ---- kernels: w[r .. r + n) and w[a .. a + n) are checked to lie in w once per call (a
+// range outside w makes the call do nothing), so the loops index without a test ----
+
+// w[r .. r + n) += w[a .. a + n) b; the carry out. Eight limbs a round: the low halves of the
+// products meet the high halves in one carry chain, the sums meet w[r ..] in a second, and
+// neither chain waits for a multiplication
+fun mpAddMul(w: &mut Slice<U64>, r: U64, a: U64, n: U64, b: U64): U64 {
+  if (r > w.len || w.len - r < n || a > w.len || w.len - a < n) { return 0u64 }
+  val q = n >> 3
+  var hp = 0u64
+  var c1 = false
+  var c2 = false
+  for (k in 0u64 until q) {
+    val i = k * 8u64
+    val p0 = mulWide(w[a + i], b)
+    val p1 = mulWide(w[a + i + 1u64], b)
+    val p2 = mulWide(w[a + i + 2u64], b)
+    val p3 = mulWide(w[a + i + 3u64], b)
+    val p4 = mulWide(w[a + i + 4u64], b)
+    val p5 = mulWide(w[a + i + 5u64], b)
+    val p6 = mulWide(w[a + i + 6u64], b)
+    val p7 = mulWide(w[a + i + 7u64], b)
+    val (t0, k0) = addCarry(lo64(p0), hp, c1)
+    val (t1, k1) = addCarry(lo64(p1), hi64(p0), k0)
+    val (t2, k2) = addCarry(lo64(p2), hi64(p1), k1)
+    val (t3, k3) = addCarry(lo64(p3), hi64(p2), k2)
+    val (t4, k4) = addCarry(lo64(p4), hi64(p3), k3)
+    val (t5, k5) = addCarry(lo64(p5), hi64(p4), k4)
+    val (t6, k6) = addCarry(lo64(p6), hi64(p5), k5)
+    val (t7, k7) = addCarry(lo64(p7), hi64(p6), k6)
+    c1 = k7
+    hp = hi64(p7)
+    val (s0, j0) = addCarry(w[r + i], t0, c2)
+    val (s1, j1) = addCarry(w[r + i + 1u64], t1, j0)
+    val (s2, j2) = addCarry(w[r + i + 2u64], t2, j1)
+    val (s3, j3) = addCarry(w[r + i + 3u64], t3, j2)
+    val (s4, j4) = addCarry(w[r + i + 4u64], t4, j3)
+    val (s5, j5) = addCarry(w[r + i + 5u64], t5, j4)
+    val (s6, j6) = addCarry(w[r + i + 6u64], t6, j5)
+    val (s7, j7) = addCarry(w[r + i + 7u64], t7, j6)
+    c2 = j7
+    w[r + i] = s0
+    w[r + i + 1u64] = s1
+    w[r + i + 2u64] = s2
+    w[r + i + 3u64] = s3
+    w[r + i + 4u64] = s4
+    w[r + i + 5u64] = s5
+    w[r + i + 6u64] = s6
+    w[r + i + 7u64] = s7
   }
+  for (i in q * 8u64 until n) {
+    val p = mulWide(w[a + i], b)
+    val (t, k0) = addCarry(lo64(p), hp, c1)
+    val (s, j0) = addCarry(w[r + i], t, c2)
+    c1 = k0
+    c2 = j0
+    hp = hi64(p)
+    w[r + i] = s
+  }
+  hp +% (if (c1) { 1u64 } else { 0u64 }) +% (if (c2) { 1u64 } else { 0u64 })
+}
+
+// w[r .. r + n) -= w[a .. a + n) q; the limb to take from w[r + n] (the chains of mpAddMul,
+// the second one a borrow)
+fun mpSubMul(w: &mut Slice<U64>, r: U64, a: U64, n: U64, b: U64): U64 {
+  if (r > w.len || w.len - r < n || a > w.len || w.len - a < n) { return 0u64 }
+  val q = n >> 3
+  var hp = 0u64
+  var c1 = false
+  var c2 = false
+  for (k in 0u64 until q) {
+    val i = k * 8u64
+    val p0 = mulWide(w[a + i], b)
+    val p1 = mulWide(w[a + i + 1u64], b)
+    val p2 = mulWide(w[a + i + 2u64], b)
+    val p3 = mulWide(w[a + i + 3u64], b)
+    val p4 = mulWide(w[a + i + 4u64], b)
+    val p5 = mulWide(w[a + i + 5u64], b)
+    val p6 = mulWide(w[a + i + 6u64], b)
+    val p7 = mulWide(w[a + i + 7u64], b)
+    val (t0, k0) = addCarry(lo64(p0), hp, c1)
+    val (t1, k1) = addCarry(lo64(p1), hi64(p0), k0)
+    val (t2, k2) = addCarry(lo64(p2), hi64(p1), k1)
+    val (t3, k3) = addCarry(lo64(p3), hi64(p2), k2)
+    val (t4, k4) = addCarry(lo64(p4), hi64(p3), k3)
+    val (t5, k5) = addCarry(lo64(p5), hi64(p4), k4)
+    val (t6, k6) = addCarry(lo64(p6), hi64(p5), k5)
+    val (t7, k7) = addCarry(lo64(p7), hi64(p6), k6)
+    c1 = k7
+    hp = hi64(p7)
+    val (s0, j0) = subBorrow(w[r + i], t0, c2)
+    val (s1, j1) = subBorrow(w[r + i + 1u64], t1, j0)
+    val (s2, j2) = subBorrow(w[r + i + 2u64], t2, j1)
+    val (s3, j3) = subBorrow(w[r + i + 3u64], t3, j2)
+    val (s4, j4) = subBorrow(w[r + i + 4u64], t4, j3)
+    val (s5, j5) = subBorrow(w[r + i + 5u64], t5, j4)
+    val (s6, j6) = subBorrow(w[r + i + 6u64], t6, j5)
+    val (s7, j7) = subBorrow(w[r + i + 7u64], t7, j6)
+    c2 = j7
+    w[r + i] = s0
+    w[r + i + 1u64] = s1
+    w[r + i + 2u64] = s2
+    w[r + i + 3u64] = s3
+    w[r + i + 4u64] = s4
+    w[r + i + 5u64] = s5
+    w[r + i + 6u64] = s6
+    w[r + i + 7u64] = s7
+  }
+  for (i in q * 8u64 until n) {
+    val p = mulWide(w[a + i], b)
+    val (t, k0) = addCarry(lo64(p), hp, c1)
+    val (s, j0) = subBorrow(w[r + i], t, c2)
+    c1 = k0
+    c2 = j0
+    hp = hi64(p)
+    w[r + i] = s
+  }
+  hp +% (if (c1) { 1u64 } else { 0u64 }) +% (if (c2) { 1u64 } else { 0u64 })
+}
+
+// w[r .. r + n) += w[a .. a + n) (b0 + 2^64 b1); the two limbs carried out (those of weight
+// 2^(64 n) and 2^(64 (n + 1))). Two rows at once: each column adds the low and high halves of
+// both rows' products in four carry chains, so a limb of w[r ..] is loaded and stored once
+// for two products and no chain waits for another
+fun mpAddMul2(w: &mut Slice<U64>, r: U64, a: U64, n: U64, b0: U64, b1: U64): (U64, U64) {
+  if (r > w.len || w.len - r < n || a > w.len || w.len - a < n) { return (0u64, 0u64) }
+  val q = n / 8u64
+  var hp = 0u64
+  var lq = 0u64
+  var hq = 0u64
+  var hq1 = 0u64
+  var ca = false
+  var cb = false
+  var cc = false
+  var cd = false
+  for (k in 0u64 until q) {
+    val i = k * 8u64
+    val x0 = w[a + i]
+    val p0 = mulWide(x0, b0)
+    val q0 = mulWide(x0, b1)
+    val x1 = w[a + i + 1u64]
+    val p1 = mulWide(x1, b0)
+    val q1 = mulWide(x1, b1)
+    val x2 = w[a + i + 2u64]
+    val p2 = mulWide(x2, b0)
+    val q2 = mulWide(x2, b1)
+    val x3 = w[a + i + 3u64]
+    val p3 = mulWide(x3, b0)
+    val q3 = mulWide(x3, b1)
+    val x4 = w[a + i + 4u64]
+    val p4 = mulWide(x4, b0)
+    val q4 = mulWide(x4, b1)
+    val x5 = w[a + i + 5u64]
+    val p5 = mulWide(x5, b0)
+    val q5 = mulWide(x5, b1)
+    val x6 = w[a + i + 6u64]
+    val p6 = mulWide(x6, b0)
+    val q6 = mulWide(x6, b1)
+    val x7 = w[a + i + 7u64]
+    val p7 = mulWide(x7, b0)
+    val q7 = mulWide(x7, b1)
+    val (u0, a0) = addCarry(lo64(p0), hp, ca)
+    val (u1, a1) = addCarry(lo64(p1), hi64(p0), a0)
+    val (u2, a2) = addCarry(lo64(p2), hi64(p1), a1)
+    val (u3, a3) = addCarry(lo64(p3), hi64(p2), a2)
+    val (u4, a4) = addCarry(lo64(p4), hi64(p3), a3)
+    val (u5, a5) = addCarry(lo64(p5), hi64(p4), a4)
+    val (u6, a6) = addCarry(lo64(p6), hi64(p5), a5)
+    val (u7, a7) = addCarry(lo64(p7), hi64(p6), a6)
+    val (v0, b0) = addCarry(lq, hq, cb)
+    val (v1, b1) = addCarry(lo64(q0), hq1, b0)
+    val (v2, b2) = addCarry(lo64(q1), hi64(q0), b1)
+    val (v3, b3) = addCarry(lo64(q2), hi64(q1), b2)
+    val (v4, b4) = addCarry(lo64(q3), hi64(q2), b3)
+    val (v5, b5) = addCarry(lo64(q4), hi64(q3), b4)
+    val (v6, b6) = addCarry(lo64(q5), hi64(q4), b5)
+    val (v7, b7) = addCarry(lo64(q6), hi64(q5), b6)
+    val (y0, c0) = addCarry(u0, v0, cc)
+    val (y1, c1) = addCarry(u1, v1, c0)
+    val (y2, c2) = addCarry(u2, v2, c1)
+    val (y3, c3) = addCarry(u3, v3, c2)
+    val (y4, c4) = addCarry(u4, v4, c3)
+    val (y5, c5) = addCarry(u5, v5, c4)
+    val (y6, c6) = addCarry(u6, v6, c5)
+    val (y7, c7) = addCarry(u7, v7, c6)
+    val (s0, d0) = addCarry(w[r + i], y0, cd)
+    val (s1, d1) = addCarry(w[r + i + 1u64], y1, d0)
+    val (s2, d2) = addCarry(w[r + i + 2u64], y2, d1)
+    val (s3, d3) = addCarry(w[r + i + 3u64], y3, d2)
+    val (s4, d4) = addCarry(w[r + i + 4u64], y4, d3)
+    val (s5, d5) = addCarry(w[r + i + 5u64], y5, d4)
+    val (s6, d6) = addCarry(w[r + i + 6u64], y6, d5)
+    val (s7, d7) = addCarry(w[r + i + 7u64], y7, d6)
+    w[r + i] = s0
+    w[r + i + 1u64] = s1
+    w[r + i + 2u64] = s2
+    w[r + i + 3u64] = s3
+    w[r + i + 4u64] = s4
+    w[r + i + 5u64] = s5
+    w[r + i + 6u64] = s6
+    w[r + i + 7u64] = s7
+    ca = a7
+    cb = b7
+    cc = c7
+    cd = d7
+    hp = hi64(p7)
+    lq = lo64(q7)
+    hq = hi64(q6)
+    hq1 = hi64(q7)
+  }
+  for (i in q * 8u64 until n) {
+    val x = w[a + i]
+    val p = mulWide(x, b0)
+    val qq = mulWide(x, b1)
+    val (u, a0) = addCarry(lo64(p), hp, ca)
+    val (v, e0) = addCarry(lq, hq, cb)
+    val (y, c0) = addCarry(u, v, cc)
+    val (s, d0) = addCarry(w[r + i], y, cd)
+    w[r + i] = s
+    ca = a0
+    cb = e0
+    cc = c0
+    cd = d0
+    hp = hi64(p)
+    lq = lo64(qq)
+    hq = hq1
+    hq1 = hi64(qq)
+  }
+  val (u, a0) = addCarry(hp, 0u64, ca)
+  val (v, e0) = addCarry(lq, hq, cb)
+  val (y, c0) = addCarry(u, v, cc)
+  val (t0, d0) = addCarry(y, 0u64, cd)
+  (t0, hq1 +% (if (a0) { 1u64 } else { 0u64 }) +% (if (e0) { 1u64 } else { 0u64 }) +% (if (c0) { 1u64 } else { 0u64 }) +% (if (d0) { 1u64 } else { 0u64 }))
+}
+
+// w[r .. r + n) += w[a .. a + n); the carry out
+fun mpAdd(w: &mut Slice<U64>, r: U64, a: U64, n: U64): Bool {
+  if (r > w.len || w.len - r < n || a > w.len || w.len - a < n) { return false }
+  var c = false
+  for (i in 0u64 until n) {
+    val (s, c1) = addCarry(w[r + i], w[a + i], c)
+    w[r + i] = s
+    c = c1
+  }
+  c
+}
+
+// w[r .. r + n) = w[a .. a + n) - w[b .. b + n); the borrow out
+fun mpSub(w: &mut Slice<U64>, r: U64, a: U64, b: U64, n: U64): Bool {
+  if (r > w.len || w.len - r < n || a > w.len || w.len - a < n || b > w.len || w.len - b < n) { return false }
+  var bo = false
+  for (i in 0u64 until n) {
+    val (d, b1) = subBorrow(w[a + i], w[b + i], bo)
+    w[r + i] = d
+    bo = b1
+  }
+  bo
+}
+
+fun mpCopy(w: &mut Slice<U64>, r: U64, a: U64, n: U64) {
+  if (r > w.len || w.len - r < n || a > w.len || w.len - a < n) { return }
+  for (i in 0u64 until n) { w[r + i] = w[a + i] }
+}
+
+fun mpZero(w: &mut Slice<U64>, r: U64, n: U64) {
+  if (r > w.len || w.len - r < n) { return }
+  for (i in 0u64 until n) { w[r + i] = 0u64 }
+}
+
+// w[t .. t + 2n) = w[a .. a + n) w[b .. b + n), two limbs of b a round
+fun mpMul(w: &mut Slice<U64>, t: U64, a: U64, b: U64, n: U64) {
+  mpZero(w, t, n)
+  for (k in 0u64 until n >> 1) {
+    val i = k +% k
+    val (c0, c1) = mpAddMul2(w, t +% i, a, n, rdw(w, b +% i), rdw(w, b +% i +% 1u64))
+    wrw(w, t +% i +% n, c0)
+    wrw(w, t +% i +% n +% 1u64, c1)
+  }
+  if ((n & 1u64) == 1u64) {
+    val c = mpAddMul(w, t +% n -% 1u64, a, n, rdw(w, b +% n -% 1u64))
+    wrw(w, t +% n +% n -% 1u64, c)
+  }
+}
+
+// w[t .. t + n) = the low n limbs of w[a .. a + n) w[b .. b + n)
+fun mpMulLow(w: &mut Slice<U64>, t: U64, a: U64, b: U64, n: U64) {
+  mpZero(w, t, n)
+  for (i in 0u64 until n) {
+    mpAddMul(w, t +% i, a, n -% i, rdw(w, b +% i))
+  }
+}
+
+// w[t .. t + 2n) = 2 (w[t .. t + 2n) + D) + the squares of the limbs of w[a .. a + n) at 2i,
+// D the products a[i] a[i + 1] of the even i at 2i + 1 (the ones mpSq's rows leave out)
+fun mpSqFix(w: &mut Slice<U64>, t: U64, a: U64, n: U64) {
+  if (n > 0x1000_0000u64 || t > w.len || w.len - t < n + n || a > w.len || w.len - a < n) { return }
+  var top = 0u64
+  var c = 0u64
+  var ca = 0u64
+  var adj = 0u64
+  for (i in 0u64 until n) {
+    val ai = w[a + i]
+    var d0 = 0u64
+    var d1 = 0u64
+    if ((i & 1u64) == 0u64) {
+      adj = 0u64
+      if (i + 1u64 < n) {
+        val pr = mulWide(ai, w[a + i + 1u64])
+        d1 = lo64(pr)
+        adj = hi64(pr)
+      }
+    } else { d0 = adj }
+    val v0 = w[t + i + i].toU128() +% d0.toU128() +% ca.toU128()
+    val v1 = w[t + i + i + 1u64].toU128() +% d1.toU128() +% hi64(v0).toU128()
+    ca = hi64(v1)
+    val lo = lo64(v0)
+    val hi = lo64(v1)
+    val sq = mulWide(ai, ai)
+    val s0 = ((lo << 1) | top).toU128() +% lo64(sq).toU128() +% c.toU128()
+    val s1 = ((hi << 1) | (lo >> 63)).toU128() +% hi64(sq).toU128() +% hi64(s0).toU128()
+    top = hi >> 63
+    w[t + i + i] = lo64(s0)
+    w[t + i + i + 1u64] = lo64(s1)
+    c = hi64(s1)
+  }
+}
+
+// w[t .. t + 2n) = w[a .. a + n)^2: the products of distinct limbs once (rows i and i + 1
+// together against the limbs from i + 2 on; a[i] a[i + 1] is mpSqFix's), doubled, plus the
+// squares
+fun mpSq(w: &mut Slice<U64>, t: U64, a: U64, n: U64) {
+  mpZero(w, t, n +% n)
+  for (k in 0u64 until n >> 1) {
+    val i = k +% k
+    if (i +% 2u64 < n) {
+      val (c0, c1) = mpAddMul2(w, t +% i +% i +% 2u64, a +% i +% 2u64, n -% i -% 2u64, rdw(w, a +% i), rdw(w, a +% i +% 1u64))
+      wrw(w, t +% i +% n, c0)
+      wrw(w, t +% i +% n +% 1u64, c1)
+    }
+  }
+  mpSqFix(w, t, a, n)
+}
+
+// -1 / m mod 2^64 for an odd m (Newton's iteration from m, exact to 3 bits)
+fun negInv64(m: U64): U64 {
+  var x = m
+  for (i in 0u64 until 5u64) { x = x *% (2u64 -% m *% x) }
+  0u64 -% x
+}
+
+// Montgomery reduction: w[r .. r + n) = w[t .. t + 2n) / 2^(64 n) mod M for the odd
+// M = w[m .. m + n) (n >= 2), n0 = -1 / M mod 2^64 and w[t ..] < M 2^(64 n); w[t ..] is
+// consumed. Two rounds at once: the second round's multiplier follows from limb i + 1 as the
+// first round leaves it.
+fun mpRedc(w: &mut Slice<U64>, m: U64, n: U64, n0: U64, t: U64, r: U64) {
+  var carry = false
+  val m0 = rdw(w, m)
+  val m1 = rdw(w, m +% 1u64)
+  for (k in 0u64 until n >> 1) {
+    val i = k +% k
+    val t0 = rdw(w, t +% i)
+    val q0 = t0 *% n0
+    // t0 + lo(q0 m0) = 0 mod 2^64, carrying unless t0 = 0
+    val t1 = rdw(w, t +% i +% 1u64) +% q0 *% m1 +% mulHi(q0, m0) +% (if (t0 != 0u64) { 1u64 } else { 0u64 })
+    val (c0, c1) = mpAddMul2(w, t +% i, m, n, q0, t1 *% n0)
+    val (s0, k0) = addCarry(rdw(w, t +% i +% n), c0, carry)
+    val (s1, k1) = addCarry(rdw(w, t +% i +% n +% 1u64), c1, k0)
+    wrw(w, t +% i +% n, s0)
+    wrw(w, t +% i +% n +% 1u64, s1)
+    carry = k1
+  }
+  if ((n & 1u64) == 1u64) {
+    val i = n -% 1u64
+    val c = mpAddMul(w, t +% i, m, n, rdw(w, t +% i) *% n0)
+    val (s, c1) = addCarry(rdw(w, t +% i +% n), c, carry)
+    wrw(w, t +% i +% n, s)
+    carry = c1
+  }
+  val bo = mpSub(w, r, t +% n, m, n)
+  if (bo && !carry) { mpCopy(w, r, t +% n, n) }
 }
 
 // w[u .. u + un) mod w[v .. v + vn) (vn >= 1, the top limb of v nonzero, un >= vn), left in
@@ -565,30 +975,13 @@ fun bnMod(w: &mut Slice<U64>, u: U64, un: U64, v: U64, vn: U64, vs: U64) {
         rhatBig = c
       } else { break }
     }
-    var borrow = 0u64
-    var carry = 0u64
-    for (i in 0u64 until vn) {
-      val p = mulWide(qhat, rdw(w, vs +% i)) +% carry.toU128()
-      carry = hi64(p)
-      val idx = u +% j +% i
-      val (d1, b1) = subBorrow(rdw(w, idx), lo64(p), false)
-      val (d2, b2) = subBorrow(d1, borrow, false)
-      wrw(w, idx, d2)
-      borrow = (if (b1) { 1u64 } else { 0u64 }) +% (if (b2) { 1u64 } else { 0u64 })
-    }
     val tidx = u +% j +% vn
-    val (d3, b3) = subBorrow(rdw(w, tidx), carry, false)
-    val (d4, b4) = subBorrow(d3, borrow, false)
-    wrw(w, tidx, d4)
-    if (b3 || b4) {
-      var c = false
-      for (i in 0u64 until vn) {
-        val idx = u +% j +% i
-        val (s1, c1) = addCarry(rdw(w, idx), rdw(w, vs +% i), c)
-        wrw(w, idx, s1)
-        c = c1
-      }
-      wrw(w, tidx, rdw(w, tidx) +% (if (c) { 1u64 } else { 0u64 }))
+    val qv = mpSubMul(w, u +% j, vs, vn, qhat)
+    val (d3, b3) = subBorrow(rdw(w, tidx), qv, false)
+    wrw(w, tidx, d3)
+    if (b3) {
+      val c = mpAdd(w, u +% j, vs, vn)
+      wrw(w, tidx, d3 +% (if (c) { 1u64 } else { 0u64 }))
     }
   }
   // unnormalize the remainder w[u .. u + vn) >> s
@@ -597,6 +990,265 @@ fun bnMod(w: &mut Slice<U64>, u: U64, un: U64, v: U64, vn: U64, vs: U64) {
     wrw(w, u +% i, (rdw(w, u +% i) >> (s & 63u64)) | upper)
   }
   for (i in vn until un +% 1u64) { wrw(w, u +% i, 0u64) }
+}
+
+// ---- the exponent: the el big-endian bytes at src[eo ..) (zero beyond the input) ----
+
+// its bit b (0 the least significant)
+inline fun expBit(src: &Slice<U8>, n: U64, eo: U64, el: U64, b: U64): U64 {
+  val q = b >> 3
+  if (q >= el) { 0u64 } else {
+    ((inByte(src, n, eo +% (el -% 1u64 -% q)) >> (b & 7u64).truncU8()) & 1u8).toU64()
+  }
+}
+
+// its length in bits (0 for a zero exponent)
+fun expBits(src: &Slice<U8>, n: U64, eo: U64, el: U64): U64 {
+  for (k in 0u64 until el) {
+    val b = inByte(src, n, eo +% k)
+    if (b != 0u8) { return ((el -% k -% 1u64) << 3) +% (64u64 -% clz(b.toU64())) }
+    // nothing but zeros is left once the input has ended
+    if (eo +% k >= n) { break }
+  }
+  0u64
+}
+
+// its value, for a length of at most 64 bits
+fun expLow(src: &Slice<U8>, n: U64, eo: U64, el: U64): U64 {
+  var e = 0u64
+  for (b in 0u64 until 64u64) { e = e | (expBit(src, n, eo, el, b) << b) }
+  e
+}
+
+// the window size of a sliding-window exponentiation over `bits` bits: 2^(k - 1) products
+// for the table against a product every k + 1 bits
+fun expWindow(bits: U64): U64 =
+  if (bits <= 12u64) { 1u64 } else if (bits <= 24u64) { 2u64 } else if (bits <= 80u64) { 3u64 }
+  else if (bits <= 240u64) { 4u64 } else { 5u64 }
+
+// One step of the sliding window (width k) over the i bits that remain (bits i - 1 .. 0):
+// (squarings, table index, whether to multiply by table[index] = B^(2 index + 1), bits left).
+// A zero bit is one squaring; a one bit opens the longest window of at most k bits that
+// ends in a one bit.
+fun expWin(src: &Slice<U8>, n: U64, eo: U64, el: U64, i: U64, k: U64): (U64, U64, Bool, U64) {
+  if (i == 0u64) { return (0u64, 0u64, false, 0u64) }
+  val top = i -% 1u64
+  if (expBit(src, n, eo, el, top) == 0u64) { return (1u64, 0u64, false, top) }
+  var l = if (i > k) { i -% k } else { 0u64 }
+  for (t in 0u64 until k) {
+    if (expBit(src, n, eo, el, l) == 1u64) { break }
+    l = l +% 1u64
+  }
+  var v = 0u64
+  for (t in 0u64 until k) {
+    if (t > top || top -% t < l) { break }
+    v = (v << 1) | expBit(src, n, eo, el, top -% t)
+  }
+  (top -% l +% 1u64, v >> 1, true, l)
+}
+
+// ---- one limb: Montgomery products modulo an odd m < 2^64 (R = 2^64) ----
+
+inline fun mx1Mul(a: U64, b: U64, m: U64, n0: U64): U64 {
+  val t = mulWide(a, b)
+  val u = mulWide(lo64(t) *% n0, m)
+  // the low halves sum to 0 or 2^64
+  val (s, c) = addCarry(hi64(t), hi64(u), lo64(t) != 0u64)
+  if (c || s >= m) { s -% m } else { s }
+}
+
+// b^E mod m for an odd m > 1, b < m and E != 0 of `bits` bits
+fun modexp1(m: U64, b: U64, src: &Slice<U8>, n: U64, eo: U64, el: U64, bits: U64): U64 {
+  val n0 = negInv64(m)
+  val k = expWindow(bits)
+  val (_, bm) = div128by64(b, 0u64, m)
+  var tab: Array<U64, 16> = [bm; 16]
+  if (k > 1u64) {
+    val b2 = mx1Mul(bm, bm, m, n0)
+    for (j in 1u64 until 16u64) {
+      if ((j >> ((k -% 1u64) & 63u64)) != 0u64) { break }
+      tab[j] = mx1Mul(tab[j - 1u64], b2, m, n0)
+    }
+  }
+  var acc = bm
+  var started = false
+  var i = bits
+  for (step in 0u64 until bits) {
+    if (i == 0u64) { break }
+    val (nsq, idx, hm, i2) = expWin(src, n, eo, el, i, k)
+    if (started) {
+      for (q in 0u64 until nsq) { acc = mx1Mul(acc, acc, m, n0) }
+      if (hm) { acc = mx1Mul(acc, tab[idx & 15u64], m, n0) }
+    } else if (hm) {
+      acc = tab[idx & 15u64]
+      started = true
+    }
+    i = i2
+  }
+  mx1Mul(acc, 1u64, m, n0)
+}
+
+// ---- two to eight limbs: Montgomery products modulo an odd m of N limbs (R = 2^(64 N)),
+// the widths the instances below fix ----
+
+module MxFix(N: U32) {
+  // a b / R mod m for a, b < m and n0 = -1 / m mod 2^64 (coarsely integrated operand
+  // scanning; the low and the high halves of each row in their own carry chains)
+  fun mul(a: &Array<U64, N>, b: &Array<U64, N>, m: &Array<U64, N>, n0: U64): Array<U64, N> {
+    var t: Array<U64, N> = [0; N]
+    var hi = 0u64
+    for (i in 0u32 until N) {
+      val bi = b[i]
+      var c = false
+      for (j in 0u32 until N) {
+        val (s, co) = addCarry(t[j], a[j] *% bi, c)
+        t[j] = s
+        c = co
+      }
+      val (h0, c1) = addCarry(hi, 0, c)
+      var d = false
+      for (j in 0u32 until N - 1) {
+        val (s, co) = addCarry(t[j + 1], mulHi(a[j], bi), d)
+        t[j + 1] = s
+        d = co
+      }
+      val (h1, d1) = addCarry(h0, mulHi(a[N - 1], bi), d)
+      val top = select(c1, 1u64, 0u64) +% select(d1, 1u64, 0u64)
+      val k = t[0] *% n0
+      val (_, e0) = addCarry(t[0], k *% m[0], false)
+      var e = e0
+      for (j in 1u32 until N) {
+        val (s, co) = addCarry(t[j], k *% m[j], e)
+        t[j - 1] = s
+        e = co
+      }
+      val (h2, e1) = addCarry(h1, 0, e)
+      var f = false
+      for (j in 0u32 until N - 1) {
+        val (s, co) = addCarry(t[j], mulHi(k, m[j]), f)
+        t[j] = s
+        f = co
+      }
+      val (h3, f1) = addCarry(h2, mulHi(k, m[N - 1]), f)
+      t[N - 1] = h3
+      hi = top +% select(e1, 1u64, 0u64) +% select(f1, 1u64, 0u64)
+    }
+    // hi 2^(64 N) + t < 2 m: one conditional subtraction
+    var r: Array<U64, N> = [0; N]
+    var bo = false
+    for (j in 0u32 until N) {
+      val (v, o) = subBorrow(t[j], m[j], bo)
+      r[j] = v
+      bo = o
+    }
+    if (hi == 0u64 && bo) { t } else { r }
+  }
+
+  // b^E mod m out of Montgomery form, for an odd m > 1 (its limbs above N zero), bm = b R mod m
+  // and E != 0 of `bits` bits
+  fun pow(m8: &Array<U64, 8>, bm8: &Array<U64, 8>, src: &Slice<U8>, n: U64, eo: U64, el: U64, bits: U64): Array<U64, 8> {
+    var m: Array<U64, N> = [0; N]
+    var bm: Array<U64, N> = [0; N]
+    for (j in 0u32 until N) {
+      m[j] = m8[j]
+      bm[j] = bm8[j]
+    }
+    val n0 = negInv64(m[0])
+    val k = expWindow(bits)
+    var tab: Array<Array<U64, N>, 16> = [bm; 16]
+    if (k > 1u64) {
+      val b2 = mul(bm, bm, m, n0)
+      for (j in 1u64 until 16u64) {
+        if ((j >> ((k -% 1u64) & 63u64)) != 0u64) { break }
+        tab[j] = mul(tab[j - 1u64], b2, m, n0)
+      }
+    }
+    var acc = bm
+    var started = false
+    var i = bits
+    for (step in 0u64 until bits) {
+      if (i == 0u64) { break }
+      val (nsq, idx, hm, i2) = expWin(src, n, eo, el, i, k)
+      if (started) {
+        for (q in 0u64 until nsq) { acc = mul(acc, acc, m, n0) }
+        if (hm) { acc = mul(acc, tab[idx & 15u64], m, n0) }
+      } else if (hm) {
+        acc = tab[idx & 15u64]
+        started = true
+      }
+      i = i2
+    }
+    var one: Array<U64, N> = [0; N]
+    one[0] = 1u64
+    val r = mul(acc, one, m, n0)
+    var r8: Array<U64, 8> = [0u64; 8]
+    for (j in 0u32 until N) { r8[j] = r[j] }
+    r8
+  }
+}
+
+instance Mx2 = MxFix(2)
+instance Mx3 = MxFix(3)
+instance Mx4 = MxFix(4)
+instance Mx6 = MxFix(6)
+instance Mx8 = MxFix(8)
+
+// ---- any length: residues of n limbs in w, modulo the odd w[m .. m + n) in Montgomery
+// form (pow2 false), or modulo 2^s as plain integers (pow2 true: n = ceil(s / 64) and
+// `mask` keeps the top limb's bits); w[t .. t + 2n + 1) is scratch ----
+
+data MpMod(val pow2: Bool, val m: U64, val n: U64, val n0: U64, val t: U64, val mask: U64)
+
+// w[r ..] = w[a ..] w[b ..] in the domain of md (r may be a or b; a == b squares)
+fun mpModMul(w: &mut Slice<U64>, md: MpMod, r: U64, a: U64, b: U64) {
+  if (md.pow2) {
+    mpMulLow(w, md.t, a, b, md.n)
+    mpCopy(w, r, md.t, md.n)
+    val top = r +% md.n -% 1u64
+    wrw(w, top, rdw(w, top) & md.mask)
+  } else {
+    if (a == b) { mpSq(w, md.t, a, md.n) } else { mpMul(w, md.t, a, b, md.n) }
+    mpRedc(w, md.m, md.n, md.n0, md.t, r)
+  }
+}
+
+// w[acc ..] = B^E in the domain of md over the low `bits` bits of E, for B at w[tab ..]:
+// sliding windows of width k, the table of odd powers at w[tab .. tab + 2^(k - 1) n) and B^2
+// after it (k > 1). False when no bit of E was set (the result is then one: the caller's).
+fun mpPow(w: &mut Slice<U64>, md: MpMod, src: &Slice<U8>, n: U64, eo: U64, el: U64, bits: U64, k: U64,
+          tab: U64, acc: U64): Bool {
+  val tn = 1u64 << ((k -% 1u64) & 63u64)
+  if (k > 1u64) {
+    val b2 = tab +% tn *% md.n
+    mpModMul(w, md, b2, tab, tab)
+    for (j in 1u64 until tn) { mpModMul(w, md, tab +% j *% md.n, tab +% (j -% 1u64) *% md.n, b2) }
+  }
+  var started = false
+  var i = bits
+  for (step in 0u64 until bits) {
+    if (i == 0u64) { break }
+    val (nsq, idx, hm, i2) = expWin(src, n, eo, el, i, k)
+    if (started) {
+      for (q in 0u64 until nsq) { mpModMul(w, md, acc, acc, acc) }
+      if (hm) { mpModMul(w, md, acc, acc, tab +% idx *% md.n) }
+    } else if (hm) {
+      mpCopy(w, acc, tab +% idx *% md.n, md.n)
+      started = true
+    }
+    i = i2
+  }
+  started
+}
+
+// w[o .. o + n) >>= s
+fun mpShr(w: &mut Slice<U64>, o: U64, n: U64, s: U64) {
+  val q = s >> 6
+  val r = s & 63u64
+  for (i in 0u64 until n) {
+    val lo = if (i +% q < n) { rdw(w, o +% i +% q) } else { 0u64 }
+    val hi = if (i +% q +% 1u64 < n) { rdw(w, o +% i +% q +% 1u64) } else { 0u64 }
+    wrw(w, o +% i, if (r == 0u64) { lo } else { (lo >> r) | (hi << ((64u64 -% r) & 63u64)) })
+  }
 }
 
 // the EIP-2565 gas of a modexp with these lengths and exponent head (its first 32 bytes);
@@ -653,52 +1305,153 @@ fun modexp(src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>, ws: &mut Slic
   val ln = (ml +% 7u64) >> 3
   val lb = (bl +% 7u64) >> 3
   val ll = if (lb > ln) { lb } else { ln }
-  // scratch: M [0, L), B [L, 2L + 1) (2L+1 for its reduction), R [3L, 4L), T [4L, 6L + 2), V [7L, 8L)
+  // scratch: M [0, L), B [L, 2L + 1) (a spare limb for its reduction), the normalized
+  // divisor V [2L + 1, 3L + 2); then, for the modulus' mn limbs, T (2 mn + 2), ACC (mn),
+  // X2 (mn) and the window table (at least mn): within 8 L + 8 for a window of one bit
   val need = ll *% 8u64 +% 8u64
   if (ll > 0x10_0000u64 || need > ws.len) { return (PC_UNSUPPORTED, 0u64, 0u64) }
   val oM = 0u64
   val oB = ll
-  val oR = 3u64 *% ll
-  val oT = 4u64 *% ll
-  val oV = 7u64 *% ll
+  val oV = 2u64 *% ll +% 1u64
   bnLoad(src, n, 96u64 +% bl +% el, ml, ws, oM, ll)
   bnLoad(src, n, 96u64, bl, ws, oB, ll)
   val mn = bnLen(ws, oM, ll)
   out.sub(0u64, ml).fill(0u8)
   if (mn == 0u64) { return (PC_OK, g, ml) }        // modulus 0: the result is 0
+  if (mn == 1u64 && rdw(ws, oM) == 1u64) { return (PC_OK, g, ml) }
   // B mod M
   val bnl = bnLen(ws, oB, ll)
   if (bnl >= mn) { bnMod(ws, oB, bnl, oM, mn, oV) }
-  // R = 1 mod M
-  for (i in 0u64 until mn) { wrw(ws, oR +% i, 0u64) }
-  wrw(ws, oR, 1u64)
-  if (mn == 1u64 && rdw(ws, oM) == 1u64) { wrw(ws, oR, 0u64) }
-  // square and multiply over the exponent bits, most significant first
   val eo = 96u64 +% bl
-  var started = false
-  for (k in 0u64 until el) {
-    val byte = inByte(src, n, eo +% k)
-    for (j in 0u64 until 8u64) {
-      val bit = (byte >> (7u64 - j).truncU8()) & 1u8
-      if (started) {
-        bnMul(ws, oR, mn, oR, mn, oT)
-        bnMod(ws, oT, 2u64 *% mn, oM, mn, oV)
-        for (i in 0u64 until mn) { wrw(ws, oR +% i, rdw(ws, oT +% i)) }
+  val bits = expBits(src, n, eo, el)
+  if (bits == 0u64) {                              // B^0 = 1
+    out[ml - 1u64] = 1u8
+    return (PC_OK, g, ml)
+  }
+  val oT = 3u64 *% ll +% 2u64
+  val oAcc = oT +% 2u64 *% mn +% 2u64
+  val oX2 = oAcc +% mn
+  val oTab = oX2 +% mn
+  // the widest window whose table (and B^2) fits the scratch
+  var k = expWindow(bits)
+  for (t in 0u64 until 5u64) {
+    if (k <= 1u64 || oTab +% ((1u64 << ((k -% 1u64) & 63u64)) +% 1u64) *% mn <= ws.len) { break }
+    k = k -% 1u64
+  }
+  // M = 2^s Mo
+  var zl = 0u64
+  for (t in 0u64 until mn) {
+    if (rdw(ws, oM +% zl) != 0u64) { break }
+    zl = zl +% 1u64
+  }
+  val s = (zl << 6) +% (ctz(rdw(ws, oM +% zl)) & 63u64)
+  val l2 = (s +% 63u64) >> 6
+  val mask = if ((s & 63u64) == 0u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << (s & 63u64)) -% 1u64 }
+  if (s > 0u64) {
+    // X2 = B^E mod 2^s
+    mpZero(ws, oX2, mn)
+    val even = (rdw(ws, oB) & 1u64) == 0u64
+    if (!(even && (bits > 63u64 || expLow(src, n, eo, el) >= s))) {
+      val b2 = if (bits < s) { bits } else { s }
+      val kw = expWindow(b2)
+      mpCopy(ws, oTab, oB, l2)
+      wrw(ws, oTab +% l2 -% 1u64, rdw(ws, oTab +% l2 -% 1u64) & mask)
+      val md = MpMod(true, 0u64, l2, 0u64, oT, mask)
+      if (mpPow(ws, md, src, n, eo, el, b2, if (kw < k) { kw } else { k }, oTab, oAcc)) {
+        mpCopy(ws, oX2, oAcc, l2)
+      } else { wrw(ws, oX2, 1u64 & mask) }
+    }
+    mpShr(ws, oM, mn, s)
+  }
+  // ACC = B^E mod Mo
+  val no = bnLen(ws, oM, mn)
+  mpZero(ws, oAcc, mn)
+  if (no > 1u64 || rdw(ws, oM) != 1u64) {
+    if (s > 0u64) {
+      val b1 = bnLen(ws, oB, mn)
+      if (b1 >= no) { bnMod(ws, oB, b1, oM, no, oV) }
+    }
+    if (bits == 1u64) {
+      mpCopy(ws, oAcc, oB, no)
+    } else if (no == 1u64) {
+      val r = modexp1(rdw(ws, oM), rdw(ws, oB), src, n, eo, el, bits)
+      wrw(ws, oAcc, r)
+    } else if (no <= 8u64) {
+      // b 2^(64 W) mod Mo for the width W that holds Mo, then the fixed-width powers
+      val wd = if (no <= 4u64) { no } else if (no <= 6u64) { 6u64 } else { 8u64 }
+      mpZero(ws, oT, wd)
+      mpCopy(ws, oT +% wd, oB, no)
+      bnMod(ws, oT, wd +% no, oM, no, oV)
+      var m8: Array<U64, 8> = [0u64; 8]
+      var b8: Array<U64, 8> = [0u64; 8]
+      for (j in 0u64 until 8u64) {
+        if (j < no) {
+          m8[j] = rdw(ws, oM +% j)
+          b8[j] = rdw(ws, oT +% j)
+        }
       }
-      if (bit == 1u8) {
-        started = true
-        bnMul(ws, oR, mn, oB, mn, oT)
-        bnMod(ws, oT, 2u64 *% mn, oM, mn, oV)
-        for (i in 0u64 until mn) { wrw(ws, oR +% i, rdw(ws, oT +% i)) }
+      val r8 = if (no == 2u64) { Mx2.pow(m8, b8, src, n, eo, el, bits) }
+        else if (no == 3u64) { Mx3.pow(m8, b8, src, n, eo, el, bits) }
+        else if (no == 4u64) { Mx4.pow(m8, b8, src, n, eo, el, bits) }
+        else if (no <= 6u64) { Mx6.pow(m8, b8, src, n, eo, el, bits) }
+        else { Mx8.pow(m8, b8, src, n, eo, el, bits) }
+      for (j in 0u64 until 8u64) { if (j < no) { wrw(ws, oAcc +% j, r8[j]) } }
+    } else if (bits *% 32u64 <= no) {
+      // a short exponent: square or multiply, then divide
+      mpCopy(ws, oAcc, oB, no)
+      for (t in 1u64 until bits) {
+        mpSq(ws, oT, oAcc, no)
+        bnMod(ws, oT, 2u64 *% no, oM, no, oV)
+        mpCopy(ws, oAcc, oT, no)
+        if (expBit(src, n, eo, el, bits -% 1u64 -% t) == 1u64) {
+          mpMul(ws, oT, oAcc, oB, no)
+          bnMod(ws, oT, 2u64 *% no, oM, no, oV)
+          mpCopy(ws, oAcc, oT, no)
+        }
       }
+    } else {
+      // B 2^(64 no) mod Mo, the powers, and out of Montgomery form
+      val n0 = negInv64(rdw(ws, oM))
+      mpZero(ws, oT, no)
+      mpCopy(ws, oT +% no, oB, no)
+      bnMod(ws, oT, 2u64 *% no, oM, no, oV)
+      mpCopy(ws, oTab, oT, no)
+      val md = MpMod(false, oM, no, n0, oT, 0u64)
+      mpPow(ws, md, src, n, eo, el, bits, k, oTab, oAcc)
+      mpCopy(ws, oT, oAcc, no)
+      mpZero(ws, oT +% no, no)
+      mpRedc(ws, oM, no, n0, oT, oAcc)
     }
   }
-  // the result, big-endian, ml bytes
-  for (k in 0u64 until ml) {
-    val li = k >> 3
-    if (li >= mn) { break }
-    val byte = (rdw(ws, oR +% li) >> ((k & 7u64) << 3)).truncU8()
-    out[ml - 1u64 - k] = byte
+  var oR = oAcc
+  if (s > 0u64) {
+    // Garner: y = (X2 - ACC) / Mo mod 2^s, limb by limb from the bottom (Mo is odd), then
+    // ACC + Mo y < M
+    mpSub(ws, oX2, oX2, oAcc, l2)
+    val inv = 0u64 -% negInv64(rdw(ws, oM))
+    for (i in 0u64 until l2) {
+      val y = rdw(ws, oX2 +% i) *% inv
+      wrw(ws, oTab +% i, y)
+      mpSubMul(ws, oX2 +% i, oM, l2 -% i, y)
+    }
+    wrw(ws, oTab +% l2 -% 1u64, rdw(ws, oTab +% l2 -% 1u64) & mask)
+    mpZero(ws, oT, 2u64 *% mn)
+    for (i in 0u64 until l2) {
+      val c = mpAddMul(ws, oT +% i, oM, mn, rdw(ws, oTab +% i))
+      wrw(ws, oT +% i +% mn, c)
+    }
+    mpAdd(ws, oT, oAcc, mn)
+    oR = oT
+  }
+  // the result, big-endian, ml bytes (out is zero so far)
+  for (li in 0u64 until mn) {
+    val kb = li << 3
+    if (kb >= ml) { break }
+    val v = rdw(ws, oR +% li)
+    val rem = ml - kb                              // bytes left above this limb's bottom
+    if (rem >= 8u64) { out.storeBe64(rem - 8u64, v) } else {
+      for (t in 0u64 until rem) { out[rem - 1u64 - t] = (v >> (t << 3)).truncU8() }
+    }
   }
   (PC_OK, g, ml)
 }
