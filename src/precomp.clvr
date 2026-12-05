@@ -355,6 +355,36 @@ fun ecadd(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
   true
 }
 
+// The curve's endomorphism phi(x, y) = (beta x, y) is [lambda] on G1 (lambda^2 + lambda + 1 =
+// 0 mod r), and k = k1 + k2 lambda with |k1|, |k2| < 2^127 (Gallant, Lambert and Vanstone):
+// c1 = floor(k |b2| / r), c2 = floor(k |b1| / r) for the short lattice basis (a1, b1), (a2,
+// b2) of (r, lambda), by the reciprocals g = floor(2^256 |b| / r); the a and b below are
+// multiplied by the signs and taken modulo 2^256, so k1 = k - c1 A1 - c2 A2 and k2 = -(c1 B1 +
+// c2 B2) in two's complement.
+instance BnJ1 = BlsJac(BnFp)
+const BN_BETA: Array<U64, 4> = BnFp.cmont([0x5763473177FFFFFE, 0xD4F263F1ACDB5C4F, 0x59E26BCEA0D48BAC,
+  0x0000000000000000])
+const BN_GLV_G1: U256 = U256(0xD91D232EC7E0B3D7u64, 0x0000000000000002u64, 0x0000000000000000u64, 0x0000000000000000u64)
+const BN_GLV_G2: U256 = U256(0x7A7BD9D4391EB18Du64, 0x4CCEF014A773D2CFu64, 0x0000000000000002u64, 0x0000000000000000u64)
+const BN_GLV_A1: U256 = U256(0x89D3256894D213E3u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+const BN_GLV_A2: U256 = U256(0x0BE4E1541221250Bu64, 0x6F4D8248EEB859FDu64, 0x0000000000000000u64, 0x0000000000000000u64)
+const BN_GLV_B1: U256 = U256(0x7DEE441482B0EED8u64, 0x90B27DB71147A603u64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64)
+const BN_GLV_B2: U256 = U256(0x89D3256894D213E3u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64)
+const BN_R: U256 = U256(0x43E1F593F0000001u64, 0x2833E84879B97091u64, 0xB85045B68181585Du64, 0x30644E72E131A029u64)
+
+// (|k1|, k1 < 0, |k2|, k2 < 0) for k mod r
+fun bnGlvSplit(k0: U256): (U256, Bool, U256, Bool) {
+  val k = mod256(k0, BN_R)
+  var t: Array<U64, 8> = [0u64; 8]
+  mulFull(k, BN_GLV_G1, t)
+  val c1 = U256(t[4], t[5], t[6], t[7])
+  mulFull(k, BN_GLV_G2, t)
+  val c2 = U256(t[4], t[5], t[6], t[7])
+  val k1 = sub256(sub256(k, mul256(c1, BN_GLV_A1)), mul256(c2, BN_GLV_A2))
+  val k2 = neg256(add256(mul256(c1, BN_GLV_B1), mul256(c2, BN_GLV_B2)))
+  (abs256(k1), isNeg(k1), abs256(k2), isNeg(k2))
+}
+
 fun ecmul(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
   val (oa, a) = bnG1At(src, n, 0u64)
   if (!oa) { return false }
@@ -363,7 +393,29 @@ fun ecmul(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
     val j = 31u64 - i
     k[(j >> 3) & 3u64] = k[(j >> 3) & 3u64] | (inByte(src, n, 64u64 + i).toU64() << ((j & 7u64) << 3))
   }
-  bnPutG1(out, BnG1.mulPlain(a, k))
+  if (BnG1.isIdentity(a)) {
+    bnPutG1(out, a)
+    return true
+  }
+  val (m1, n1, m2, n2) = bnGlvSplit(U256(k[0], k[1], k[2], k[3]))
+  if ((m1.w2 | m1.w3 | m2.w2 | m2.w3) != 0u64) {
+    // never (the halves are below 2^127): the plain multiplication
+    bnPutG1(out, BnG1.mulPlain(a, k))
+    return true
+  }
+  // [|k1|] (+-P) + [|k2|] (+-phi(P)): interleaved width-4 NAFs, the tables and digits in w
+  var w: Array<U64, 360> = [0u64; 360]
+  BnJ1.oddTab(w, 0u64, a.x, if (n1) { BnFp.neg(a.y) } else { a.y })
+  for (i in 0u64 until 4u64) {
+    val e = BnJ1.ldJ(w, i *% BnJ1.BW)
+    BnJ1.stJ(w, BnJ1.TW +% i *% BnJ1.BW,
+      BnJ1.J(BnFp.mul(BN_BETA, e.x), if (n1 != n2) { BnFp.neg(e.y) } else { e.y }, e.z))
+  }
+  BnJ1.wnaf(w, 2u64 *% BnJ1.TW, m1.w0, m1.w1)
+  BnJ1.wnaf(w, 2u64 *% BnJ1.TW +% BnJ1.DW, m2.w0, m2.w1)
+  val r = BnJ1.straus(w, 2u64, 0u64, 2u64 *% BnJ1.TW)
+  bnPutG1(out, if (BnFp.isZero(r.z)) { BnG1.IDENTITY }
+    else { BnG1.Point(BnFp.mul(r.x, r.z), r.y, BnFp.mul(BnFp.sq(r.z), r.z)) })
   true
 }
 

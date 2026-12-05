@@ -46,8 +46,10 @@ module BlsJac(F: MontField) {
   data J(val x: Array<U64, F.W>, val y: Array<U64, F.W>, val z: Array<U64, F.W>)
   const INF: J = J(F.ZERO, F.ONE, F.ZERO)
   const LW: U64 = F.W.toU64()
-  const EW: U64 = 2 * LW + 1                          // a cached point: input index, x, y
-  const BW: U64 = 3 * LW                              // a bucket
+  const BW: U64 = 3 * LW                              // a Jacobian point: a bucket
+  const SW: U64 = 2 * LW + 2                          // a term: scalar (2 words), x, y
+  const TW: U64 = 4 * BW                              // a term's odd multiples
+  const DW: U64 = 132                                 // a term's digits
 
   // dbl-2009-l: 2M + 5S
   fun dbl(p: J): J {
@@ -150,30 +152,6 @@ module BlsJac(F: MontField) {
     }
     t
   }
-  // [k1] (x1, y1) + [k2] (x2, y2): the doublings shared (Straus)
-  fun mul2(x1: &Array<U64, F.W>, y1: &Array<U64, F.W>, k1: &Array<U64, 4>,
-    x2: &Array<U64, F.W>, y2: &Array<U64, F.W>, k2: &Array<U64, 4>): J {
-    val t1 = tab(x1, y1)
-    val t2 = tab(x2, y2)
-    var acc = INF
-    var started = false
-    for (wi in 0u64 until 64u64) {
-      val w = 63u64 - wi
-      if (started) { acc = dbl(dbl(dbl(dbl(acc)))) }
-      val d1 = (k1[(w >> 4) & 3u64] >> ((w & 15u64) << 2)) & 15u64
-      val d2 = (k2[(w >> 4) & 3u64] >> ((w & 15u64) << 2)) & 15u64
-      if (d1 != 0u64) {
-        acc = add(acc, t1[(d1 - 1u64) & 15u64])
-        started = true
-      }
-      if (d2 != 0u64) {
-        acc = add(acc, t2[(d2 - 1u64) & 15u64])
-        started = true
-      }
-    }
-    acc
-  }
-
   // limb-slice storage of field elements and points (the host's scratch area)
   fun ld(w: &Slice<U64>, o: U64): Array<U64, F.W> {
     var x: Array<U64, F.W> = F.ZERO
@@ -185,27 +163,98 @@ module BlsJac(F: MontField) {
     if (o > w.len || w.len - o < LW) { return }
     for (i in 0u64 until LW) { w[o + i] = x[i] }
   }
-  // the affine point (x, y), the idx-th of the input, as the slot-th cached point
-  fun put(w: &mut Slice<U64>, slot: U64, idx: U64, x: &Array<U64, F.W>, y: &Array<U64, F.W>) {
-    val e = slot *% EW
-    if (e < w.len) { w[e] = idx }
-    st(w, e +% 1u64, x)
-    st(w, e +% 1u64 +% LW, y)
+  fun ldJ(w: &Slice<U64>, o: U64): J = J(ld(w, o), ld(w, o +% LW), ld(w, o +% 2u64 *% LW))
+  fun stJ(w: &mut Slice<U64>, o: U64, p: J) {
+    st(w, o, p.x)
+    st(w, o +% LW, p.y)
+    st(w, o +% 2u64 *% LW, p.z)
   }
 
-  // the signed c-bit digit at bit q of the 256-bit big-endian scalar at src[so .. so + 32):
-  // (negative, magnitude at most 2^(c-1)); the digits of q = 0, c, 2 c, .. sum to the
-  // scalar (Booth: the window, plus the bit below it, minus 2^c times its top bit)
-  inline fun digit(src: &Slice<U8>, so: U64, q: U64, c: U64): (Bool, U64) {
-    if (so > src.len || src.len - so < 32u64) { return (false, 0u64) }
-    val lo = if (q == 0u64) { 0u64 } else { q - 1u64 }
-    val by = lo >> 3
-    var acc = 0u64
-    for (t in 0u64 until 3u64) {
-      val bi = by +% t
-      if (bi < 32u64) { acc = acc | (src[so + (31u64 - bi)].toU64() << (t << 3)) }
+  // ---- few terms: interleaved width-4 NAFs (Straus) ----
+  // A term is a point and a scalar below 2^129: its table of odd multiples [1, 3, 5, 7] P
+  // (TW words) and its digits (DW words) live in the scratch area.
+
+  // [1, 3, 5, 7] (x, y) at w[o .. o + TW)
+  fun oddTab(w: &mut Slice<U64>, o: U64, x: &Array<U64, F.W>, y: &Array<U64, F.W>) {
+    var t = J(x, y, F.ONE)
+    val d = dbl(t)
+    stJ(w, o, t)
+    for (i in 1u64 until 4u64) {
+      t = add(t, d)
+      stJ(w, o +% i *% BW, t)
     }
-    var v = acc >> (lo & 7u64)
+  }
+
+  // the width-4 non-adjacent form of hi 2^64 + lo at w[o .. o + DW), least significant
+  // first: 0, or 1..4 for the digits 1, 3, 5, 7, or 5..8 for -1, -3, -5, -7
+  fun wnaf(w: &mut Slice<U64>, o: U64, lo0: U64, hi0: U64) {
+    if (o > w.len || w.len - o < DW) { return }
+    var lo = lo0
+    var hi = hi0
+    var top = 0u64
+    for (i in 0u64 until DW) {
+      var d = 0u64
+      if ((lo & 1u64) == 1u64) {
+        val z = lo & 15u64
+        if (z < 8u64) {
+          d = (z +% 1u64) >> 1
+          lo = lo & ~15u64
+        } else {
+          d = 4u64 +% ((17u64 -% z) >> 1)
+          val (s, c1) = addCarry(lo & ~15u64, 16u64, false)
+          lo = s
+          val (s2, c2) = addCarry(hi, 0u64, c1)
+          hi = s2
+          if (c2) { top = top +% 1u64 }
+        }
+      }
+      w[o + i] = d
+      lo = (lo >> 1) | (hi << 63)
+      hi = (hi >> 1) | (top << 63)
+      top = top >> 1
+    }
+  }
+
+  // the sum of the nt terms whose tables are at w[oTab + t TW ..) and digits at
+  // w[oDig + t DW ..)
+  fun straus(w: &Slice<U64>, nt: U64, oTab: U64, oDig: U64): J {
+    var acc = INF
+    for (s in 0u64 until DW) {
+      val i = DW - 1u64 - s
+      if (!F.isZero(acc.z)) { acc = dbl(acc) }
+      for (t in 0u64 until nt) {
+        val od = oDig +% t *% DW +% i
+        val d = if (od < w.len) { w[od] } else { 0u64 }
+        if (d != 0u64) {
+          val e = ldJ(w, oTab +% t *% TW +% ((d -% 1u64) & 3u64) *% BW)
+          acc = add(acc, if (d > 4u64) { J(e.x, F.neg(e.y), e.z) } else { e })
+        }
+      }
+    }
+    acc
+  }
+
+  // ---- many terms: Pippenger's bucket method ----
+
+  // the slot-th term: the scalar hi 2^64 + lo and the affine point (x, y)
+  fun putTerm(w: &mut Slice<U64>, slot: U64, lo: U64, hi: U64, x: &Array<U64, F.W>,
+    y: &Array<U64, F.W>) {
+    val e = slot *% SW
+    if (e < w.len) { w[e] = lo }
+    if (e +% 1u64 < w.len) { w[e +% 1u64] = hi }
+    st(w, e +% 2u64, x)
+    st(w, e +% 2u64 +% LW, y)
+  }
+
+  // the signed c-bit digit at bit q of hi 2^64 + lo: (negative, magnitude at most 2^(c-1));
+  // the digits of q = 0, c, 2 c, .. sum to the scalar (Booth: the window, plus the bit
+  // below it, minus 2^c times its top bit)
+  inline fun digit(lo: U64, hi: U64, q: U64, c: U64): (Bool, U64) {
+    val p = if (q == 0u64) { 0u64 } else { q - 1u64 }
+    var v = 0u64
+    if (p == 0u64) { v = lo }
+    else if (p < 64u64) { v = (lo >> (p & 63u64)) | (hi << ((64u64 - p) & 63u64)) }
+    else if (p < 128u64) { v = hi >> ((p - 64u64) & 63u64) }
     if (q == 0u64) { v = v << 1 }
     val cc = c & 15u64
     v = v & ((2u64 << cc) -% 1u64)
@@ -213,34 +262,30 @@ module BlsJac(F: MontField) {
     if (((v >> cc) & 1u64) == 1u64) { (true, (1u64 << cc) -% d) } else { (false, d) }
   }
 
-  // The sum of [k_i] P_i over the cnt points cached at w[0 .. cnt EW), k_i the scalar at
-  // src[idx stride + stride - 32 ..): Pippenger's bucket method with signed c-bit digits,
-  // 2 <= c <= 12; the 2^(c-1) buckets live at w[cnt EW ..) (an all-zero bucket is the
-  // identity). Per window: a mixed addition per point, two additions per bucket.
-  fun pip(src: &Slice<U8>, stride: U64, w: &mut Slice<U64>, cnt: U64, c0: U64): J {
+  // The sum of the cnt terms at w[0 .. cnt SW), scalars below 2^bits (bits <= 128), with
+  // signed c-bit digits, 2 <= c <= 12; the 2^(c-1) buckets live at w[cnt SW ..) (an
+  // all-zero bucket is the identity). Per window: a mixed addition per term, two
+  // additions per bucket.
+  fun pip(w: &mut Slice<U64>, cnt: U64, c0: U64, bits: U64): J {
     val c = if (c0 < 2u64) { 2u64 } else if (c0 > 12u64) { 12u64 } else { c0 }
     val nb = 1u64 << ((c - 1u64) & 15u64)
-    val ob = cnt *% EW
-    if (cnt > 0x1000_0000u64 || stride < 32u64 || stride > 4096u64 || ob > w.len ||
-        w.len - ob < nb *% BW) { return INF }
-    val nwin = 256u64 / c + 1u64
+    val ob = cnt *% SW
+    if (cnt > 0x1000_0000u64 || bits > 128u64 || ob > w.len || w.len - ob < nb *% BW) { return INF }
+    val nwin = bits / c +% 1u64
     var acc = INF
     for (wi in 0u64 until nwin) {
       val q = (nwin -% 1u64 -% wi) *% c
       if (wi != 0u64) { for (t in 0u64 until c) { acc = dbl(acc) } }
       w.sub(ob, nb *% BW).fill(0u64)
       for (i in 0u64 until cnt) {
-        val e = i *% EW
-        val idx = if (e < w.len) { w[e] } else { 0u64 }
-        val (ng, mag) = digit(src, idx *% stride +% (stride - 32u64), q, c)
+        val e = i *% SW
+        val lo = if (e < w.len) { w[e] } else { 0u64 }
+        val hi = if (e +% 1u64 < w.len) { w[e +% 1u64] } else { 0u64 }
+        val (ng, mag) = digit(lo, hi, q, c)
         if (mag != 0u64) {
           val bo = ob +% (mag -% 1u64) *% BW
-          val y = ld(w, e +% 1u64 +% LW)
-          val b = addAff(J(ld(w, bo), ld(w, bo +% LW), ld(w, bo +% 2u64 *% LW)), ld(w, e +% 1u64),
-            if (ng) { F.neg(y) } else { y })
-          st(w, bo, b.x)
-          st(w, bo +% LW, b.y)
-          st(w, bo +% 2u64 *% LW, b.z)
+          val y = ld(w, e +% 2u64 +% LW)
+          stJ(w, bo, addAff(ldJ(w, bo), ld(w, e +% 2u64), if (ng) { F.neg(y) } else { y }))
         }
       }
       var run = INF
@@ -259,12 +304,21 @@ module BlsJac(F: MontField) {
 instance BlsJ1 = BlsJac(Bls12Fp)
 instance BlsJ2 = BlsJac(Bls12Fp2)
 
-// the window of the bucket method for k points: least (256 / c + 1) (k + 3 2^(c-1)), a full
-// addition counted as 1.5 mixed ones
-fun blsMsmWindow(k: U64): U64 =
-  if (k < 6u64) { 2u64 } else if (k < 25u64) { 3u64 } else if (k < 70u64) { 4u64 }
-  else if (k < 176u64) { 5u64 } else if (k < 481u64) { 6u64 } else if (k < 1350u64) { 7u64 }
-  else if (k < 3500u64) { 8u64 } else if (k < 9000u64) { 9u64 } else { 10u64 }
+// the window of the bucket method for n terms of `bits` bits: least
+// (bits / c + 1) (2 n + 6 2^(c-1)), a mixed addition per term and two additions (1.5 mixed
+// ones each) per bucket
+fun blsMsmWindow(n: U64, bits: U64): U64 {
+  var best = 2u64
+  var cost = 0xFFFF_FFFF_FFFF_FFFFu64
+  for (c in 2u64 until 13u64) {
+    val t = ((bits & 255u64) / c + 1u64) *% (2u64 *% n +% (6u64 << ((c - 1u64) & 15u64)))
+    if (t < cost) {
+      cost = t
+      best = c
+    }
+  }
+  best
+}
 
 // beta, a primitive cube root of unity in Fp: phi(x, y) = (beta x, y) is [-x^2] on G1
 const BLS_BETA: Array<U64, 6> = Bls12Fp.cmont([0x2E01FFFFFFFEFFFE, 0xDE17D813620A0002,
@@ -314,6 +368,94 @@ fun blsScalarRed(k0: Array<U64, 4>): Array<U64, 4> {
   }
   k
 }
+
+// a / |x| and a mod |x|
+fun blsDivX(a: Array<U64, 4>): (Array<U64, 4>, U64) {
+  var q: Array<U64, 4> = [0u64; 4]
+  var rem = 0u64
+  for (t in 0u64 until 4u64) {
+    val i = 3u64 - t
+    val (qq, rr) = div128by64(rem, a[i], BLS_X)
+    q[i] = qq
+    rem = rr
+  }
+  (q, rem)
+}
+
+// k < r as d0 + d1 x^2 with d0, d1 < 2^128: [k] P = [d0] P + [d1] (-phi(P)) on G1, since
+// phi = [-x^2] there: (d0 low, d0 high, d1 low, d1 high)
+fun blsG1Split(k: Array<U64, 4>): (U64, U64, U64, U64) {
+  val (q1, r1) = blsDivX(k)
+  val (d1, r2) = blsDivX(q1)
+  val m = mulWide(r2, BLS_X)
+  val (lo, c) = addCarry(lo64(m), r1, false)
+  (lo, hi64(m) +% select(c, 1u64, 0u64), d1[0], d1[1])
+}
+// k < r in base |x|, four digits: [k] Q = sum of [d_i] (-psi)^i (Q) on G2, since psi = [x] =
+// [-|x|] there
+fun blsG2Split(k: Array<U64, 4>): Array<U64, 4> {
+  val (q1, d0) = blsDivX(k)
+  val (q2, d1) = blsDivX(q1)
+  val (q3, d2) = blsDivX(q2)
+  [d0, d1, d2, q3[0]]
+}
+
+// the two terms of [k] (x, y) on G1 as the Straus terms t and t + 1
+fun blsG1Straus(w: &mut Slice<U64>, t: U64, oDig: U64, x: &Array<U64, 6>, y: &Array<U64, 6>,
+  k: Array<U64, 4>) {
+  val (d0l, d0h, d1l, d1h) = blsG1Split(k)
+  val o = t *% BlsJ1.TW
+  BlsJ1.oddTab(w, o, x, y)
+  for (i in 0u64 until 4u64) {
+    val e = BlsJ1.ldJ(w, o +% i *% BlsJ1.BW)
+    BlsJ1.stJ(w, o +% BlsJ1.TW +% i *% BlsJ1.BW, BlsJ1.J(Bls12Fp.mul(BLS_BETA, e.x), Bls12Fp.neg(e.y), e.z))
+  }
+  BlsJ1.wnaf(w, oDig +% t *% BlsJ1.DW, d0l, d0h)
+  BlsJ1.wnaf(w, oDig +% (t +% 1u64) *% BlsJ1.DW, d1l, d1h)
+}
+// the same as the bucket method's terms t and t + 1
+fun blsG1Terms(w: &mut Slice<U64>, t: U64, x: &Array<U64, 6>, y: &Array<U64, 6>, k: Array<U64, 4>) {
+  val (d0l, d0h, d1l, d1h) = blsG1Split(k)
+  BlsJ1.putTerm(w, t, d0l, d0h, x, y)
+  BlsJ1.putTerm(w, t +% 1u64, d1l, d1h, Bls12Fp.mul(BLS_BETA, x), Bls12Fp.neg(y))
+}
+
+// the four terms of [k] (x, y) on G2 as the Straus terms t .. t + 3
+fun blsG2Straus(w: &mut Slice<U64>, t: U64, oDig: U64, x: &Array<U64, 12>, y: &Array<U64, 12>,
+  k: Array<U64, 4>) {
+  val d = blsG2Split(k)
+  val o = t *% BlsJ2.TW
+  BlsJ2.oddTab(w, o, x, y)
+  for (j in 0u64 until 4u64) {
+    val oj = o +% j *% BlsJ2.TW
+    if (j != 0u64) {
+      for (i in 0u64 until 4u64) {
+        BlsJ2.stJ(w, oj +% i *% BlsJ2.BW, blsJ2Neg(blsJ2Psi(BlsJ2.ldJ(w, oj -% BlsJ2.TW +% i *% BlsJ2.BW))))
+      }
+    }
+    BlsJ2.wnaf(w, oDig +% (t +% j) *% BlsJ2.DW, d[j], 0u64)
+  }
+}
+// the same as the bucket method's terms t .. t + 3
+fun blsG2Terms(w: &mut Slice<U64>, t: U64, x: &Array<U64, 12>, y: &Array<U64, 12>, k: Array<U64, 4>) {
+  val d = blsG2Split(k)
+  var px: Array<U64, 12> = [0u64; 12]
+  var py: Array<U64, 12> = [0u64; 12]
+  for (i in 0u64 until 12u64) {
+    px[i] = x[i]
+    py[i] = y[i]
+  }
+  for (j in 0u64 until 4u64) {
+    BlsJ2.putTerm(w, t +% j, d[j], 0u64, px, py)
+    val nx = Bls12Fp2.mul(Bls12Fp2.conj(px), BLS_PSI_X)
+    py = Bls12Fp2.neg(Bls12Fp2.mul(Bls12Fp2.conj(py), BLS_PSI_Y))
+    px = nx
+  }
+}
+
+// below this many points the interleaved NAFs beat the buckets
+const BLS_G1_STRAUS: U64 = 20
+const BLS_G2_STRAUS: U64 = 12
 
 inline fun blsJ2Neg(p: BlsJ2.J): BlsJ2.J = BlsJ2.J(p.x, Bls12Fp2.neg(p.y), p.z)
 // psi on Jacobian coordinates
@@ -538,26 +680,35 @@ fun bls2537(addr: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>,
       val k = n / 160u64
       val c = blsMsmGas(k, false)
       if (gas < c || n == 0u64 || n % 160u64 != 0u64) { return (PC_FAIL, gas, 0u64) }
-      // the points checked (on the curve, in the subgroup) and cached; then the bucket method
-      // for k >= 4 when the scratch area holds the points and the buckets, else one by one
-      val wb = blsMsmWindow(k)
-      val big = k >= 4u64 && k < 0x100_0000u64 &&
-        k *% BlsJ1.EW +% (1u64 << ((wb -% 1u64) & 15u64)) *% BlsJ1.BW <= ws.len
+      // each point checked (on the curve, in the subgroup), its scalar reduced mod r and
+      // split by the endomorphism into 2 terms of 128 bits, kept in the scratch area: few
+      // points by interleaved NAFs, many by the bucket method; one by one when the
+      // scratch area is too small
+      val nt = k *% 2u64
+      val few = k < BLS_G1_STRAUS
+      val wb = blsMsmWindow(nt, 128u64)
+      val oDig = nt *% BlsJ1.TW
+      val fits = k < 0x100_0000u64 && (if (few) { nt *% (BlsJ1.TW +% BlsJ1.DW) <= ws.len }
+        else { nt *% BlsJ1.SW +% (1u64 << ((wb -% 1u64) & 15u64)) *% BlsJ1.BW <= ws.len })
       var acc = BlsJ1.INF
       var cnt = 0u64
       for (i in 0u64 until k) {
         val (ok, p) = blsG1At(src, i *% 160u64, true)
         if (!ok) { return (PC_FAIL, gas, 0u64) }
         if (!Bls12G1.isIdentity(p)) {
-          if (big) {
-            BlsJ1.put(ws, cnt, i, p.x, p.y)
-            cnt = cnt +% 1u64
+          val sc = blsScalarRed(blsScalarAt(src, i *% 160u64 +% 128u64))
+          if (!fits) {
+            acc = BlsJ1.add(acc, BlsJ1.mul(p.x, p.y, sc))
+          } else if (few) {
+            blsG1Straus(ws, cnt, oDig, p.x, p.y, sc)
+            cnt = cnt +% 2u64
           } else {
-            acc = BlsJ1.add(acc, BlsJ1.mul(p.x, p.y, blsScalarRed(blsScalarAt(src, i *% 160u64 +% 128u64))))
+            blsG1Terms(ws, cnt, p.x, p.y, sc)
+            cnt = cnt +% 2u64
           }
         }
       }
-      if (big) { acc = BlsJ1.pip(src, 160u64, ws, cnt, wb) }
+      if (fits) { acc = if (few) { BlsJ1.straus(ws, cnt, 0u64, oDig) } else { BlsJ1.pip(ws, cnt, wb, 128u64) } }
       blsPutG1(out, blsG1OfJac(acc))
       (PC_OK, c, 128u64)
     }
@@ -565,26 +716,35 @@ fun bls2537(addr: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>,
       val k = n / 288u64
       val c = blsMsmGas(k, true)
       if (gas < c || n == 0u64 || n % 288u64 != 0u64) { return (PC_FAIL, gas, 0u64) }
-      // the points checked (on the curve, in the subgroup) and cached; then the bucket method
-      // for k >= 4 when the scratch area holds the points and the buckets, else one by one
-      val wb = blsMsmWindow(k)
-      val big = k >= 4u64 && k < 0x100_0000u64 &&
-        k *% BlsJ2.EW +% (1u64 << ((wb -% 1u64) & 15u64)) *% BlsJ2.BW <= ws.len
+      // each point checked (on the curve, in the subgroup), its scalar reduced mod r and
+      // split by the endomorphism into 4 terms of 64 bits, kept in the scratch area: few
+      // points by interleaved NAFs, many by the bucket method; one by one when the
+      // scratch area is too small
+      val nt = k *% 4u64
+      val few = k < BLS_G2_STRAUS
+      val wb = blsMsmWindow(nt, 64u64)
+      val oDig = nt *% BlsJ2.TW
+      val fits = k < 0x100_0000u64 && (if (few) { nt *% (BlsJ2.TW +% BlsJ2.DW) <= ws.len }
+        else { nt *% BlsJ2.SW +% (1u64 << ((wb -% 1u64) & 15u64)) *% BlsJ2.BW <= ws.len })
       var acc = BlsJ2.INF
       var cnt = 0u64
       for (i in 0u64 until k) {
         val (ok, p) = blsG2At(src, i *% 288u64, true)
         if (!ok) { return (PC_FAIL, gas, 0u64) }
         if (!Bls12G2.isIdentity(p)) {
-          if (big) {
-            BlsJ2.put(ws, cnt, i, p.x, p.y)
-            cnt = cnt +% 1u64
+          val sc = blsScalarRed(blsScalarAt(src, i *% 288u64 +% 256u64))
+          if (!fits) {
+            acc = BlsJ2.add(acc, BlsJ2.mul(p.x, p.y, sc))
+          } else if (few) {
+            blsG2Straus(ws, cnt, oDig, p.x, p.y, sc)
+            cnt = cnt +% 4u64
           } else {
-            acc = BlsJ2.add(acc, BlsJ2.mul(p.x, p.y, blsScalarRed(blsScalarAt(src, i *% 288u64 +% 256u64))))
+            blsG2Terms(ws, cnt, p.x, p.y, sc)
+            cnt = cnt +% 4u64
           }
         }
       }
-      if (big) { acc = BlsJ2.pip(src, 288u64, ws, cnt, wb) }
+      if (fits) { acc = if (few) { BlsJ2.straus(ws, cnt, 0u64, oDig) } else { BlsJ2.pip(ws, cnt, wb, 64u64) } }
       blsPutG2(out, blsG2OfJac(acc))
       (PC_OK, c, 256u64)
     }

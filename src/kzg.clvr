@@ -251,7 +251,7 @@ fun kzgMiller(ax: &Array<U64, 6>, ay: &Array<U64, 6>, hasA: Bool, bx: &Array<U64
 
 // the pairing-product check of verify_kzg_proof_impl, e(C - [y] G1, -G2) e(pi, [tau - z] G2)
 // == 1, as e(C - [y] G1 + [z] pi, -G2) e(pi, [tau]_2) == 1: both points of G2 are constants
-// and the scalar multiplications are in G1; `ok` false for an invalid encoding
+// and the scalar multiplications are in G1, with their doublings shared; `ok` false for an invalid encoding
 fun kzgVerify(src: &Slice<U8>): (Bool, Bool) {
   if (src.len < 192u64) { return (false, false) }
   val (oz, z) = blsFrAt(src, 32u64)
@@ -260,8 +260,11 @@ fun kzgVerify(src: &Slice<U8>): (Bool, Bool) {
   val (op, pi) = blsG1Decompress(src, 144u64)
   if (!oz || !oy || !oc || !op) { return (false, false) }
   val hasPi = !Bls12G1.isIdentity(pi)
-  var a = if (hasPi) { BlsJ1.mul2(Bls12G1.G.x, Bls12G1.G.y, blsNegScalar(y), pi.x, pi.y, z) }
-    else { BlsJ1.mul(Bls12G1.G.x, Bls12G1.G.y, blsNegScalar(y)) }
+  // [-y] G1 + [z] pi: four half-length terms (the endomorphism), interleaved
+  var w: Array<U64, 816> = [0u64; 816]
+  blsG1Straus(w, 0u64, 288u64, Bls12G1.G.x, Bls12G1.G.y, blsNegScalar(y))
+  if (hasPi) { blsG1Straus(w, 2u64, 288u64, pi.x, pi.y, z) }
+  var a = BlsJ1.straus(w, if (hasPi) { 4u64 } else { 2u64 }, 0u64, 288u64)
   if (!Bls12G1.isIdentity(c)) { a = BlsJ1.addAff(a, c.x, c.y) }
   val hasA = !Bls12Fp.isZero(a.z)
   val zi = Bls12Fp.inv(a.z)

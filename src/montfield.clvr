@@ -399,7 +399,7 @@ module MontField(N: U32, M: Array<U64, N>) {
 
   inline fun sq(a: &Array<U64, N>): Array<U64, N> =
     if (PM && N <= 4u32) { foldPm(wideSq(a)) } else if (PM) { sqCall(a) }
-  else if (FRIENDLY && N <= 4u32) { sqFriendly(a) } else { mul(a, a) }
+  else if (FRIENDLY && N <= 4u32) { sqFriendly(a) } else if (HASW) { redc(wideSq(a)) } else { mul(a, a) }
 
   // a^2 / R mod m for M[0] = 2^64 - 1 (P-256): the 2N-word square (the cross products
   // once), then `redcFriendly`.
@@ -493,13 +493,15 @@ module MontField(N: U32, M: Array<U64, N>) {
   // Aranha, Karabina, Longa, Gebotys and Lopez, EUROCRYPT 2011; blst's fp12_tower.c). The
   // extension fields build theirs from these (lib/crypto/towers.clvr). Offered when
   // 4 m < R (HASW): then (a + a')(b + b') for unreduced sums of elements is below m R too.
+  // (clever-evm: HASW is exactly 4 m < R, not LAZY's 8 m < R, so that BN254's Fp2 products
+  // are lazily reduced too; `addLazy` stays the reduced `add` there, which only lowers the bounds.)
   //
   // Bounds, each kept by construction (nothing is checked at run time, nothing assumed):
   //   mulW, sqW   below m R when the factors' product is (elements: m^2; lazy sums: 4 m^2)
   //   addW, subW  arguments below m R, result below m R
   //   redc        argument below m R, result canonical
   const WW: U32 = NN
-  const HASW: Bool = LAZY
+  const HASW: Bool = !PM && M[N - 1] < 0x4000000000000000
   inline fun mulW(a: &Array<U64, N>, b: &Array<U64, N>): Array<U64, NN> = wide(a, b)
   inline fun sqW(a: &Array<U64, N>): Array<U64, NN> = wideSq(a)
 
@@ -549,6 +551,8 @@ module MontField(N: U32, M: Array<U64, N>) {
   // plain difference, which cannot borrow. The extension fields' `subWK` is their `subW`
   // (their coefficients are residues modulo m R, not the integers themselves).
   inline fun subWK(a: &Array<U64, NN>, b: &Array<U64, NN>): Array<U64, NN> {
+    // without lazy sums (4 m < R <= 8 m) Karatsuba's factors are reduced: residues modulo m R
+    if (!LAZY) { return subW(a, b) }
     var d: Array<U64, NN> = [0; NN]
     var bo = false
     for (j in 0u32 until NN) {

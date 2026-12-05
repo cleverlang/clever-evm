@@ -581,14 +581,26 @@ fun bnAteMiller(px: &Array<Array<U64, 4>, 16>, py: &Array<Array<U64, 4>, 16>, qx
 }
 
 // f^x for f in the cyclotomic subgroup (where the conjugate is the inverse)
+// x in width-4 non-adjacent form, least significant digit first: 0, or 1..4 for the odd
+// digits 1, 3, 5, 7, or 5..8 for -1, -3, -5, -7 (14 non-zero digits of 63)
+const BN_X_WNAF: Array<U8, 63> = [1, 0, 0, 0, 5, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 4, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 0, 2, 0, 0, 0, 6, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1]
+
+// f^x for f in the cyclotomic subgroup (its inverse is its conjugate): the odd powers
+// f, f^3, f^5, f^7, then 62 cyclotomic squarings and a product per non-zero digit
 fun bnExpX(f: &Array<U64, 48>): Array<U64, 48> {
-  val fc = BnFp12.conj(f)
-  var r: Array<U64, 48> = [0u64; 48]
-  for (j in 0u64 until 48u64) { r[j] = f[j] }
+  val f2 = bnCycSq(f)
+  var t: Array<Array<U64, 48>, 4> = [BnFp12.ONE; 4]
+  for (j in 0u64 until 48u64) { t[0][j] = f[j] }
+  for (i in 1u64 until 4u64) { t[i] = BnFp12.mul(t[i - 1u64], f2) }
+  val top = BN_X_WNAF[62]
+  var r = t[((top -% 1u8) & 3u8).toU64()]
   for (s in 1u64 until 63u64) {
     r = bnCycSq(r)
-    val d = BN_X_NAF[62u64 - s]
-    if (d == 1u8) { r = BnFp12.mul(r, f) } else if (d == 2u8) { r = BnFp12.mul(r, fc) }
+    val d = BN_X_WNAF[62u64 - s]
+    if (d != 0u8) {
+      val m = t[((d -% 1u8) & 3u8).toU64()]
+      r = BnFp12.mul(r, if (d > 4u8) { BnFp12.conj(m) } else { m })
+    }
   }
   r
 }
