@@ -1244,3 +1244,71 @@ law jit_mul_reassociate(a: U256, f: U64, g: U64):
       rw [single, single, single, hfg, ← Nat.mul_assoc, Nat.mod_mul_mod]
     delta «evm::eq256»
     simp [eq, UInt64.xor_self, UInt64.zero_or]
+
+// ==== Gen-2 native frame guards and storage charges ====
+
+law jit_hot_entry_bounds(key: U64): {
+  val index = key & ((1u64 << JIT_HOT_INDEX_BITS) -% 1u64)
+  val off = index << JIT_HOT_ENTRY_SHIFT
+  off % 64u64 == 0u64 && off +% 64u64 <= 8192u64 *% 64u64
+}
+  proof by bv
+
+law jit_memory_operand_guard(w0: U64, w1: U64, w2: U64, w3: U64):
+  (((w0 >> 32u64) | w1 | w2 | w3) == 0u64) == (((w1 | w2 | w3) == 0u64) && w0 <= MAX_MEM)
+  proof by bv
+
+law jit_memory_window_nowrap(off: U64, n: U64):
+  if (off > MAX_MEM || n > MAX_MEM) { true } else {
+    off +% n >= off && off +% n >= n && (n << 3u64) == n *% 8u64
+  }
+  proof by bv
+
+law jit_log_entry_bounds(cap: U64, count: U64): {
+  val off = ((count << 1u64) +% count) << 6u64
+  if (cap > 0x0155_5555_5555_5555u64 || count >= cap) { true } else {
+    off == count *% 192u64 && off +% 192u64 <= cap *% 192u64
+  }
+}
+  proof by bv
+
+law jit_sstore_journal_bounds(cap: U64, count: U64): {
+  val off = (((count << 1u64) +% count) << 3u64) +% 8u64
+  if (cap < 4u64 || cap > 0x0AAA_AAAA_AAAA_AAAAu64 || count > cap -% 4u64) { true } else {
+    count +% 4u64 <= cap && off == 8u64 +% 24u64 *% count && off +% 96u64 <= 8u64 +% 24u64 *% cap
+  }
+}
+  proof by bv
+
+law jit_warm_sstore_all_charges(same: Bool, clean: Bool, origZero: Bool,
+                               curZero: Bool, newZero: Bool, restoring: Bool): {
+  val charge = if (same || !clean) { 100u64 } else if (origZero) { 20000u64 } else { 2900u64 }
+  val delta = if (same) { 0i64 } else if (clean) {
+    if (!origZero && newZero) { 4800i64 } else { 0i64 }
+  } else if (origZero) {
+    if (restoring) { 19900i64 } else { 0i64 }
+  } else {
+    (if (curZero) { -4800i64 } else { 0i64 }) +%
+    (if (newZero) { 4800i64 } else { 0i64 }) +%
+    (if (restoring) { 2800i64 } else { 0i64 })
+  }
+  if (!same && curZero && newZero) { true } else {
+    charge == sstoreGasCost(false, same, clean, origZero, curZero, newZero, restoring) &&
+    delta == sstoreGasRefund(false, same, clean, origZero, curZero, newZero, restoring)
+  }
+}
+  proof by lean:
+    intro same clean origZero curZero newZero restoring
+    cases same <;> cases clean <;> cases origZero <;> cases curZero <;> cases newZero <;> cases restoring <;> decide
+
+law jit_const_keccak_disjoint_words(a: U64, b: U64, i: U64, j: U64):
+  if (a > MAX_MEM || b > MAX_MEM || i >= 32u64 || j >= 32u64 || jitWordOverlap(a, b)) { true } else {
+    a +% i != b +% j
+  }
+  proof by bv
+
+law jit_const_keccak_covered(off: U64, n: U64, msize: U64):
+  if (off > MAX_MEM || (n != 32u64 && n != 64u64) || msize < off +% n) { true } else {
+    (n >> 5u64) *% 6u64 == words(n) *% 6u64 && msize -% off >= n
+  }
+  proof by bv

@@ -34,17 +34,3 @@ uint64_t clever_jit_image_build(CleverJitProgram *p, const uint8_t *table, uint3
 void clever_jit_image_free(CleverJitProgram *p) {
     if (p->image) munmap(p->image, p->image_size);
 }
-
-void clever_jit_run(const CleverJitProgram *p, CleverJitFrame *frame) {
-    if (frame->pc >= p->len) return;
-    uint32_t offset = p->entries[frame->pc];
-    if (!offset) return;
-    frame->jumps = p->jumps;
-    frame->image = p->image;
-    typedef void (*NativeEntry)(CleverJitFrame *, const void *);
-    NativeEntry entry = (NativeEntry)(void *)p->image;
-#if defined(__arm64e__)
-    entry = __builtin_ptrauth_sign_unauthenticated(entry, 0, 0);
-#endif
-    entry(frame, p->image + offset);
-}

@@ -359,8 +359,11 @@ fun enterEffects(at: &mut Slice<U64>, ct: &Slice<U64>, cx: &mut Array<U64, 8>, k
   if (kind == FK_CREATE || kind == FK_CREATE2) {
     if (!aCreate(at, self, jr) || !aSetFlag(at, self, A_CREATED, jr) || !aSetNonce(at, self, 1u64, jr)) { return false }
   }
-  if (!aSetFlag(at, self, A_TOUCHED, jr)) { return false }
-  if (aNonce(at, self) == 0u64 && codeLen(ct, aCode(at, self)) == 0u64) { cx[CX_CLEANUP] = 1u64 }
+  // Only a zero-nonce, no-code account can become empty by losing its balance.
+  if (aNonce(at, self) == 0u64 && codeLen(ct, aCode(at, self)) == 0u64) {
+    if (!aSetFlag(at, self, A_TOUCHED, jr)) { return false }
+    cx[CX_CLEANUP] = 1u64
+  }
   if (kind == FK_DELEGATE || kind == FK_STATIC) { return true }
   transfer(at, callerB, self, value, jr)
 }
@@ -893,6 +896,21 @@ fun runMessage(cx: &mut Array<U64, 8>, env: &mut Slice<U64>, bh: &Slice<U64>, at
   ST_HOST_WS
 }
 
+// Start a top-level call. Native builds can finish before allocating the frame
+// record; a side exit publishes the same loop state that runMessage resumes.
+fun runTopCall(cx: &mut Array<U64, 8>, env: &mut Slice<U64>, bh: &Slice<U64>, at: &mut Slice<U64>,
+               st: &mut Slice<U64>, tt: &mut Slice<U64>, ct: &mut Slice<U64>, ca: &mut Slice<U8>,
+               ja: &mut Slice<U64>, jr: &mut Slice<U64>, fs: &mut Slice<U64>, ss: &mut Slice<U64>,
+               stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, inb: &mut Slice<U8>, rd: &mut Slice<U8>,
+               logs: &mut Slice<U64>, ldata: &mut Slice<U8>, kc: &mut Slice<U64>, res: &mut Slice<U64>,
+               codeId: U64, self: U64, addr: U256, caller: U256, value: U256,
+               inputLen: U64, mark: U64, gas: U64): U64 {
+  initFrame(fs, 0u64, FK_CALL, codeId, self, addr, caller, value, false, 0u64, 0u64, inputLen,
+            0u64, 0u64, 0u64, mark, res, gas)
+  cx[CX_FRAMES] = 1u64
+  runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, kc, res)
+}
+
 // ---- transactions ----
 //
 // tx words: 0 type (0 legacy, 1 access list, 2 EIP-1559, 3 blob, 4 set-code), 1 gas limit,
@@ -917,10 +935,18 @@ const TX_HOST: U64 = 64u64           // a host status (out[1]); the state is uns
 
 const ST_COLLISION: U64 = 23u64
 
-inline fun u256mul(a: U64, b: U256): U256 = mul256(u256(a), b)
+inline fun u256mul(a: U64, b: U256): U256 {
+  if (fits64(b)) {
+    val p = mulWide(a, b.w0)
+    return U256(lo64(p), hi64(p), 0u64, 0u64)
+  }
+  mul256(u256(a), b)
+}
 
 // a * b and whether it overflows 256 bits
 fun mulOv(a: U64, b: U256): (U256, Bool) {
+  if (a == 0u64) { return (z256(), false) }
+  if (fits64(b)) { return (u256mul(a, b), false) }
   var o: Array<U64, 8> = [0u64; 8]
   mulFull(u256(a), b, o)
   (U256(o[0], o[1], o[2], o[3]), (o[4] | o[5] | o[6] | o[7]) != 0u64)
@@ -1050,8 +1076,8 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   val value = tWord(tx, 0u64, 12u64)
   val maxFee = tWord(tx, 0u64, 16u64)
   val prio = if (ttype >= 2u64) { tWord(tx, 0u64, 20u64) } else { maxFee }
-  val maxBlobFee = tWord(tx, 0u64, 24u64)
   val nblobs = tx[28]
+  val maxBlobFee = if (nblobs != 0u64) { tWord(tx, 0u64, 24u64) } else { z256() }
   val nal = tx[29]
   val baseFee = envWord(env, ENV_BASEFEE)
   val coinbase = toAddr(envWord(env, ENV_COINBASE))
@@ -1064,11 +1090,12 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   }
   if (!alOk) { out[0] = TX_HOST; out[1] = ST_HOST_INPUT; return TX_HOST }
   if (gasLimit < ig || (fork >= FORK_PRAGUE && gasLimit < floor)) { out[0] = TX_INTRINSIC; return TX_INTRINSIC }
-  if (gasLimit > envWord(env, ENV_GASLIMIT).w0 && fits64(envWord(env, ENV_GASLIMIT))) { out[0] = TX_BLOCK_GAS; return TX_BLOCK_GAS }
+  val blockGasLimit = envWord(env, ENV_GASLIMIT)
+  if (gasLimit > blockGasLimit.w0 && fits64(blockGasLimit)) { out[0] = TX_BLOCK_GAS; return TX_BLOCK_GAS }
   if (isCreate && cdata.len > 2u64 * MAX_CODE_SIZE) { out[0] = TX_INITCODE; return TX_INITCODE }
   if (ttype >= 2u64 && (lt256(maxFee, baseFee) || lt256(maxFee, prio))) { out[0] = TX_FEE; return TX_FEE }
   if (ttype < 2u64 && lt256(maxFee, baseFee)) { out[0] = TX_FEE; return TX_FEE }
-  val blobFeePer = envWord(env, ENV_BLOBBASEFEE)
+  val blobFeePer = if (nblobs != 0u64) { envWord(env, ENV_BLOBBASEFEE) } else { z256() }
   if (ttype == 3u64) {
     val maxBlobs = if (fork >= FORK_PRAGUE) { 9u64 } else { 6u64 }
     if (isCreate || nblobs == 0u64 || nblobs > maxBlobs || lt256(maxBlobFee, blobFeePer)) { out[0] = TX_BLOB; return TX_BLOB }
@@ -1091,17 +1118,25 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   val blobGas = nblobs *% 131072u64
   // gas limit * max fee + value + blob gas * max blob fee, which must not overflow
   val (c1, o1) = mulOv(gasLimit, maxFee)
-  val (c2, o2) = mulOv(blobGas, maxBlobFee)
-  val (c3, o3) = addOv(c1, value)
-  val (maxCost, o4) = addOv(c3, c2)
-  if (o1 || o2 || o3 || o4 || lt256(aBalance(at, sb), maxCost)) { out[0] = TX_FUNDS; return TX_FUNDS }
+  val (gasAndValue, o2) = addOv(c1, value)
+  if (o1 || o2) { out[0] = TX_FUNDS; return TX_FUNDS }
+  var maxCost = gasAndValue
+  if (blobGas != 0u64) {
+    val (blobCost, o3) = mulOv(blobGas, maxBlobFee)
+    val (cost, o4) = addOv(gasAndValue, blobCost)
+    if (o3 || o4) { out[0] = TX_FUNDS; return TX_FUNDS }
+    maxCost = cost
+  }
+  val senderBalance = aBalance(at, sb)
+  if (lt256(senderBalance, maxCost)) { out[0] = TX_FUNDS; return TX_FUNDS }
   // ---- buy gas ----
   val effPrice = if (ttype >= 2u64) {
     val bp = add256(baseFee, prio)
     if (lt256(maxFee, bp)) { maxFee } else { bp }
   } else { maxFee }
-  val fee = add256(u256mul(gasLimit, effPrice), u256mul(blobGas, blobFeePer))
-  if (!aSetNonce(at, sb, nonce +% 1u64, jr) || !aSetBalance(at, sb, sub256(aBalance(at, sb), fee), jr)) {
+  val fee = if (blobGas == 0u64) { u256mul(gasLimit, effPrice) }
+            else { add256(u256mul(gasLimit, effPrice), u256mul(blobGas, blobFeePer)) }
+  if (!aSetNonce(at, sb, nonce +% 1u64, jr) || !aSetBalance(at, sb, sub256(senderBalance, fee), jr)) {
     out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST
   }
   // the transaction's environment words
@@ -1179,12 +1214,12 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
         noPre = true
       }
     }
-    initFrame(fs, 0u64, FK_CALL, codeId, tb, to, sender, value, false, 0u64, 0u64, cdata.len, 0u64, 0u64,
-              0u64, jCount(jr), res, gas)
-    cx[CX_FRAMES] = 1u64
+    val mark = jCount(jr)
     if (!enterEffects(at, ct, cx, FK_CALL, sb, tb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
     if (!noPre && isPrecompile(to, cx[CX_NPRE])) {
       // a precompile at the top level
+      initFrame(fs, 0u64, FK_CALL, codeId, tb, to, sender, value, false, 0u64, 0u64, cdata.len, 0u64, 0u64,
+                0u64, mark, res, gas)
       val (pst, pcost, pout) = runPrecompile(to.w0, fork, cdata, cdata.len, gas, rd, ss)
       if (pst == PC_UNSUPPORTED) { out[0] = TX_HOST; out[1] = ST_UNSUPPORTED; return TX_HOST }
       if (pst == PC_FAIL || pcost > gas) {
@@ -1196,7 +1231,8 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
         status = ST_RETURN
       }
     } else {
-      status = runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, kc, res)
+      status = runTopCall(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, kc, res,
+                          codeId, tb, to, sender, value, cdata.len, mark, gas)
     }
   }
   if (status >= ST_HOST_WS) { out[0] = TX_HOST; out[1] = status; return TX_HOST }
@@ -1289,7 +1325,10 @@ fun txEnd(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mu
       } else if (tid == J_ST) {
         if (b <= st.len && st.len - b >= T_ENT) {
           st[b] = st[b] & T_USED
-          for (j in 0u64 until 4u64) { st[b + 10u64 + j] = st[b + 6u64 + j] }
+          val lane = (i - T_HDR) & (T_ENT - 1u64)
+          if (lane >= 6u64 && lane < 10u64 && i < st.len && st.len - i > 4u64) {
+            st[i + 4u64] = st[i]
+          }
         }
       } else {
         if (b <= tt.len && tt.len - b >= T_ENT) {

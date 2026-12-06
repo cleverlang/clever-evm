@@ -117,3 +117,9 @@ fun jitEncodeXar(d: U64, n: U64, m: U64, imm6: U64): U64 =
 
 fun jitEncodeBcax(d: U64, n: U64, m: U64, a: U64): U64 =
   (((0xce200000u64 | ((m & 31u64) << 16u64)) | ((a & 31u64) << 10u64)) | ((n & 31u64) << 5u64)) | (d & 31u64)
+
+// Fixed-offset MSTORE facts describe these half-open intervals.
+inline fun jitWordOverlap(a: U64, b: U64): Bool = a < b +% 32u64 && b < a +% 32u64
+
+const JIT_HOT_INDEX_BITS: U64 = 13u64
+const JIT_HOT_ENTRY_SHIFT: U64 = 6u64
