@@ -1,20 +1,106 @@
 /* Included in the generated interpreter's C translation unit, after its
  * helper declarations. Values use the interpreter's little-endian limbs. */
-static _Thread_local CleverJitHotSlot jit_hot_table[8192];
-static _Thread_local uint64_t jit_frame_epoch = 0;
+/* The hash is maintained by the world code store when a code slot is reused. */
+static inline const uint8_t *jit_code_identity(const uint8_t *ct, uint64_t ct_len, uint64_t id) {
+    if (!id || ct_len < 8 || id > (ct_len - 8) / 8) return NULL;
+    return ct + (id * 8 + 4) * 8;
+}
 
-static inline void jit_hot_put(CleverJitFrame *f, uint64_t acct,
+static inline uint64_t jit_publish(const CleverJitFrame *f, uint8_t *res) {
+    uint64_t status = f->halt - 1;
+    clv_st64(res, status);
+    clv_st64(res + 8, f->gas);
+    clv_st64(res + 16, clv_ld64(f->context + 32));
+    clv_st64(res + 24, clv_ld64(f->context + 40));
+    clv_st64(res + 32, clv_ld64(f->context + 48));
+    clv_st64(res + 40, clv_ld64(f->context + 56));
+    clv_st64(res + 48, clv_ld64(f->context + 64));
+    clv_st64(res + 56, f->pc);
+    clv_st64(res + 64, f->sp);
+    clv_st64(res + 72, f->msize);
+    return status;
+}
+
+enum { JIT_HOT_SLOTS = 8192 };
+static _Thread_local struct {
+    uint64_t epoch;
+    _Alignas(64) CleverJitHotSlot slots[JIT_HOT_SLOTS];
+} jit_hot;
+
+static void jit_start_storage(CleverJitFrame *f) {
+    if (++jit_hot.epoch == 0) {
+        __builtin_memset(jit_hot.slots, 0, sizeof jit_hot.slots);
+        jit_hot.epoch = 1;
+    }
+    f->hot_slots = jit_hot.slots;
+    f->hot_epoch = jit_hot.epoch;
+    uint64_t cap = f->storage_len >= 24 ? clv_ld64(f->storage) : 0;
+    if (cap && !(cap & (cap - 1)) && cap <= ((f->storage_len - 8) >> 4))
+        f->storage_mask = cap - 1;
+    f->journal_cap = f->journal_len > 0 ? (f->journal_len - 1) / 3 : 0;
+}
+
+/* A frame has one storage account. Epoch and full key authenticate the entry;
+ * a cache collision can only discard the local journal shortcut. */
+static inline void jit_hot_put(CleverJitHotSlot *hs, uint64_t epoch,
                                uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
-                               uint8_t *e) {
-    if (!f->hot_slots || !f->hot_epoch) return;
-    CleverJitHotSlot *hs = &f->hot_slots[(acct ^ k0) & 8191u];
-    hs->epoch = f->hot_epoch;
-    hs->acct = acct;
-    hs->entry = e;
+                               uint8_t *entry, bool journaled) {
+    if (!hs) return;
+    hs->epoch = epoch;
+    hs->entry = entry;
+    hs->journaled = journaled;
     hs->key[0] = k0;
     hs->key[1] = k1;
     hs->key[2] = k2;
     hs->key[3] = k3;
+}
+
+/* A top-level call has an empty stack and memory, and borrows its code store's
+ * validated native binding. Admission and compilation are still handled by evmResume. */
+static const CleverJitProgram *jit_top_program(CleverJitFrame *f, uint64_t id,
+        const uint8_t *ct, uint64_t ct_len, const uint8_t *ca, uint64_t ca_len,
+        const uint8_t *ja, uint64_t ja_len) {
+    const uint8_t *hash = jit_code_identity(ct, ct_len, id);
+    if (!hash) return NULL;
+    uint64_t offset = clv_ld64(hash - 32);
+    uint64_t len = clv_ld64(hash - 24);
+    uint64_t jump = clv_ld64(hash - 16);
+    if (!len || len > MAX_CODE || offset > ca_len || ca_len - offset < len + 33 ||
+        jump > ja_len || ja_len - jump < (len >> 6) + 1) return NULL;
+    const CleverJitProgram *p = clever_jit_bound(ca + offset, (unsigned)len, ja + jump * 8, hash);
+    if (!p || !p->entries[0]) return NULL;
+    f->code = ca + offset;
+    f->code_len = len;
+    return p;
+}
+
+static uint64_t jit_top_result(const CleverJitFrame *f, uint8_t *res,
+        uint8_t *rd, uint64_t rd_len, uint8_t *at, uint64_t at_len,
+        uint8_t *tt, uint64_t tt_len, uint64_t mark) {
+    uint64_t off = clv_ld64(f->context + 40);
+    uint64_t len = clv_ld64(f->context + 48);
+    if (off > f->memory_len || len > f->memory_len - off || len > rd_len) return 65; /* ST_HOST_MEM */
+    if (len) __builtin_memcpy(rd, f->memory + off, len);
+    uint64_t status = jit_publish(f, res);
+    if (status == 2) { /* ST_REVERT */
+        jit_jRevert(f->storage, f->storage_len, tt, tt_len, at, at_len,
+                    f->journal, f->journal_len, mark);
+        clv_st64(res + 16, 0); /* R_REFUND */
+        clv_st64(res + 40, 0); /* R_LOGS */
+        clv_st64(res + 48, 0); /* R_LOGBYTES */
+    }
+    clv_st64(res + 88, len); /* R_RDLEN */
+    return status;
+}
+
+static inline void jit_top_continue(const CleverJitFrame *f, uint8_t *fs, uint8_t *res) {
+    clv_st64(fs + 28 * 8, f->pc);    /* FR_PC */
+    clv_st64(fs + 29 * 8, f->sp);    /* FR_SP */
+    clv_st64(fs + 30 * 8, f->gas);   /* FR_GAS */
+    clv_st64(fs + 31 * 8, f->msize); /* FR_MSIZE */
+    clv_st64(res + 16, clv_ld64(f->context + 32));
+    clv_st64(res + 40, clv_ld64(f->context + 56));
+    clv_st64(res + 48, clv_ld64(f->context + 64));
 }
 
 static bool jit_fits64(const uint8_t *value) {
@@ -107,6 +193,8 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
     }
     if (!slot || slot == UINT64_MAX) return UINT64_MAX;
     uint8_t *e = f->storage + (slot << 3);
+    CleverJitHotSlot *hs = f->hot_slots ? &f->hot_slots[k0 & (JIT_HOT_SLOTS - 1)] : NULL;
+    bool journaled = hs && hs->epoch == f->hot_epoch && hs->entry == e && hs->journaled;
     uint64_t flags = clv_ld64(e);
     unsigned cold = !(flags & 2);
     if (!store) {
@@ -119,7 +207,7 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
             jit_journal(f, count, slot, flags | 2);
             clv_st64(f->journal, count + 1);
         }
-        jit_hot_put(f, acct, k0, k1, k2, k3, e);
+        jit_hot_put(hs, f->hot_epoch, k0, k1, k2, k3, e, journaled);
         __builtin_memcpy(result, e + 48, 32);
         return cost;
     }
@@ -131,7 +219,7 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
     bool cEqN = ((c0 ^ n0) | (c1 ^ n1) | (c2 ^ n2) | (c3 ^ n3)) == 0;
     if (cEqN && !cold) {
         if (gas < 100) return UINT64_MAX;
-        jit_hot_put(f, acct, k0, k1, k2, k3, e);
+        jit_hot_put(hs, f->hot_epoch, k0, k1, k2, k3, e, journaled);
         return 100;
     }
     uint64_t cost = cold ? 2100 : 0;
@@ -157,8 +245,7 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
         }
     }
     if (gas < cost) return UINT64_MAX;
-    bool already_dirty = !cold && f->hot_epoch && (clv_ld64(e + 112) == f->hot_epoch);
-    if (!already_dirty) {
+    if (cold || !journaled) {
         unsigned writes = cold + (cEqN ? 0 : 4);
         if (writes) {
             if (!f->journal_len) return UINT64_MAX;
@@ -177,7 +264,7 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
                 clv_st64(rec + 24, 0); clv_st64(rec + 32, slot + 7); clv_st64(rec + 40, c1);
                 clv_st64(rec + 48, 0); clv_st64(rec + 56, slot + 8); clv_st64(rec + 64, c2);
                 clv_st64(rec + 72, 0); clv_st64(rec + 80, slot + 9); clv_st64(rec + 88, c3);
-                if (f->hot_epoch) clv_st64(e + 112, f->hot_epoch);
+                journaled = true;
             }
             clv_st64(f->journal, count + writes);
         }
@@ -189,7 +276,7 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
         clv_st64(e + 72, n3);
     }
     if (refund) clv_st64(f->context + 4 * 8, clv_ld64(f->context + 4 * 8) + (uint64_t)refund);
-    jit_hot_put(f, acct, k0, k1, k2, k3, e);
+    jit_hot_put(hs, f->hot_epoch, k0, k1, k2, k3, e, journaled);
     return cost;
 }
 
@@ -216,7 +303,7 @@ static uint64_t jit_log(CleverJitFrame *f, uint8_t *args, unsigned nt,
     uint64_t nlogs = clv_ld64(f->context + 7 * 8);
     uint64_t lbytes = clv_ld64(f->context + 8 * 8);
     uint64_t lb = nlogs * 24;
-    if (lb > f->logs_len || f->logs_len - lb < 24 ||
+    if (nlogs >= f->log_cap ||
         lbytes > f->ldata_len || f->ldata_len - lbytes < dl) {
         return UINT64_MAX;
     }

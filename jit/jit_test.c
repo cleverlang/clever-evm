@@ -15,13 +15,20 @@ typedef struct {
     uint64_t res[16];
 } Frame;
 
-static uint64_t run(Frame *f, size_t len, uint64_t gas) {
-    uint64_t state[8] = {0}, transient[8] = {0}, journal[8] = {0}, logs[24] = {0};
-    uint8_t ldata[32] = {0};
+static uint64_t run_with_state(Frame *f, size_t len, uint64_t gas, uint64_t *state, size_t state_len,
+                               uint64_t *journal, size_t journal_len, uint64_t *logs, size_t logs_len,
+                               uint8_t *ldata, size_t ldata_len) {
+    uint64_t transient[8] = {0};
     return clever_evm_run(f->cpad, len + 33, f->jd, 32, f->input, sizeof(f->input),
                           f->env, 64, gas, f->stack, f->memory, sizeof(f->memory),
-                          state, 8, transient, 8, logs, 24, ldata, sizeof(ldata), journal, 8,
-                          f->res, 16);
+                          state, state_len, transient, 8, logs, logs_len, ldata, ldata_len,
+                          journal, journal_len, f->res, 16);
+}
+
+static uint64_t run(Frame *f, size_t len, uint64_t gas) {
+    uint64_t state[8] = {0}, journal[8] = {0}, logs[24] = {0};
+    uint8_t ldata[32] = {0};
+    return run_with_state(f, len, gas, state, 8, journal, 8, logs, 24, ldata, sizeof(ldata));
 }
 
 static void load(Frame *f, const uint8_t *code, size_t len) {
@@ -33,6 +40,106 @@ static void outcome(Frame *f, uint64_t pc, uint64_t sp, uint64_t gas, uint64_t m
     assert(f->res[8] == sp);
     assert(f->res[1] == gas);
     assert(f->res[9] == msize);
+}
+
+static void test_const_keccak(Frame *f) {
+    const uint8_t hash[] = {
+        0x60, 1, 0x5f, 0x52,                 /* [0,32) */
+        0x60, 2, 0x60, 32, 0x52,             /* [32,64) */
+        0x60, 64, 0x5f, 0x20, 0x00
+    };
+    uint8_t preimage[64] = {[31] = 1, [63] = 2};
+    uint64_t digest[4];
+    clever_evm_keccak256(preimage, sizeof(preimage), digest, 4);
+    load(f, hash, sizeof(hash));
+    assert(run(f, sizeof(hash), 100) == 0);
+    outcome(f, 13, 1, 30, 64);
+    assert(memcmp(f->stack, digest, sizeof(digest)) == 0);
+    assert(run(f, sizeof(hash), 69) == 16);
+    outcome(f, 12, 2, 0, 64);
+
+    /* An overlapping byte store invalidates the stored-word fact. */
+    uint8_t alias[sizeof(hash) + 5];
+    memcpy(alias, hash, 9);
+    memcpy(alias + 9, (const uint8_t[]){0x60, 9, 0x60, 31, 0x53}, 5);
+    memcpy(alias + 14, hash + 9, sizeof(hash) - 9);
+    preimage[31] = 9;
+    clever_evm_keccak256(preimage, sizeof(preimage), digest, 4);
+    load(f, alias, sizeof(alias));
+    assert(run(f, sizeof(alias), 100) == 0);
+    assert(memcmp(f->stack, digest, sizeof(digest)) == 0);
+}
+
+static void test_log_and_halt(Frame *f) {
+    uint64_t state[8] = {0}, journal[8] = {0}, logs[24];
+    uint8_t ldata[32];
+    for (unsigned topics = 0; topics <= 4; ++topics) {
+        uint8_t code[24] = {0x5f, 0x35, 0x5f, 0x52}; /* MSTORE(0, CALLDATALOAD(0)) */
+        size_t len = 4;
+        for (unsigned i = topics; i > 0; --i) {
+            code[len++] = 0x60;
+            code[len++] = (uint8_t)i;
+        }
+        memcpy(code + len, (const uint8_t[]){0x36, 0x5f, 0xa0 + topics, 0x00}, 4);
+        len += 4;
+        load(f, code, len);
+        memset(f->input, 0xab, sizeof(f->input));
+        memset(logs, 0xff, sizeof(logs));
+        assert(run_with_state(f, len, 4000, state, 8, journal, 8, logs, 24, ldata, sizeof(ldata)) == 0);
+        assert(f->res[5] == 1 && f->res[6] == sizeof(ldata));
+        assert(logs[0] == 0 && logs[1] == topics && logs[2] == 0 && logs[3] == sizeof(ldata));
+        for (unsigned i = 0; i < 4; ++i) {
+            size_t base = 4 + 4 * i;
+            assert(logs[base] == (i < topics ? i + 1 : 0));
+            assert((logs[base + 1] | logs[base + 2] | logs[base + 3]) == 0);
+        }
+        assert(memcmp(ldata, f->input, sizeof(ldata)) == 0);
+        assert(run_with_state(f, len, 4000, state, 8, journal, 8, logs, 23, ldata, sizeof(ldata)) == 64);
+        f->env[57] = 1;
+        assert(run_with_state(f, len, 4000, state, 8, journal, 8, logs, 24, ldata, sizeof(ldata)) == 21);
+        f->env[57] = 0;
+    }
+    /* LOG0 expands two words and includes the zero-filled suffix. */
+    const uint8_t expanding_log[] = {0x60, 33, 0x5f, 0xa0, 0x00};
+    uint8_t large_log[64];
+    load(f, expanding_log, sizeof(expanding_log));
+    memset(f->memory, 0xff, sizeof(f->memory));
+    assert(run_with_state(f, sizeof(expanding_log), 1000, state, 8, journal, 8,
+                          logs, 24, large_log, sizeof(large_log)) == 0);
+    outcome(f, 4, 0, 350, 64);
+    assert(f->res[5] == 1 && f->res[6] == 33 && logs[3] == 33);
+    for (size_t i = 0; i < 33; ++i) assert(large_log[i] == 0);
+    assert(run_with_state(f, sizeof(expanding_log), 649, state, 8, journal, 8,
+                          logs, 24, large_log, sizeof(large_log)) == 16);
+    outcome(f, 3, 2, 0, 0);
+
+    const uint8_t empty_revert[] = {0x5f, 0x5f, 0x19, 0xfd};
+    load(f, empty_revert, sizeof(empty_revert));
+    assert(run(f, sizeof(empty_revert), 7) == 2);
+    outcome(f, 3, 0, 0, 0);
+    assert(f->res[3] == 0 && f->res[4] == 0);
+}
+
+static void test_warm_storage(Frame *f) {
+    // Storage account 0, key 0 hashes to the first entry. Original value is 1.
+    uint64_t state[8 + 8 * 16] = {[0] = 8, [1] = 1, [8] = 1, [14] = 1, [18] = 1};
+    uint64_t journal[25] = {0}, logs[24] = {0};
+    uint8_t ldata[32] = {0};
+    const uint8_t code[] = {
+        0x5f, 0x54, 0x50,                    /* cold SLOAD */
+        0x61, 0x12, 0x34, 0x5f, 0x55,        /* clean reset */
+        0x5f, 0x54, 0x50,                    /* warm SLOAD */
+        0x5f, 0x5f, 0x55,                    /* dirty clear */
+        0x60, 1, 0x5f, 0x55,                 /* dirty restore */
+        0x60, 1, 0x5f, 0x55,                 /* no-op */
+        0x00
+    };
+    load(f, code, sizeof(code));
+    assert(run_with_state(f, sizeof(code), 10000, state, sizeof(state) / 8, journal, 25, logs, 24,
+                          ldata, sizeof(ldata)) == 0);
+    assert(f->res[1] == 4573 && f->res[2] == 2800);
+    assert(state[14] == 1 && state[18] == 1);
+    assert(journal[0] == 5); /* cold flag plus the first write's four old limbs */
 }
 
 int main(void) {
@@ -166,6 +273,9 @@ int main(void) {
     outcome(&f, 19, 1, 74, 0);
     assert(f.stack[0] == 3 && f.stack[1] == 4 && f.stack[2] == 1 && f.stack[3] == 0);
 
-    puts("jit_test: resume, gas, stack, memory, division, jump bitmap and code identity ok");
+    test_const_keccak(&f);
+    test_log_and_halt(&f);
+    test_warm_storage(&f);
+    puts("jit_test: resume, gas, stack, storage, logs, Keccak, memory, division, jump bitmap and code identity ok");
     return 0;
 }

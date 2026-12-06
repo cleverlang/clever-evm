@@ -124,6 +124,12 @@ static uint64_t time_ns(void) {
 
 static bool compile(CleverJitProgram *p, const uint8_t *table) {
     uint64_t start = print_stats ? time_ns() : 0;
+    for (unsigned pc = 0; pc < p->len; ++pc) {
+        unsigned op = p->code[pc];
+        if (op == 0x54 || op == 0x55) p->features |= JIT_STORAGE;
+        if (op == 0x09) p->features |= JIT_MULMOD;
+        if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
+    }
     unsigned bitmap_words = (p->len + 63) / 64;
     p->entries = calloc(p->len, sizeof(*p->entries));
     p->jumps = calloc(p->len, sizeof(*p->jumps));
@@ -159,62 +165,44 @@ static uint64_t cache_hash(const uint8_t *code, unsigned len) {
     return hash ^ (hash >> 32);
 }
 
-typedef struct {
-    const uint8_t *code;
-    const uint8_t *jd;
-    uint64_t len;
-    uint64_t hash[4];
-} CodeHint;
-
-static _Thread_local CodeHint thread_hint;
-
-void clever_jit_hint_code(const uint8_t *ct, uint64_t ct_len,
-                          const uint8_t *ca, uint64_t ca_len,
-                          const uint8_t *ja, uint64_t ja_len, uint64_t id) {
-    thread_hint.code = NULL;
-    if (!id || ct_len < 8) return;
-    uint64_t e = 8 + (id - 1) * 8;
-    if (e > ct_len || ct_len - e < 8) return;
-    uint64_t co, cl, jo;
-    memcpy(&co, ct + e * 8, 8);
-    memcpy(&cl, ct + (e + 1) * 8, 8);
-    memcpy(&jo, ct + (e + 2) * 8, 8);
-    uint64_t jl = (cl >> 6) + 1;
-    if (co > ca_len || cl > ca_len - co || ca_len - co - cl < 33 || jo > ja_len || ja_len - jo < jl)
-        return;
-    thread_hint.code = ca + co;
-    thread_hint.jd = ja + jo * 8;
-    thread_hint.len = cl;
-    memcpy(thread_hint.hash, ct + (e + 4) * 8, 32);
-}
-
-static bool matches_hash(const CleverJitProgram *p, unsigned len, const uint64_t h[4]) {
-    return p && p->has_code_hash && p->len == len &&
-           p->code_hash[0] == h[0] && p->code_hash[1] == h[1] &&
-           p->code_hash[2] == h[2] && p->code_hash[3] == h[3];
+static bool matches_binding(const CleverJitProgram *p, const uint8_t *code, unsigned len,
+                           const uint8_t *jd, const uint8_t *hash) {
+    return p && p->bound_code == code && p->bound_jd == jd && p->len == len &&
+           !memcmp(p->code_hash, hash, 32);
 }
 
 static bool matches(const CleverJitProgram *p, const uint8_t *code, unsigned len) {
     return p && p->len == len && p->code && memcmp(p->code, code, len + 33) == 0;
 }
 
+const CleverJitProgram *clever_jit_bound(const uint8_t *code, unsigned len,
+                                        const uint8_t *jd, const uint8_t *code_hash) {
+    Cache *cache = thread_cache;
+    CleverJitProgram *bound = cache ? cache->last : NULL;
+    return matches_binding(bound, code, len, jd, code_hash) ? bound : NULL;
+}
+
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,
                                           const uint8_t *jd, uint64_t jd_len,
-                                          const uint8_t *optable) {
-    CodeHint hint = thread_hint;
-    thread_hint.code = NULL;
+                                          const uint8_t *optable, const uint8_t *code_hash) {
     if (padded_len <= 33 || padded_len > MAX_CODE + 33) return NULL;
     unsigned len = (unsigned)padded_len - 33;
     unsigned words = (len + 63) / 64;
     if (jd_len < words) return NULL;
-    bool trusted = (hint.code == code && hint.jd == jd && hint.len == len);
     Cache *cache = thread_cache;
+    /* A code-store binding is refreshed when codeAdd reuses an arena slot.
+     * Caller-supplied frame bytecode takes the exact comparison path below. */
+    if (cache && code_hash) {
+        CleverJitProgram *bound = cache->last;
+        if (matches_binding(bound, code, len, jd, code_hash))
+            return bound;
+    }
     bool admitted = false;
     if (!cache) {
         unsigned admission = visit_threshold();
         if (!admission) return NULL;
         if (admission == 2) {
-            uint64_t hash = trusted ? (hint.hash[0] ^ hint.hash[1]) : cache_hash(code, len);
+            uint64_t hash = cache_hash(code, len);
             uint64_t candidate = hash | 1;
             if (atomic_exchange_explicit(&probation[hash & (CACHE_SETS - 1)], candidate,
                                          memory_order_relaxed) != candidate)
@@ -232,23 +220,17 @@ const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_
         thread_cache = cache;
     }
     CleverJitProgram *p = cache->last;
-    bool hit = trusted ? matches_hash(p, len, hint.hash) : matches(p, code, len);
+    bool hit = matches(p, code, len);
     if (!hit) {
         uint64_t hash = cache_hash(code, len);
         CleverJitProgram *set = cache->slots[hash & (CACHE_SETS - 1)];
         CleverJitProgram *victim = &set[0];
         p = NULL;
         for (unsigned i = 0; i < CACHE_WAYS; ++i) {
-            if (trusted && matches_hash(&set[i], len, hint.hash)) {
+            if (set[i].hash == hash &&
+                ((code_hash && matches_binding(&set[i], code, len, jd, code_hash)) ||
+                 matches(&set[i], code, len))) {
                 p = &set[i];
-                break;
-            }
-            if (set[i].hash == hash && matches(&set[i], code, len)) {
-                p = &set[i];
-                if (trusted && !p->has_code_hash) {
-                    memcpy(p->code_hash, hint.hash, 32);
-                    p->has_code_hash = 1;
-                }
                 break;
             }
             if (set[i].last_use < victim->last_use) victim = &set[i];
@@ -263,10 +245,6 @@ const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_
             p->len = len;
             p->code = copy;
             p->hits = admitted ? 1 : 0;
-            if (trusted) {
-                memcpy(p->code_hash, hint.hash, 32);
-                p->has_code_hash = 1;
-            }
         }
         cache->last = p;
     }
@@ -280,9 +258,13 @@ const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_
         p->bitmap = NULL;
     }
     if (!p->image) return NULL;
-    /* Direct and indirect branches use canonical destinations from analysis.
-     * codeAdd builds the canonical bitmap alongside codeHash; direct frame ABI
-     * calls (trusted == false) verify the caller-supplied bitmap verbatim. */
-    if (!trusted && memcmp(jd, p->bitmap, words * sizeof(*p->bitmap))) return NULL;
+    if (code_hash && matches_binding(p, code, len, jd, code_hash)) return p;
+    /* Direct and indirect branches use canonical destinations from analysis. */
+    if (memcmp(jd, p->bitmap, words * sizeof(*p->bitmap))) return NULL;
+    if (code_hash) {
+        memcpy(p->code_hash, code_hash, 32);
+        p->bound_code = code;
+        p->bound_jd = jd;
+    }
     return p;
 }

@@ -9,8 +9,8 @@ typedef struct CleverJitProgram CleverJitProgram;
 /* 64-byte direct-mapped hot storage slot cache entry (per-evmResume epoch). */
 typedef struct {
     uint64_t epoch;
-    uint64_t acct;
     uint8_t *entry;
+    uint64_t journaled;
     uint64_t pad;
     uint64_t key[4];
 } CleverJitHotSlot;
@@ -40,7 +40,7 @@ typedef struct {
     uint8_t *context;
     uint8_t *modulus_cache;
     uint8_t *logs;
-    uint64_t logs_len;
+    uint64_t log_cap;
     uint8_t *ldata;
     uint64_t ldata_len;
     uint64_t storage_mask;
@@ -50,15 +50,14 @@ typedef struct {
     uint64_t self_acct;
     uint64_t is_static;
     uintptr_t keccak_fast;
+    uint64_t halt; /* Zero on side exit, EVM terminal status plus one on halt. */
 } CleverJitFrame;
 
-void clever_jit_hint_code(const uint8_t *ct, uint64_t ct_len,
-                          const uint8_t *ca, uint64_t ca_len,
-                          const uint8_t *ja, uint64_t ja_len, uint64_t id);
+const CleverJitProgram *clever_jit_bound(const uint8_t *code, unsigned len,
+                                        const uint8_t *jd, const uint8_t *code_hash);
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,
                                           const uint8_t *jd, uint64_t jd_len,
-                                          const uint8_t *optable);
-void clever_jit_run(const CleverJitProgram *program, CleverJitFrame *frame);
+                                          const uint8_t *optable, const uint8_t *code_hash);
 
 #ifdef CLEVER_JIT_PROFILE
 void clever_jit_profile(unsigned op, uint64_t sp, const uint8_t *stack);

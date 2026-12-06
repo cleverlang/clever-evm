@@ -65,6 +65,9 @@ private const CALL_ARGS: U64 = 224u64
 private const CALL_RESULT: U64 = 416u64
 private const SPILLS: U64 = 448u64
 private const BLOCK_OPS: U64 = 64u64
+private const OP_STOP: U64 = 0u64
+private const OP_RETURN: U64 = 243u64
+private const OP_REVERT: U64 = 253u64
 private const OP_ADD: U64 = 1u64
 private const OP_MUL: U64 = 2u64
 private const OP_SUB: U64 = 3u64
@@ -150,6 +153,15 @@ private const FRAME_JUMPS: U64 = 72u64
 private const FRAME_IMAGE: U64 = 80u64
 private const FRAME_HELPER: U64 = 88u64
 private const FRAME_MEMORY_LEN: U64 = 112u64
+private const FRAME_STORAGE: U64 = 120u64
+private const FRAME_JOURNAL: U64 = 136u64
+private const FRAME_JOURNAL_CAP: U64 = 208u64
+private const FRAME_CONTEXT: U64 = 152u64
+private const FRAME_LOGS: U64 = 168u64
+private const FRAME_LOG_CAP: U64 = 176u64
+private const FRAME_LDATA: U64 = 184u64
+private const FRAME_LDATA_LEN: U64 = 192u64
+private const FRAME_HALT: U64 = 256u64
 private const FRAME_HOT_SLOTS: U64 = 216u64
 private const FRAME_HOT_EPOCH: U64 = 224u64
 private const FRAME_SELF_ACCT: U64 = 232u64
@@ -2335,6 +2347,295 @@ private fun helperDynamic(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, 
   helperDynamicEx(words, state, op, arity, pc, gasCredit, updatesMemory, 0u64)
 }
 
+private fun isHalt(op: U64): Bool = op == OP_STOP || op == OP_RETURN || op == OP_REVERT
+
+// Branch if a nonzero memory operand is outside the interpreter's 32-bit limit.
+private fun guardMemOperand(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64): U64 {
+  if (valueBits(state, id) <= 32u64) { return 0u64 }
+  emitShift(words, state, A_LSRV, T0, valueReg(state, id, 0u64), 32u64)
+  for (i in 1u64 until 4u64) {
+    val r = valueReg(state, id, i)
+    if (r != A_ZR) { emitReg(words, state, A_ORR, T0, T0, r) }
+  }
+  emitWord(words, state, A_CBNZ | T0)
+}
+
+private fun guardMemoryWindow(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, off: U64, len: U64): U64 {
+  if (valueBacking(state, off) == CONSTANT && valueBits(state, off) <= 32u64 &&
+      valueBacking(state, len) == CONSTANT && valueBits(state, len) <= 32u64) {
+    val end = valueLiteral(state, off, 0u64) +% valueLiteral(state, len, 0u64)
+    if (end <= state[CHECKED_MSIZE_S]) { return 0u64 }
+    compareImm(words, state, MSIZE, end)
+    return emitWord(words, state, A_BCOND | A_LO)
+  }
+  emitReg(words, state, A_ADD, T0, valueReg(state, off, 0u64), valueReg(state, len, 0u64))
+  emitReg(words, state, A_SUBS, A_ZR, MSIZE, T0)
+  emitWord(words, state, A_BCOND | A_LO)
+}
+
+private fun inlineHalt(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, pc: U64, gasCredit: U64) {
+  if (op != OP_STOP) {
+    val off = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
+    val len = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
+    setValuePins(state, len, valuePins(state, len) +% 1u64)
+    materialize(words, state, len)
+    val size = valueReg(state, len, 0u64)
+    if (valueBacking(state, len) == CONSTANT && valueBits(state, len) == 0u64) {
+      emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
+      emitPair(words, state, A_STP, A_ZR, A_ZR, ADDR, 40i64, T0)
+    } else {
+      setValuePins(state, off, valuePins(state, off) +% 1u64)
+      materialize(words, state, off)
+      val badLen = guardMemOperand(words, state, len)
+      val zero = if (valueBacking(state, len) != CONSTANT) { emitWord(words, state, A_CBZ | size) } else { 0u64 }
+      val badOff = guardMemOperand(words, state, off)
+      val expand = guardMemoryWindow(words, state, off, len)
+      if (badLen != 0u64 || badOff != 0u64 || expand != 0u64) {
+        val inBounds = emitWord(words, state, A_B)
+        val slow = state[WORDCOUNT_S]
+        if (badLen != 0u64) { patchBranch(words, state, badLen, slow) }
+        if (badOff != 0u64) { patchBranch(words, state, badOff, slow) }
+        if (expand != 0u64) { patchBranch(words, state, expand, slow) }
+        fallback(words, state, pc, gasCredit)
+        patchBranch(words, state, inBounds, state[WORDCOUNT_S])
+      }
+      emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
+      emitPair(words, state, A_STP, valueReg(state, off, 0u64), size, ADDR, 40i64, T0)
+      if (zero != 0u64) {
+        val done = emitWord(words, state, A_B)
+        patchBranch(words, state, zero, state[WORDCOUNT_S])
+        emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
+        emitPair(words, state, A_STP, A_ZR, A_ZR, ADDR, 40i64, T0)
+        patchBranch(words, state, done, state[WORDCOUNT_S])
+      }
+      unpin(state, off)
+    }
+    unpin(state, len)
+    val a = popValue(state)
+    unpin(state, a)
+    val b = popValue(state)
+    unpin(state, b)
+  }
+  flushStack(words, state, state[HEIGHT_S])
+  loadImmediate(words, state, T0, if (op == OP_STOP) { 1u64 } else if (op == OP_RETURN) { 2u64 } else { 3u64 })
+  emitLoadStore(words, state, A_STR, T0, FRAME, FRAME_HALT)
+  exitAt(words, state, pc)
+}
+
+// Copy the LOG payload after all guards, with unrolled loads for short literals.
+private fun copyLogData(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, off: U64, len: U64) {
+  val size = valueReg(state, len, 0u64)
+  if (size == A_ZR) { return }
+  val empty = if (valueBacking(state, len) != CONSTANT) { emitWord(words, state, A_CBZ | size) } else { 0u64 }
+  emitLoadStore(words, state, A_LDR, T0, TARGET, 16u64)
+  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_LDATA)
+  emitReg(words, state, A_ADD, ADDR, ADDR, T0)
+  emitReg(words, state, A_ADD, TARGET, MEMORY, valueReg(state, off, 0u64))
+  val n = valueLiteral(state, len, 0u64)
+  if (valueBacking(state, len) == CONSTANT && valueBits(state, len) <= 8u64 && n <= 128u64) {
+    val pairs = n >> 4u64
+    for (i in 0u64 until pairs) {
+      val disp = (i << 4u64).truncI64()
+      emitPair(words, state, A_LDP, T0, T1, TARGET, disp, T0)
+      emitPair(words, state, A_STP, T0, T1, ADDR, disp, T0)
+    }
+    for (i in 0u64 until (n & 15u64)) {
+      val disp = (pairs << 4u64) +% i
+      emitLoadStore(words, state, A_LDRB, T1, TARGET, disp)
+      emitLoadStore(words, state, A_STRB, T1, ADDR, disp)
+    }
+  } else {
+    emitMove(words, state, T0, size)
+    compareImm(words, state, T0, 8u64)
+    val tail = emitWord(words, state, A_BCOND | A_LO)
+    val wordLoop = state[WORDCOUNT_S]
+    emitLoadStore(words, state, A_LDR, T1, TARGET, 0u64)
+    emitLoadStore(words, state, A_STR, T1, ADDR, 0u64)
+    emitImm(words, state, A_ADD, TARGET, TARGET, 8u64)
+    emitImm(words, state, A_ADD, ADDR, ADDR, 8u64)
+    emitImm(words, state, A_SUB, T0, T0, 8u64)
+    compareImm(words, state, T0, 8u64)
+    val moreWords = emitWord(words, state, A_BCOND | A_HS)
+    patchBranch(words, state, moreWords, wordLoop)
+    patchBranch(words, state, tail, state[WORDCOUNT_S])
+    val done = emitWord(words, state, A_CBZ | T0)
+    val byteLoop = state[WORDCOUNT_S]
+    emitLoadStore(words, state, A_LDRB, T1, TARGET, 0u64)
+    emitLoadStore(words, state, A_STRB, T1, ADDR, 0u64)
+    emitImm(words, state, A_ADD, TARGET, TARGET, 1u64)
+    emitImm(words, state, A_ADD, ADDR, ADDR, 1u64)
+    emitImm(words, state, A_SUB, T0, T0, 1u64)
+    val moreBytes = emitWord(words, state, A_CBNZ | T0)
+    patchBranch(words, state, moreBytes, byteLoop)
+    patchBranch(words, state, done, state[WORDCOUNT_S])
+  }
+  if (empty != 0u64) { patchBranch(words, state, empty, state[WORDCOUNT_S]) }
+}
+
+// Leaves the context, log count and payload cursor in ADDR, T0 and T1.
+private fun checkLogCapacity(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, size: U64): (U64, U64, U64) {
+  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
+  emitPair(words, state, A_LDP, T0, T1, ADDR, 56i64, TARGET)
+  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LOG_CAP)
+  emitReg(words, state, A_SUBS, A_ZR, T0, TARGET)
+  val count = emitWord(words, state, A_BCOND | A_HS)
+  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LDATA_LEN)
+  emitReg(words, state, A_SUBS, TARGET, TARGET, T1)
+  val cursor = emitWord(words, state, A_BCOND | A_LO)
+  var payload = 0u64
+  if (size != A_ZR) {
+    emitReg(words, state, A_SUBS, A_ZR, TARGET, size)
+    payload = emitWord(words, state, A_BCOND | A_LO)
+  }
+  (count, cursor, payload)
+}
+
+// The growth path runs only for nonempty, checked 32-bit offset and length.
+// Before writing memory it proves enough gas for growth and the full LOG payload.
+private fun growLogMemory(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                          offset: U64, size: U64, rejoin: U64) {
+  val (badCount, badCursor, badPayload) = checkLogCapacity(words, state, size)
+  emitReg(words, state, A_ADD, TARGET, offset, size)
+  emitImm(words, state, A_ADD, TARGET, TARGET, 31u64)
+  emitShift(words, state, A_LSRV, TARGET, TARGET, 5u64)
+  emitShift(words, state, A_LSLV, ADDR, TARGET, 5u64)
+  emitLoadStore(words, state, A_LDR, T1, FRAME, FRAME_MEMORY_LEN)
+  emitReg(words, state, A_SUBS, A_ZR, ADDR, T1)
+  val tooLarge = emitWord(words, state, A_BCOND | A_HI)
+  emitReg(words, state, A_MUL, T0, TARGET, TARGET)
+  emitShift(words, state, A_LSRV, T0, T0, 9u64)
+  emitReg(words, state, A_ADD, T0, T0, TARGET)
+  emitShift(words, state, A_LSLV, TARGET, TARGET, 1u64)
+  emitReg(words, state, A_ADD, T0, T0, TARGET)
+  emitShift(words, state, A_LSRV, T1, MSIZE, 5u64)
+  emitReg(words, state, A_MUL, TARGET, T1, T1)
+  emitShift(words, state, A_LSRV, TARGET, TARGET, 9u64)
+  emitReg(words, state, A_SUB, T0, T0, TARGET)
+  emitReg(words, state, A_SUB, T0, T0, T1)
+  emitShift(words, state, A_LSLV, T1, T1, 1u64)
+  emitReg(words, state, A_SUB, T0, T0, T1)
+  emitShift(words, state, A_LSLV, T1, size, 3u64)
+  emitReg(words, state, A_ADD, T1, T1, T0)
+  emitReg(words, state, A_SUBS, A_ZR, GAS, T1)
+  val insufficientGas = emitWord(words, state, A_BCOND | A_LO)
+  emitReg(words, state, A_SUB, GAS, GAS, T0)
+  emitReg(words, state, A_ADD, T0, MEMORY, MSIZE)
+  emitReg(words, state, A_ADD, T1, MEMORY, ADDR)
+  emitMove(words, state, MSIZE, ADDR)
+  val loop = state[WORDCOUNT_S]
+  emitPair(words, state, A_STP, A_ZR, A_ZR, T0, 0i64, TARGET)
+  emitPair(words, state, A_STP, A_ZR, A_ZR, T0, 16i64, TARGET)
+  emitImm(words, state, A_ADD, T0, T0, 32u64)
+  emitReg(words, state, A_SUBS, A_ZR, T0, T1)
+  val again = emitWord(words, state, A_BCOND | A_LO)
+  patchBranch(words, state, again, loop)
+  val back = emitWord(words, state, A_B)
+  patchBranch(words, state, back, rejoin)
+  val fail = state[WORDCOUNT_S]
+  patchBranch(words, state, badCount, fail)
+  patchBranch(words, state, badCursor, fail)
+  if (badPayload != 0u64) { patchBranch(words, state, badPayload, fail) }
+  patchBranch(words, state, tooLarge, fail)
+  patchBranch(words, state, insufficientGas, fail)
+}
+
+private fun inlineLog(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, pc: U64, gasCredit: U64) {
+  val top = state[HEIGHT_S] -% 1u64
+  val off = state[STACK_S + (top & 127u64)]
+  val len = state[STACK_S + ((top -% 1u64) & 127u64)]
+  val topics = op -% OP_LOG0
+  setValuePins(state, len, valuePins(state, len) +% 1u64)
+  setValuePins(state, off, valuePins(state, off) +% 1u64)
+  materialize(words, state, len)
+  val size = valueReg(state, len, 0u64)
+  val empty = valueBacking(state, len) == CONSTANT && valueBits(state, len) == 0u64
+  if (!empty) { materialize(words, state, off) }
+  var misses: Array<U64, 7> = [0u64; 7]
+  var expansion = 0u64
+  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_IS_STATIC)
+  misses[0] = emitWord(words, state, A_CBNZ | T0)
+  if (!empty) {
+    misses[1] = guardMemOperand(words, state, len)
+    val skip = if (valueBacking(state, len) != CONSTANT) { emitWord(words, state, A_CBZ | size) } else { 0u64 }
+    misses[2] = guardMemOperand(words, state, off)
+    expansion = guardMemoryWindow(words, state, off, len)
+    if (skip != 0u64) { patchBranch(words, state, skip, state[WORDCOUNT_S]) }
+  }
+  val rejoin = state[WORDCOUNT_S]
+  val (badCount, badCursor, badPayload) = checkLogCapacity(words, state, size)
+  misses[3] = badCount
+  misses[4] = badCursor
+  misses[5] = badPayload
+  if (!empty) {
+    emitShift(words, state, A_LSLV, TARGET, size, 3u64)
+    emitReg(words, state, A_SUBS, A_ZR, GAS, TARGET)
+    misses[6] = emitWord(words, state, A_BCOND | A_LO)
+    emitReg(words, state, A_SUB, GAS, GAS, TARGET)
+  }
+  emitImm(words, state, A_ADD, TARGET, T0, 1u64)
+  emitLoadStore(words, state, A_STR, TARGET, ADDR, 56u64)
+  if (!empty) {
+    emitReg(words, state, A_ADD, TARGET, T1, size)
+    emitLoadStore(words, state, A_STR, TARGET, ADDR, 64u64)
+  }
+  emitShift(words, state, A_LSLV, ADDR, T0, 1u64)
+  emitReg(words, state, A_ADD, ADDR, ADDR, T0)
+  emitShift(words, state, A_LSLV, ADDR, ADDR, 6u64)
+  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LOGS)
+  emitReg(words, state, A_ADD, TARGET, TARGET, ADDR)
+  emitPair(words, state, A_STP, T1, size, TARGET, 16i64, T0)
+  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_SELF_ACCT)
+  loadImmediate(words, state, T1, topics)
+  emitPair(words, state, A_STP, T0, T1, TARGET, 0i64, ADDR)
+  for (i in 0u64 until 4u64) {
+    val pos = ((i +% 1u64) << 5u64).truncI64()
+    if (i < topics) {
+      val id = state[STACK_S + ((top -% 2u64 -% i) & 127u64)]
+      writePair(words, state, id, 0u64, TARGET, pos, false)
+      writePair(words, state, id, 2u64, TARGET, pos +% 16i64, false)
+    } else {
+      emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, pos, ADDR)
+      emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, pos +% 16i64, ADDR)
+    }
+  }
+  if (!empty) { copyLogData(words, state, off, len) }
+  val fast = emitWord(words, state, A_B)
+  if (expansion != 0u64) {
+    patchBranch(words, state, expansion, state[WORDCOUNT_S])
+    growLogMemory(words, state, valueReg(state, off, 0u64), size, rejoin)
+  }
+  val slow = state[WORDCOUNT_S]
+  for (i in 0u64 until 7u64) {
+    if (misses[i] != 0u64) { patchBranch(words, state, misses[i], slow) }
+  }
+  helperDynamic(words, state, op, topics +% 2u64, pc, gasCredit, true)
+  patchBranch(words, state, fast, state[WORDCOUNT_S])
+  unpin(state, off)
+  unpin(state, len)
+  for (i in 0u64 until topics +% 2u64) {
+    val id = popValue(state)
+    unpin(state, id)
+  }
+}
+
+// Results: the cache slot in ADDR and a branch taken on an epoch/key miss.
+private fun hotStorageProbe(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, key: U64): U64 {
+  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_HOT_SLOTS)
+  emitBitfield(words, state, false, T1, valueReg(state, key, 0u64),
+               64u64 -% JIT_HOT_ENTRY_SHIFT, JIT_HOT_INDEX_BITS -% 1u64)
+  emitReg(words, state, A_ADD, ADDR, ADDR, T1)
+  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_HOT_EPOCH)
+  emitLoadStore(words, state, A_LDR, T1, ADDR, 0u64)
+  emitReg(words, state, A_SUBS, A_ZR, T0, T1)
+  for (pair in 0u64 until 2u64) {
+    val limb = pair << 1u64
+    emitPair(words, state, A_LDP, T0, T1, ADDR, (32u64 +% (limb << 3u64)).truncI64(), TARGET)
+    emitWord(words, state, jitEncodeCcmpEq(T0, valueReg(state, key, limb)))
+    emitWord(words, state, jitEncodeCcmpEq(T1, valueReg(state, key, limb +% 1u64)))
+  }
+  emitWord(words, state, A_BCOND | A_NE)
+}
+
 private fun inlineSload(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
                         stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
                         stubCount: &mut U64, stubPoolUsed: &mut U64,
@@ -2347,54 +2648,23 @@ private fun inlineSload(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   val keyId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
   setValuePins(state, keyId, (valuePins(state, keyId) +% 1u64))
   val k: U64 = materialize(words, state, keyId)
-  val k0: U64 = valueReg(state, k, 0u64)
-  val k1: U64 = valueReg(state, k, 1u64)
-  val k2: U64 = valueReg(state, k, 2u64)
-  val k3: U64 = valueReg(state, k, 3u64)
   val outputValue: U64 = newValue(state, DIRTY, 256u64)
   val out: U64 = materialize(words, state, outputValue)
   val o0: U64 = valueReg(state, out, 0u64)
   val o1: U64 = valueReg(state, out, 1u64)
   val o2: U64 = valueReg(state, out, 2u64)
   val o3: U64 = valueReg(state, out, 3u64)
-  // Direct-mapped 8192-entry per-frame warm storage slot probe
-  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_HOT_SLOTS)
-  val miss1: U64 = emitWord(words, state, (A_CBZ | ADDR))
-  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_SELF_ACCT)
-  if ((k0 == A_ZR)) {
-    emitMove(words, state, T1, T0)
-  } else {
-    emitReg(words, state, A_EOR, T1, T0, k0)
-  }
-  emitBitfield(words, state, false, T1, T1, 0u64, 12u64)
-  emitShift(words, state, A_LSLV, T1, T1, 6u64)
-  emitReg(words, state, A_ADD, ADDR, ADDR, T1)
-  emitPair(words, state, A_LDP, T1, TARGET, ADDR, 0i64, T0)
-  emitReg(words, state, A_EOR, TARGET, TARGET, T0)
-  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_HOT_EPOCH)
-  emitReg(words, state, A_EOR, T1, T1, T0)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  emitPair(words, state, A_LDP, T0, T1, ADDR, 32i64, T0)
-  emitReg(words, state, A_EOR, T0, T0, k0)
-  emitReg(words, state, A_EOR, T1, T1, k1)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  emitPair(words, state, A_LDP, T0, T1, ADDR, 48i64, T0)
-  emitReg(words, state, A_EOR, T0, T0, k2)
-  emitReg(words, state, A_EOR, T1, T1, k3)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  val miss: U64 = emitWord(words, state, (A_CBNZ | TARGET))
+  val miss = hotStorageProbe(words, state, k)
   compareImm(words, state, GAS, 100u64)
   val miss2: U64 = emitWord(words, state, (A_BCOND | A_LO))
   emitImm(words, state, A_SUB, GAS, GAS, 100u64)
-  emitLoadStore(words, state, A_LDR, ADDR, ADDR, 16u64)
+  emitLoadStore(words, state, A_LDR, ADDR, ADDR, 8u64)
   emitPair(words, state, A_LDP, o0, o1, ADDR, 48i64, T0)
   emitPair(words, state, A_LDP, o2, o3, ADDR, 64i64, T0)
   val rejoinWord: U64 = state[WORDCOUNT_S]
   val packedTarget: U64 = ((((pc | ((o0 & 31u64) << 24u64)) | ((o1 & 31u64) << 29u64)) | ((o2 & 31u64) << 34u64)) | ((o3 & 31u64) << 39u64))
   val packedGas: U64 = (remaining | (rejoinWord << 32u64))
-  stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, miss, STUB_KIND_SLOAD, packedTarget, packedGas, state[HEIGHT_S], miss1, miss2)
+  stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, miss, STUB_KIND_SLOAD, packedTarget, packedGas, state[HEIGHT_S], 0u64, miss2)
   stubCount = stubCount +% 1u64
   val tmpPop = popValue(state)
   unpin(state, tmpPop)
@@ -2403,95 +2673,258 @@ private fun inlineSload(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   unpin(state, outputValue)
 }
 
+// Compare two 256-bit values in a storage entry, or a value in the entry with the stack.
+private fun compareStorageWord(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                               left: U64, right: U64, value: U64) {
+  for (i in 0u64 until 4u64) {
+    val displacement = i << 3u64
+    emitLoadStore(words, state, A_LDR, T0, ADDR, left +% displacement)
+    var rhs = A_ZR
+    if (right != 0u64) {
+      emitLoadStore(words, state, A_LDR, T1, ADDR, right +% displacement)
+      rhs = T1
+    } else if (value < 128u64) {
+      rhs = valueReg(state, value, i)
+    }
+    if (i == 0u64) {
+      emitReg(words, state, A_SUBS, A_ZR, T0, rhs)
+    } else {
+      emitWord(words, state, jitEncodeCcmpEq(T0, rhs))
+    }
+  }
+}
+
+// The low limbs suffice to recognize a dirty write with no refund change.
+// Return the successful branch, or fall through to the complete warm rules.
+private fun storeDirtyNonzero(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, value: U64): U64 {
+  val low = valueReg(state, value, 0u64)
+  if (low == A_ZR) { return 0u64 }
+  emitLoadStore(words, state, A_LDR, TARGET, ADDR, 16u64)
+  val unjournaled = emitWord(words, state, A_CBZ | TARGET)
+  emitLoadStore(words, state, A_LDR, ADDR, ADDR, 8u64)
+  emitLoadStore(words, state, A_LDR, T0, ADDR, 48u64)
+  emitLoadStore(words, state, A_LDR, T1, ADDR, 80u64)
+  val curZero = emitWord(words, state, A_CBZ | T0)
+  val newZero = emitWord(words, state, A_CBZ | low)
+  emitReg(words, state, A_SUBS, A_ZR, T0, T1)
+  val clean = emitWord(words, state, A_BCOND | A_EQ)
+  emitReg(words, state, A_SUBS, A_ZR, low, T1)
+  val restore = emitWord(words, state, A_BCOND | A_EQ)
+  emitImm(words, state, A_SUB, GAS, GAS, 100u64)
+  emitPair(words, state, A_STP, low, valueReg(state, value, 1u64), ADDR, 48i64, T0)
+  emitPair(words, state, A_STP, valueReg(state, value, 2u64), valueReg(state, value, 3u64), ADDR, 64i64, T0)
+  val success = emitWord(words, state, A_B)
+  val slow = state[WORDCOUNT_S]
+  patchBranch(words, state, curZero, slow)
+  patchBranch(words, state, newZero, slow)
+  patchBranch(words, state, clean, slow)
+  patchBranch(words, state, restore, slow)
+  emitLoadStore(words, state, A_LDR, ADDR, A_SP, CALL_RESULT +% 16u64)
+  patchBranch(words, state, unjournaled, state[WORDCOUNT_S])
+  success
+}
+
 private fun inlineSstore(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
                          stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
                          stubCount: &mut U64, stubPoolUsed: &mut U64,
                          pc: U64, remaining: U64) {
-  val canOutOfLine: Bool = (((stubCount < MAX_STUBS) && ((stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S])) <= STUB_POOL_CAP)) && (pc < 0xffffffu64) && (remaining < 0xffffffffu64))
+  val canOutOfLine = stubCount < MAX_STUBS && stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S]) <= STUB_POOL_CAP &&
+                    pc < 0xffffffu64 && remaining < 0xffffffffu64
   if (!canOutOfLine) {
     helperOp(words, state, OP_SSTORE, pc, remaining)
     return
   }
-  val keyId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
-  val valId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
-  setValuePins(state, keyId, (valuePins(state, keyId) +% 1u64))
-  setValuePins(state, valId, (valuePins(state, valId) +% 1u64))
-  val k: U64 = materialize(words, state, keyId)
-  val v: U64 = materialize(words, state, valId)
-  val k0: U64 = valueReg(state, k, 0u64)
-  val k1: U64 = valueReg(state, k, 1u64)
-  val k2: U64 = valueReg(state, k, 2u64)
-  val k3: U64 = valueReg(state, k, 3u64)
-  val v0: U64 = valueReg(state, v, 0u64)
-  val v1: U64 = valueReg(state, v, 1u64)
-  val v2: U64 = valueReg(state, v, 2u64)
-  val v3: U64 = valueReg(state, v, 3u64)
-  // Fast inline warm dirty SSTORE (already journaled in this frame, 100 gas, 0 refund delta)
-  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_HOT_SLOTS)
-  val miss1: U64 = emitWord(words, state, (A_CBZ | ADDR))
-  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_SELF_ACCT)
-  if ((k0 == A_ZR)) {
-    emitMove(words, state, T1, T0)
-  } else {
-    emitReg(words, state, A_EOR, T1, T0, k0)
-  }
-  emitBitfield(words, state, false, T1, T1, 0u64, 12u64)
-  emitShift(words, state, A_LSLV, T1, T1, 6u64)
-  emitReg(words, state, A_ADD, ADDR, ADDR, T1)
-  emitPair(words, state, A_LDP, T1, TARGET, ADDR, 0i64, T0)
-  emitReg(words, state, A_EOR, TARGET, TARGET, T0)
-  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_HOT_EPOCH)
-  emitReg(words, state, A_EOR, T1, T1, T0)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  emitLoadStore(words, state, A_LDR, T1, FRAME, FRAME_IS_STATIC)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  emitPair(words, state, A_LDP, T0, T1, ADDR, 32i64, T0)
-  emitReg(words, state, A_EOR, T0, T0, k0)
-  emitReg(words, state, A_EOR, T1, T1, k1)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  emitPair(words, state, A_LDP, T0, T1, ADDR, 48i64, T0)
-  emitReg(words, state, A_EOR, T0, T0, k2)
-  emitReg(words, state, A_EOR, T1, T1, k3)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  val miss2: U64 = emitWord(words, state, (A_CBNZ | TARGET))
-  emitLoadStore(words, state, A_LDR, ADDR, ADDR, 16u64)
-  emitLoadStore(words, state, A_LDR, T0, ADDR, 112u64)
-  emitLoadStore(words, state, A_LDR, T1, FRAME, FRAME_HOT_EPOCH)
-  emitReg(words, state, A_EOR, TARGET, T0, T1)
-  // Require c0 != 0, v0 != 0, c0 != o0, v0 != o0, and GAS > 2300 (guarantees cost=100, refund=0)
-  emitLoadStore(words, state, A_LDR, T0, ADDR, 48u64)
-  emitReg(words, state, A_SUBS, A_ZR, T0, A_ZR)
-  emitCsel(words, state, T1, ADDR, A_ZR, A_EQ)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T1)
-  emitLoadStore(words, state, A_LDR, T1, ADDR, 80u64)
-  emitReg(words, state, A_SUBS, A_ZR, T0, T1)
-  emitCsel(words, state, T0, ADDR, A_ZR, A_EQ)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  emitReg(words, state, A_SUBS, A_ZR, v0, T1)
-  emitCsel(words, state, T0, ADDR, A_ZR, A_EQ)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  emitReg(words, state, A_SUBS, A_ZR, v0, A_ZR)
-  emitCsel(words, state, T0, ADDR, A_ZR, A_EQ)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
+  val key = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
+  val value = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
+  setValuePins(state, key, valuePins(state, key) +% 1u64)
+  setValuePins(state, value, valuePins(state, value) +% 1u64)
+  materialize(words, state, key)
+  materialize(words, state, value)
+  val slot = CALL_RESULT +% 16u64
+  val dynamicCost = CALL_RESULT
+  val miss = hotStorageProbe(words, state, key)
+  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_IS_STATIC)
+  val isStatic = emitWord(words, state, A_CBNZ | T0)
   compareImm(words, state, GAS, 2300u64)
-  emitCsel(words, state, T0, A_ZR, ADDR, A_HI)
-  emitReg(words, state, A_ORR, TARGET, TARGET, T0)
-  val miss: U64 = emitWord(words, state, (A_CBNZ | TARGET))
+  val sentry = emitWord(words, state, A_BCOND | A_LS)
+  emitLoadStore(words, state, A_STR, ADDR, A_SP, slot)
+  val fastDirty = storeDirtyNonzero(words, state, value)
+  emitLoadStore(words, state, A_LDR, ADDR, ADDR, 8u64)
+
+  compareStorageWord(words, state, 48u64, 0u64, value)
+  val noop = emitWord(words, state, A_BCOND | A_EQ)
+  compareStorageWord(words, state, 80u64, 48u64, 128u64)
+  val dirty = emitWord(words, state, A_BCOND | A_NE)
+  compareStorageWord(words, state, 80u64, 0u64, 128u64)
+  val cleanNonzero = emitWord(words, state, A_BCOND | A_NE)
+  loadImmediate(words, state, T0, 20000u64)
+  emitMove(words, state, TARGET, A_ZR)
+  val cleanSet = emitWord(words, state, A_B)
+  patchBranch(words, state, cleanNonzero, state[WORDCOUNT_S])
+  val newNonzero = nonzero(words, state, value, T0)
+  emitReg(words, state, A_SUBS, A_ZR, newNonzero, A_ZR)
+  loadImmediate(words, state, T1, 4800u64)
+  emitCsel(words, state, TARGET, T1, A_ZR, A_EQ)
+  loadImmediate(words, state, T0, 2900u64)
+  val cleanReset = emitWord(words, state, A_B)
+
+  // Dirty slots cost 100. Clear/unclear and restoration refunds compose.
+  patchBranch(words, state, dirty, state[WORDCOUNT_S])
+  compareStorageWord(words, state, 80u64, 0u64, 128u64)
+  val origNonzero = emitWord(words, state, A_BCOND | A_NE)
+  compareStorageWord(words, state, 80u64, 0u64, value)
+  loadImmediate(words, state, T1, 19900u64)
+  emitCsel(words, state, TARGET, T1, A_ZR, A_EQ)
+  val zeroOrig = emitWord(words, state, A_B)
+  patchBranch(words, state, origNonzero, state[WORDCOUNT_S])
+  compareStorageWord(words, state, 48u64, 0u64, 128u64)
+  loadImmediate(words, state, T1, 0u64 -% 4800u64)
+  emitCsel(words, state, TARGET, T1, A_ZR, A_EQ)
+  val dirtyNewNonzero = nonzero(words, state, value, T0)
+  emitReg(words, state, A_SUBS, A_ZR, dirtyNewNonzero, A_ZR)
+  loadImmediate(words, state, T1, 4800u64)
+  emitCsel(words, state, T1, T1, A_ZR, A_EQ)
+  emitReg(words, state, A_ADD, TARGET, TARGET, T1)
+  compareStorageWord(words, state, 80u64, 0u64, value)
+  loadImmediate(words, state, T1, 2800u64)
+  emitCsel(words, state, T1, T1, A_ZR, A_EQ)
+  emitReg(words, state, A_ADD, TARGET, TARGET, T1)
+  patchBranch(words, state, zeroOrig, state[WORDCOUNT_S])
+  loadImmediate(words, state, T0, 100u64)
+
+  patchBranch(words, state, cleanSet, state[WORDCOUNT_S])
+  patchBranch(words, state, cleanReset, state[WORDCOUNT_S])
+  emitReg(words, state, A_SUBS, A_ZR, GAS, T0)
+  val outOfGas = emitWord(words, state, A_BCOND | A_LO)
+  emitPair(words, state, A_STP, T0, TARGET, A_SP, dynamicCost.truncI64(), ADDR)
+  emitLoadStore(words, state, A_LDR, T0, A_SP, slot)
+  emitLoadStore(words, state, A_LDR, T1, T0, 16u64)
+  val alreadyJournaled = emitWord(words, state, A_CBNZ | T1)
+
+  // Four journal triples record the old value once, before publishing the new value.
+  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_JOURNAL_CAP)
+  compareImm(words, state, TARGET, 4u64)
+  val smallJournal = emitWord(words, state, A_BCOND | A_LO)
+  emitImm(words, state, A_SUB, TARGET, TARGET, 4u64)
+  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_JOURNAL)
+  emitLoadStore(words, state, A_LDR, T1, T0, 0u64)
+  emitReg(words, state, A_SUBS, A_ZR, T1, TARGET)
+  val fullJournal = emitWord(words, state, A_BCOND | A_HI)
+  emitImm(words, state, A_ADD, TARGET, T1, 4u64)
+  emitLoadStore(words, state, A_STR, TARGET, T0, 0u64)
+  emitShift(words, state, A_LSLV, TARGET, T1, 1u64)
+  emitReg(words, state, A_ADD, TARGET, TARGET, T1)
+  emitShift(words, state, A_LSLV, TARGET, TARGET, 3u64)
+  emitReg(words, state, A_ADD, TARGET, T0, TARGET)
+  emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_STORAGE)
+  emitReg(words, state, A_SUB, T0, ADDR, T0)
+  emitShift(words, state, A_LSRV, T0, T0, 3u64)
+  emitImm(words, state, A_ADD, T0, T0, 6u64)
+  for (i in 0u64 until 4u64) {
+    val at = 8u64 +% i *% 24u64
+    emitPair(words, state, A_STP, A_ZR, T0, TARGET, at.truncI64(), T1)
+    emitLoadStore(words, state, A_LDR, T1, ADDR, 48u64 +% (i << 3u64))
+    emitLoadStore(words, state, A_STR, T1, TARGET, at +% 16u64)
+    if (i < 3u64) { emitImm(words, state, A_ADD, T0, T0, 1u64) }
+  }
+  emitLoadStore(words, state, A_LDR, T0, A_SP, slot)
+  loadImmediate(words, state, T1, 1u64)
+  emitLoadStore(words, state, A_STR, T1, T0, 16u64)
+
+  patchBranch(words, state, alreadyJournaled, state[WORDCOUNT_S])
+  emitPair(words, state, A_STP, valueReg(state, value, 0u64), valueReg(state, value, 1u64), ADDR, 48i64, T0)
+  emitPair(words, state, A_STP, valueReg(state, value, 2u64), valueReg(state, value, 3u64), ADDR, 64i64, T0)
+  emitPair(words, state, A_LDP, T0, T1, A_SP, dynamicCost.truncI64(), ADDR)
+  emitReg(words, state, A_SUB, GAS, GAS, T0)
+  val noRefund = emitWord(words, state, A_CBZ | T1)
+  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
+  emitLoadStore(words, state, A_LDR, T0, ADDR, 32u64)
+  emitReg(words, state, A_ADD, T0, T0, T1)
+  emitLoadStore(words, state, A_STR, T0, ADDR, 32u64)
+  patchBranch(words, state, noRefund, state[WORDCOUNT_S])
+  val written = emitWord(words, state, A_B)
+  patchBranch(words, state, noop, state[WORDCOUNT_S])
   emitImm(words, state, A_SUB, GAS, GAS, 100u64)
-  emitPair(words, state, A_STP, v0, v1, ADDR, 48i64, T0)
-  emitPair(words, state, A_STP, v2, v3, ADDR, 64i64, T0)
-  val rejoinWord: U64 = state[WORDCOUNT_S]
-  val packedGas: U64 = (remaining | (rejoinWord << 32u64))
-  stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, miss, STUB_KIND_SSTORE, pc, packedGas, state[HEIGHT_S], miss1, miss2)
+  patchBranch(words, state, written, state[WORDCOUNT_S])
+  val rejoin = state[WORDCOUNT_S]
+  // One trampoline lets all guard failures share the usual cold helper stub.
+  val skip = emitWord(words, state, A_B)
+  val slow = emitWord(words, state, A_B)
+  patchBranch(words, state, skip, state[WORDCOUNT_S])
+  if (fastDirty != 0u64) { patchBranch(words, state, fastDirty, state[WORDCOUNT_S]) }
+  patchBranch(words, state, miss, slow)
+  patchBranch(words, state, isStatic, slow)
+  patchBranch(words, state, sentry, slow)
+  patchBranch(words, state, outOfGas, slow)
+  patchBranch(words, state, smallJournal, slow)
+  patchBranch(words, state, fullJournal, slow)
+  val packedGas = remaining | (rejoin << 32u64)
+  stubPoolUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, slow, STUB_KIND_SSTORE, pc, packedGas, state[HEIGHT_S])
   stubCount = stubCount +% 1u64
-  val tmpPop1 = popValue(state)
-  unpin(state, tmpPop1)
-  val tmpPop2 = popValue(state)
-  unpin(state, tmpPop2)
-  unpin(state, keyId)
-  unpin(state, valId)
+  val a = popValue(state)
+  unpin(state, a)
+  val b = popValue(state)
+  unpin(state, b)
+  unpin(state, key)
+  unpin(state, value)
+}
+
+// A known, non-overlapping write leaves the recorded bytes unchanged.
+private fun invalidateMemoryFacts(state: &Array<U64, 2048>, offsets: &Array<U64, 8>,
+                                  values: &mut Array<U64, 8>, offId: U64, n: U64) {
+  if (n == 0u64) { return }
+  val known = valueBacking(state, offId) == CONSTANT && valueBits(state, offId) <= 32u64
+  val off = valueLiteral(state, offId, 0u64)
+  for (i in 0u64 until 8u64) {
+    if (!known || (off < offsets[i] +% 32u64 && offsets[i] < off +% n)) {
+      values[i] = 128u64
+    }
+  }
+}
+
+// The tracked MSTOREs have already executed on every path reaching the hash.
+// Their bounds checks cover the complete hash input, so only its word gas remains.
+private fun foldConstKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                            offsets: &Array<U64, 8>, values: &Array<U64, 8>, segments: &Array<U64, 8>,
+                            pc: U64, gasCredit: U64): Bool {
+  val offset = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
+  val length = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
+  if (valueBacking(state, offset) != CONSTANT || valueBits(state, offset) > 32u64 ||
+      valueBacking(state, length) != CONSTANT || valueBits(state, length) > 7u64) { return false }
+  val n = valueLiteral(state, length, 0u64)
+  if (n != 32u64 && n != 64u64) { return false }
+  val off = valueLiteral(state, offset, 0u64)
+  var first = 128u64
+  var second = 128u64
+  for (i in 0u64 until 8u64) {
+    val id = values[i]
+    if (id < 128u64 && segments[i] == state[SEG_S] && valueBacking(state, id) == CONSTANT) {
+      if (offsets[i] == off) { first = id }
+      if (offsets[i] == off +% 32u64) { second = id }
+    }
+  }
+  if (first == 128u64 || (n == 64u64 && second == 128u64)) { return false }
+  var bytes: Array<U8, 64> = [0u8; 64]
+  putBe32(bytes, 0u64, U256(valueLiteral(state, first, 0u64), valueLiteral(state, first, 1u64),
+                          valueLiteral(state, first, 2u64), valueLiteral(state, first, 3u64)))
+  if (n == 64u64) {
+    putBe32(bytes, 32u64, U256(valueLiteral(state, second, 0u64), valueLiteral(state, second, 1u64),
+                             valueLiteral(state, second, 2u64), valueLiteral(state, second, 3u64)))
+  }
+  val hash = keccak256Of(bytes, 0u64, n)
+  val cost = (n >> 5u64) *% 6u64
+  compareImm(words, state, GAS, cost)
+  val enough = emitWord(words, state, A_BCOND | A_HS)
+  fallback(words, state, pc, gasCredit)
+  patchBranch(words, state, enough, state[WORDCOUNT_S])
+  emitImm(words, state, A_SUB, GAS, GAS, cost)
+  val a = popValue(state)
+  unpin(state, a)
+  val b = popValue(state)
+  unpin(state, b)
+  val literal: Array<U64, 4> = [hash.w0, hash.w1, hash.w2, hash.w3]
+  pushConst(state, literal)
+  true
 }
 
 private fun availableMemoryWord(state: &Array<U64, 2048>, id: U64): Bool =
@@ -4998,6 +5431,7 @@ private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Sl
 }
 
 private fun supported(op: U64): Bool {
+  if (isHalt(op)) { return true }
   val tmp1 = isMemoryOp(op)
   val tmp2 = envIndex(op)
   (((((((((((((((((op >= OP_ADD) && (op <= OP_MULMOD)) || (op == OP_SIGNEXTEND)) || ((op >= OP_LT) && (op <= OP_SAR))) || ((op >= OP_PUSH0) && (op <= OP_SWAP16))) || ((op >= OP_LOG0) && (op <= OP_LOG4))) || (op == OP_POP)) || (op == OP_CALLDATASIZE)) || (op == OP_CODESIZE)) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || (op == OP_KECCAK256)) || (op == OP_SLOAD)) || (op == OP_SSTORE)) || tmp1) || ((op >= OP_JUMP) && (op <= OP_JUMPDEST))) || (tmp2 >= 0i64))
@@ -5293,6 +5727,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
   var inlinedOps: U64 = 0u64
   var sroaOff: Array<U64, 8> = [0u64; 8]
   var sroaVal: Array<U64, 8> = [128u64; 8]
+  var sroaSegment: Array<U64, 8> = [0u64; 8]
   var sroaNext: U64 = 0u64
   for (seg in 0u64 until MAX_SEGMENTS) {
     state[SEG_S] = seg
@@ -5330,6 +5765,11 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
         } else {
           terminal = true
         }
+        break
+      }
+      if (isHalt(op)) {
+        inlineHalt(words, state, op, pc, remaining +% cost)
+        terminal = true
         break
       }
       if (((op >= OP_PUSH0) && (op <= OP_PUSH32))) {
@@ -5439,11 +5879,15 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                         if ((op == OP_MSTORE)) {
                           val mOffId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
                           val mValId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
-                          if (((valueBacking(state, mOffId) == CONSTANT) && (valueBits(state, mOffId) <= 12u64) && (valueLiteral(state, mOffId, 0u64) <= 4095u64))) {
+                          if (valueBacking(state, mOffId) == CONSTANT && valueBits(state, mOffId) <= 32u64) {
                             trackStore = true
                             storeOff = valueLiteral(state, mOffId, 0u64)
                             storeVal = mValId
                           }
+                        }
+                        if (op == OP_MSTORE8) {
+                          val offId = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
+                          invalidateMemoryFacts(state, sroaOff, sroaVal, offId, 1u64)
                         }
                         memoryOp(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, op, pc, (remaining +% cost), psOp, psAmt)
                         if ((op == OP_MSTORE)) {
@@ -5453,7 +5897,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                               val sv: U64 = sroaVal[si]
                               if ((sv < 128u64)) {
                                 val eo: U64 = sroaOff[si]
-                                if (((storeOff < (eo +% 32u64)) && (eo < (storeOff +% 32u64)))) {
+                                if (jitWordOverlap(storeOff, eo)) {
                                   sroaVal[si] = 128u64
                                   if ((freeSlot == 8u64)) { freeSlot = si }
                                 }
@@ -5467,11 +5911,10 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                             }
                             sroaOff[freeSlot & 7u64] = storeOff
                             sroaVal[freeSlot & 7u64] = storeVal
+                            sroaSegment[freeSlot & 7u64] = seg
                           } else {
                             for (si in 0u64 until 8u64) { sroaVal[si] = 128u64 }
                           }
-                        } else if ((op == OP_MSTORE8)) {
-                          for (si in 0u64 until 8u64) { sroaVal[si] = 128u64 }
                         }
                       }
                       if ((psOp != 0u64)) {
@@ -5486,10 +5929,18 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                       } else if ((op == OP_SSTORE)) {
                         inlineSstore(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, (remaining +% cost))
                       } else if ((op == OP_KECCAK256)) {
-                        inlineKeccak(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, (remaining +% cost), sroaOff, sroaVal)
+                        if (!foldConstKeccak(words, state, sroaOff, sroaVal, sroaSegment, pc, remaining +% cost)) {
+                          inlineKeccak(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, remaining +% cost, sroaOff, sroaVal)
+                        }
                       } else {
-                        if ((((op == OP_CALLDATACOPY) || (op == OP_CODECOPY)) || ((op >= OP_LOG0) && (op <= OP_LOG4)))) {
-                          if (((op == OP_CALLDATACOPY) || (op == OP_CODECOPY))) {
+                        if (op >= OP_LOG0 && op <= OP_LOG4) {
+                          inlineLog(words, state, op, pc, remaining +% cost)
+                        } else if (op == OP_CALLDATACOPY || op == OP_CODECOPY) {
+                          val offId = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
+                          val lenId = state[STACK_S + ((state[HEIGHT_S] -% 3u64) & 127u64)]
+                          if (valueBacking(state, lenId) == CONSTANT && valueBits(state, lenId) <= 32u64) {
+                            invalidateMemoryFacts(state, sroaOff, sroaVal, offId, valueLiteral(state, lenId, 0u64))
+                          } else {
                             for (si in 0u64 until 8u64) { sroaVal[si] = 128u64 }
                           }
                           helperOp(words, state, op, pc, (remaining +% cost))
@@ -5804,7 +6255,7 @@ private fun analyzeBlock(code: &Slice<U8>, table: &Slice<U64>, start: U64, len: 
     gas = gas +% (info & 65535u64)
     ops = ops +% 1u64
     pc = pc +% 1u64 +% immediateSize(op)
-    if (op == OP_JUMP || op == OP_JUMPI) { break }
+    if (op == OP_JUMP || op == OP_JUMPI || isHalt(op)) { break }
   }
   JitBlock(start, pc, gas, need, growth, ops)
 }
