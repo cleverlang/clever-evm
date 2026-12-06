@@ -128,7 +128,7 @@ static bool compile(CleverJitProgram *p, const uint8_t *table) {
     p->entries = calloc(p->len, sizeof(*p->entries));
     p->jumps = calloc(p->len, sizeof(*p->jumps));
     p->bitmap = calloc(bitmap_words, sizeof(*p->bitmap));
-    uint32_t *patches = malloc(4 * p->len * sizeof(*patches));
+    uint32_t *patches = malloc(8 * p->len * sizeof(*patches));
     uint64_t result = 0;
     if (p->entries && p->jumps && p->bitmap && patches)
         result = clever_jit_image_build(p, table, patches);

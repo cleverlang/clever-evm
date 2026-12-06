@@ -11,7 +11,7 @@
 #endif
 
 uint64_t clever_jit_image_build(CleverJitProgram *p, const uint8_t *table, uint32_t *patches) {
-    size_t image_size = p->len * 512u + 4096;
+    size_t image_size = p->len * 1024u + 8192;
     void *map = mmap(NULL, image_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (map == MAP_FAILED) return 0;
@@ -19,7 +19,7 @@ uint64_t clever_jit_image_build(CleverJitProgram *p, const uint8_t *table, uint3
     uint64_t result = evmJitCompile(p->code, p->len + 33, (const uint64_t *)table, 256,
                                     map, image_size / 4, p->entries, p->len,
                                     p->jumps, p->len, p->bitmap, (p->len + 63) / 64,
-                                    patches, p->len * 4);
+                                    patches, p->len * 8);
     pthread_jit_write_protect_np(1);
     if (!result) {
         munmap(map, image_size);
