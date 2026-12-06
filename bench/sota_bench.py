@@ -103,12 +103,15 @@ def main():
     ap.add_argument("--chart", action="store_true", help="9 Paradigm launch chart fixtures")
     ap.add_argument("--clever-interp", default=os.path.join(ROOT, "out", "bench", "txbench"))
     ap.add_argument("--clever-jit", default=os.path.join(ROOT, "out", "bench", "txbench-jit"))
+    ap.add_argument("--baseline", help="previous Clever JIT binary to time in the same rounds")
     ap.add_argument("--evm2", default=os.path.join(ROOT, "ref", "evm2-nocache", "target", "release", "evm2ref-nocache"))
     ap.add_argument("--revm", default=os.path.join(ROOT, "ref", "revm", "target", "release", "revmref"))
     ap.add_argument("--guillotine", default=os.path.join(ROOT, "out", "bench", "guillotineref"))
     ap.add_argument("--kingfisher", default="/Users/betterclever/projects/clever/clever-evm/deps/needlefish/zig-out/bin/evm-compare")
     ap.add_argument("--json", help="write JSON results")
     a = ap.parse_args()
+    if a.baseline and not os.path.isfile(a.baseline):
+        ap.error(f"baseline binary missing: {a.baseline}")
 
     only = set(a.only.split(",")) if a.only else None
     os.makedirs(os.path.join(ROOT, "out", "bench"), exist_ok=True)
@@ -129,6 +132,8 @@ def main():
         engines.append(("clvr-int", lambda p, n, jp: [a.clever_interp, p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.clever_jit):
         engines.append(("clvr-jit", lambda p, n, jp: [a.clever_jit, p, str(n)], {"CLEVER_JIT_THRESHOLD": "1"}, parse_bench_line))
+    if a.baseline:
+        engines.append(("baseline", lambda p, n, jp: [os.path.abspath(a.baseline), p, str(n)], {"CLEVER_JIT_THRESHOLD": "1"}, parse_bench_line))
 
     names = [e[0] for e in engines]
     print("Engines (ALL Keccak Cache OFF):", ", ".join(names), flush=True)
@@ -141,6 +146,8 @@ def main():
         hdr += f" {'vs_evm2':>8s}"
     if "clvr-jit" in names and "revm" in names:
         hdr += f" {'vs_revm':>8s}"
+    if "clvr-jit" in names and "baseline" in names:
+        hdr += f" {'vs_base':>8s}"
     print(hdr, flush=True)
     print("-" * len(hdr), flush=True)
 
@@ -202,11 +209,13 @@ def main():
             line_out += f" {med['evm2']/med['clvr-jit']:7.2f}x"
         if "clvr-jit" in med and "revm" in med:
             line_out += f" {med['revm']/med['clvr-jit']:7.2f}x"
+        if "clvr-jit" in med and "baseline" in med:
+            line_out += f" {med['baseline']/med['clvr-jit']:7.2f}x"
         print(line_out, flush=True)
 
     if rows and "clvr-jit" in names:
         print("-" * len(hdr), flush=True)
-        for ref in ["revm", "evm2", "guill-int", "kf-int", "guill-jit", "kf-jit", "clvr-int"]:
+        for ref in ["revm", "evm2", "guill-int", "kf-int", "guill-jit", "kf-jit", "clvr-int", "baseline"]:
             if ref in names:
                 g = math.exp(sum(math.log(r["ns"][ref] / r["ns"]["clvr-jit"]) for r in rows) / len(rows))
                 print(f"GEOMEAN clvr-jit vs {ref:10s}: {g:.3f}x  (wins: {sum(r['ns'][ref] > r['ns']['clvr-jit']*1.03 for r in rows)}/{len(rows)})", flush=True)
