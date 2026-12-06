@@ -149,6 +149,120 @@ def gen_program(r):
     return bytes(out)
 
 
+def gen_fused(r, base=0, ret=True):
+    # the instruction runs the Tier-1 schedule fuses (src/tier1.clvr): comparisons of DUPs and
+    # small pushes in front of PUSH JUMPI, DUPn [ISZERO] / OR / AND before PUSH JUMPI, the
+    # dispatcher's DUP1 PUSH4 EQ PUSH JUMPI, SWAPn PUSH JUMP, POP POP JUMP, DUPn ADD MLOAD,
+    # DUPn PUSH SHL; operands from a small set so the comparisons go both ways. Most jumps go
+    # forward; the rest loop until the gas runs out. base: the code offset the program is
+    # placed at; ret: it ends in RETURN (else it falls through its last JUMPDEST).
+    vals = [0, 1, 2, 3, 31, 32, 0x7FFF, 0xa9059cbb, (1 << 255), M]
+    out = []
+    jumps = []        # (position of the PUSH2 immediate)
+    dests = []
+    for _ in range(r.randint(4, 8)):
+        out += push(r.choice(vals), r)
+    depth = len([b for b in out if 0x5F <= b <= 0x7F])
+    cmps = [0x10, 0x11, 0x12, 0x13, 0x14]
+
+    def jmp(op):
+        jumps.append(len(out) + 1)
+        out.extend([0x61, 0, 0, op])
+
+    for _ in range(r.randint(4, 40)):
+        while depth < 6:
+            out += push(r.choice(vals), r)
+            depth += 1
+        k = r.random()
+        if k < 0.10:
+            dests.append(len(out))
+            out.append(0x5B)
+        elif k < 0.40:
+            # [operands] cmp [ISZERO] PUSH JUMPI
+            s = r.randint(0, 5)
+            if s == 1:
+                out.append(0x80 + r.randint(0, 5))                          # DUPm
+                depth += 1
+            elif s == 2:
+                out += [0x80 + r.randint(0, 5), 0x80 + r.randint(0, 5)]       # DUPn DUPm
+                depth += 2
+            elif s == 3:
+                out += push(r.choice(vals), r) + [0x80 + r.randint(1, 5)]   # PUSH v DUPm
+                depth += 2
+            elif s == 4:
+                out += [0x80 + r.randint(0, 5)] + push(r.choice(vals), r)   # DUPn PUSH v
+                depth += 2
+            elif s == 5:
+                out += [0x80] + push(r.choice([0xa9059cbb, 0x23b872dd, r.getrandbits(32)]), r)
+                depth += 2
+            out.append(0x14 if s == 5 else r.choice(cmps))
+            depth -= 1
+            if r.random() < 0.4:
+                out.append(0x15)
+            jmp(0x57)
+            depth -= 2
+        elif k < 0.50:
+            out.append(0x80 + r.randint(0, 5))
+            depth += 1
+            if r.random() < 0.5:
+                out.append(0x15)
+            jmp(0x57)
+            depth -= 2
+        elif k < 0.58:
+            out.append(r.choice([0x16, 0x17]))
+            depth -= 1
+            jmp(0x57)
+            depth -= 2
+        elif k < 0.64:
+            out.append(0x90 + r.randint(0, 4))
+            jmp(0x56)
+            depth -= 1
+        elif k < 0.70:
+            # a dynamic jump: the target under two items (POP POP JUMP), or SWAP1 JUMP / POP JUMP
+            jumps.append(len(out) + 1)
+            out += [0x61, 0, 0]
+            depth += 1
+            v = r.random()
+            if v < 0.4:
+                out += push(r.choice(vals), r) + push(r.choice(vals), r) + [0x50, 0x50, 0x56]
+            elif v < 0.7:
+                out += push(r.choice(vals), r) + [0x90, 0x56]
+                depth += 1
+            else:
+                out += push(r.choice(vals), r) + [0x50, 0x56]
+            depth -= 1
+        elif k < 0.78:
+            # DUPn ADD MLOAD over small offsets
+            out += push(r.choice([0, 1, 32, 64, 100]), r) + push(r.choice([0, 32, 33]), r)
+            out += [0x80 + r.randint(1, 3), 0x01, 0x51]
+            depth += 2
+        elif k < 0.84:
+            out += [0x80 + r.randint(0, 5)] + push(r.choice([0, 1, 8, 160, 224, 255]), r) + [0x1B]
+            depth += 1
+        elif k < 0.90:
+            out += push(r.choice([0, 32, 64]), r) + [0x52]                   # MSTORE (S1 at an offset)
+            depth -= 1
+        elif k < 0.95:
+            out += [0x5A]                                                   # GAS: a block boundary
+            depth += 1
+        else:
+            out.append(r.choice([0x01, 0x03, 0x02, 0x16, 0x17, 0x18, 0x19, 0x15, 0x50]))
+            depth -= 0 if out[-1] in (0x19, 0x15) else 1
+    if ret:
+        out += push(32, r) + push(0, r) + [0xF3]
+    end = len(out)
+    out.append(0x5B)
+    dests.append(end)
+    out += [0x00]
+    for p in jumps:
+        fwd = [d for d in dests if d > p]
+        d = r.choice(fwd) if fwd and r.random() < 0.85 else r.choice(dests) if r.random() < 0.95 else r.randint(0, len(out))
+        d += base
+        out[p] = (d >> 8) & 0xFF
+        out[p + 1] = d & 0xFF
+    return bytes(out)
+
+
 def gen_arith(r):
     # one operation on 2-3 words, result returned: dense coverage of the 256-bit ops
     op = r.choice(ARITH)

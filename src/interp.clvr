@@ -37,6 +37,13 @@ const ST_UNSUPPORTED: U64 = 68u64
 // CALL*, CREATE*, SELFDESTRUCT, BALANCE, SELFBALANCE, EXTCODE*, BLOCKHASH. The stack and
 // the rest of res are as before the op; resume with evmResume after setting R_PC past it.
 const ST_WORLD: U64 = 80u64
+// between the two loops (never an outcome): the byte loop ran `hot` instructions and is at a
+// JUMPDEST, where the schedule loop can take over (src/tier1.clvr); the schedule loop is at
+// the start of a block it cannot enter, which the byte loop runs
+const ST_HOT: U64 = 81u64
+const ST_DEOPT: U64 = 82u64
+// evmResume's `hot` for a run that never leaves the byte loop
+const HOT_NEVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 // ---- environment words ----
 const ENV_ADDRESS: U64 = 0u64
@@ -229,6 +236,55 @@ inline fun pushValue(cpad: &Slice<U8>, p: U64, n: U64): U256 {
   }
   val x = U256(cpad.loadBe64(p + 24u64), cpad.loadBe64(p + 16u64), cpad.loadBe64(p + 8u64), a)
   shr256(x, u256(256u64 -% (n << 3)))
+}
+
+// ---- KECCAK256 of 64 bytes, remembered ----
+
+// A mapping slot is keccak256(key ++ slot): contracts hash the same 64 bytes again and
+// again in one transaction. kc remembers digests for one transaction: 8 sets of two
+// entries, 16 words each (1 when used, the 8 input words, the 4 limbs of the digest).
+const KC_LEN: U64 = 256u64
+
+fun keccak64(mem: &Slice<U8>, off: U64, kc: &mut Slice<U64>): U256 {
+  if (kc.len < KC_LEN || off > mem.len || mem.len - off < 64u64) { return keccak256Of(mem, off, 64u64) }
+  val a0 = mem.loadLe64(off)
+  val a1 = mem.loadLe64(off + 8u64)
+  val a2 = mem.loadLe64(off + 16u64)
+  val a3 = mem.loadLe64(off + 24u64)
+  val a4 = mem.loadLe64(off + 32u64)
+  val a5 = mem.loadLe64(off + 40u64)
+  val a6 = mem.loadLe64(off + 48u64)
+  val a7 = mem.loadLe64(off + 56u64)
+  val f = (a0 ^ rotl(a1, 7u32) ^ rotl(a2, 14u32) ^ rotl(a3, 21u32) ^ rotl(a4, 28u32) ^ rotl(a5, 35u32)
+           ^ rotl(a6, 42u32) ^ rotl(a7, 49u32)) *% 0x9E3779B97F4A7C15u64
+  val e = ((f >> 61) & 7u64) << 5u32
+  if (e >= kc.len || kc.len - e < 32u64) { return keccak256Of(mem, off, 64u64) }
+  if (kc[e] == 1u64 && kc[e + 1u64] == a0 && kc[e + 2u64] == a1 && kc[e + 3u64] == a2 && kc[e + 4u64] == a3
+      && kc[e + 5u64] == a4 && kc[e + 6u64] == a5 && kc[e + 7u64] == a6 && kc[e + 8u64] == a7) {
+    return U256(kc[e + 9u64], kc[e + 10u64], kc[e + 11u64], kc[e + 12u64])
+  }
+  val e2 = e + 16u64
+  if (kc[e2] == 1u64 && kc[e2 + 1u64] == a0 && kc[e2 + 2u64] == a1 && kc[e2 + 3u64] == a2 && kc[e2 + 4u64] == a3
+      && kc[e2 + 5u64] == a4 && kc[e2 + 6u64] == a5 && kc[e2 + 7u64] == a6 && kc[e2 + 8u64] == a7) {
+    return U256(kc[e2 + 9u64], kc[e2 + 10u64], kc[e2 + 11u64], kc[e2 + 12u64])
+  }
+  val h = keccak256Of(mem, off, 64u64)
+  // the older entry of the set makes room
+  for (j in 0u64 until 13u64) { kc[e2 + j] = kc[e + j] }
+  kc[e] = 1u64
+  kc[e + 1u64] = a0
+  kc[e + 2u64] = a1
+  kc[e + 3u64] = a2
+  kc[e + 4u64] = a3
+  kc[e + 5u64] = a4
+  kc[e + 6u64] = a5
+  kc[e + 7u64] = a6
+  kc[e + 8u64] = a7
+  kc[e + 9u64] = h.w0
+  kc[e + 10u64] = h.w1
+  kc[e + 11u64] = h.w2
+  kc[e + 12u64] = h.w3
+  h
 }
 
 // ---- SSTORE (EIP-2200, EIP-2929, EIP-3529) ----
@@ -523,16 +579,20 @@ fun evmRunFrame(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slic
   res.fill(0u64)
   res[R_GAS] = gas0
   res[R_STATIC] = if (envWord(env, ENV_FLAGS).w1 != 0u64) { 1u64 } else { 0u64 }
-  evmResume(cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr, res)
+  var kc: Array<U64, 1> = [0u64; 1]       // no digests remembered across one frame
+  evmResume(cpad, jd, input, env, stk, mem, st, tt, logs, ldata, rd, jr, kc, HOT_NEVER, res)
 }
 
 // Runs a frame from the state in res (R_PC, R_SP, R_GAS, R_MSIZE, R_REFUND, R_LOGS,
 // R_LOGBYTES, R_SELF, R_RDLEN, R_STATIC) until it stops or requests the world layer;
-// writes the state back to res and returns the status.
+// writes the state back to res and returns the status. kc: the digests keccak64 remembers.
+// hot: after that many instructions the loop stops at the next JUMPDEST with ST_HOT (the
+// state in res is before it), for the caller to continue on the code's schedule
+// (src/tier1.clvr); HOT_NEVER: it never does.
 fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<U64>,
               stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
               logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, jr: &mut Slice<U64>,
-              res: &mut Slice<U64>): U64 {
+              kc: &mut Slice<U64>, hot: U64, res: &mut Slice<U64>): U64 {
   if (res.len < R_LEN) { return ST_HOST_WS }
   if (cpad.len < 33u64) {
     res[R_STATUS] = ST_HOST_WS
@@ -625,15 +685,13 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
           val dg = words(len.w0) *% 6u64
           if (gas < dg) { status = ST_OOG; break }
           gas = gas -% dg
-          if (fits64(off) && off.w0 <= msize && msize - off.w0 >= len.w0) {
-            sset(stk, top -% 1u64, keccak256Of(mem, off.w0, len.w0))
-          } else {
+          if (!(fits64(off) && off.w0 <= msize && msize - off.w0 >= len.w0)) {
             val (ms, g2, m2) = memExpand(mem, msize, gas, off, len)
             if (ms != 0u64) { status = ms; break }
             gas = g2
             msize = m2
-            sset(stk, top -% 1u64, keccak256Of(mem, off.w0, len.w0))
           }
+          sset(stk, top -% 1u64, if (len.w0 == 64u64) { keccak64(mem, off.w0, kc) } else { keccak256Of(mem, off.w0, len.w0) })
           sp = top
         }
       }
@@ -743,7 +801,10 @@ fun evmResume(cpad: &Slice<U8>, jd: &Slice<U64>, input: &Slice<U8>, env: &Slice<
       OP_PC -> { val (e0, g0) = opPre(OPTAB[OP_PC], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, u256(pc)); sp = sp +% 1u64 }
       OP_MSIZE -> { val (e0, g0) = opPre(OPTAB[OP_MSIZE], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, u256(msize)); sp = sp +% 1u64 }
       OP_GAS -> { val (e0, g0) = opPre(OPTAB[OP_GAS], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0; sset(stk, sp, u256(gas)); sp = sp +% 1u64 }
-      OP_JUMPDEST -> { val (e0, g0) = opPre(OPTAB[OP_JUMPDEST], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0 }
+      OP_JUMPDEST -> {
+        if (it >= hot) { status = ST_HOT; break }
+        val (e0, g0) = opPre(OPTAB[OP_JUMPDEST], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
+      }
       else -> {
         val (e0, g0) = opPre(OPTAB[op & 255u32], sp, gas); if (e0 != 0u64) { status = e0; break }; gas = g0
         cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize

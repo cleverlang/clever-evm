@@ -16,9 +16,10 @@ package evm
 // The account's entry base is its key in the storage table (stable: tables never move).
 //
 // CODE: the code table `ct`: ct[0] = entries used; entry c (code id c + 1) at ct[8 + 8c ..]:
-// offset and length of the padded code in `ca` (code bytes then 33 zero bytes), offset and
-// length of its JUMPDEST bitmap in `ja`, keccak256 of the code (4 limbs). ct[1] and ct[2]
-// are the bytes of `ca` and words of `ja` in use.
+// offset and length of the padded code in `ca` (code bytes then 33 zero bytes), offset of
+// its JUMPDEST bitmap in `ja` (one bit a byte: (length >> 6) + 1 words), its tier word (the
+// schedules, below), keccak256 of the code (4 limbs). ct[1] and ct[2] are the bytes of `ca`
+// and words of `ja` in use.
 
 const A_EXISTS: U64 = 4u64
 const A_CREATED: U64 = 8u64
@@ -94,9 +95,88 @@ fun aWarm(at: &mut Slice<U64>, b: U64, jr: &mut Slice<U64>, ok: &mut Array<Bool,
 fun codeOff(ct: &Slice<U64>, id: U64): U64 = if (id == 0u64) { 0u64 } else { rdw(ct, CT_HDR +% (id -% 1u64) *% CT_ENT) }
 fun codeLen(ct: &Slice<U64>, id: U64): U64 = if (id == 0u64) { 0u64 } else { rdw(ct, CT_HDR +% (id -% 1u64) *% CT_ENT +% 1u64) }
 fun codeJdOff(ct: &Slice<U64>, id: U64): U64 = if (id == 0u64) { 0u64 } else { rdw(ct, CT_HDR +% (id -% 1u64) *% CT_ENT +% 2u64) }
-fun codeJdLen(ct: &Slice<U64>, id: U64): U64 = if (id == 0u64) { 0u64 } else { rdw(ct, CT_HDR +% (id -% 1u64) *% CT_ENT +% 3u64) }
+fun codeJdLen(ct: &Slice<U64>, id: U64): U64 = if (id == 0u64) { 0u64 } else { (codeLen(ct, id) >> 6) +% 1u64 }
 fun codeHash(ct: &Slice<U64>, id: U64): U256 =
   if (id == 0u64) { EMPTY_CODE_HASH } else { tWord(ct, CT_HDR +% (id -% 1u64) *% CT_ENT, 4u64) }
+
+// ---- schedules ----
+//
+// A contract that is entered again, or that loops, runs on its schedule (src/tier1.clvr):
+// length + 1 words (the header of its first block, then one item a byte) allocated downward
+// from the top of `ja`. The bitmaps of all the code that fits in `ca` and `ct` end below
+// word (ca.len >> 6) + entries of ct + 2 (schedFloor), so schedules above that take nothing
+// from them; a `ja` without room above it holds no schedules. The top two words of `ja` are
+// the allocator: the lowest word in use and that word xor SA_MAGIC. They are written when
+// the first code of an empty table is added, which forgets every schedule; a host that
+// restores ct[0 .. 8) to an earlier state (to drop the code a transaction created) keeps
+// the schedules of the entries that are left.
+//
+// The tier word of a code: bits 0..1 its state, and when TW_COLD bits 2.. the number of
+// times it was entered, when TW_READY bits 8.. the offset of its schedule in `ja`.
+const TW_COLD: U64 = 0u64
+const TW_READY: U64 = 1u64
+const TW_OFF: U64 = 2u64            // no schedule: no room for one
+const T1_ENTRIES: U64 = 2u64        // the entry on which a code is compiled
+const SA_MAGIC: U64 = 0x5343_4845_4455_4C45u64
+
+// the lowest word of ja that a schedule may use, 0 when ja has no room for schedules
+fun schedFloor(ct: &Slice<U64>, ca: &Slice<U8>, ja: &Slice<U64>): U64 {
+  if (ct.len < CT_HDR || ja.len < 4u64) { return 0u64 }
+  val fl = (ca.len >> 6) +% ((ct.len - CT_HDR) >> 3) +% 2u64
+  if (fl > ja.len - 2u64) { return 0u64 }
+  fl
+}
+
+// Compiles the schedule of code id; returns its offset in ja, or 0 when there is no room
+// (the code then stays in the byte loop for good).
+fun tierCompile(ct: &mut Slice<U64>, ca: &Slice<U8>, ja: &mut Slice<U64>, id: U64): U64 {
+  if (id == 0u64) { return 0u64 }
+  val e = CT_HDR +% (id -% 1u64) *% CT_ENT
+  if (e > ct.len || ct.len - e < CT_ENT) { return 0u64 }
+  if ((ct[e + 3u64] & 3u64) != TW_COLD) { return 0u64 }
+  ct[e + 3u64] = TW_OFF
+  val co = ct[e]
+  val n = ct[e + 1u64]
+  val jo = ct[e + 2u64]
+  val jn = (n >> 6) +% 1u64
+  val fl = schedFloor(ct, ca, ja)
+  if (fl == 0u64 || ja.len < 4u64) { return 0u64 }
+  val hl = ja.len - 1u64
+  val lo = ja[hl]
+  if ((lo ^ ja[hl - 1u64]) != SA_MAGIC || lo > hl - 1u64 || lo < fl) { return 0u64 }
+  if (n > 0xFFFF_FFFFu64 || lo - fl < n + 1u64) { return 0u64 }
+  val need = n + 1u64
+  val so = lo - need
+  if (co > ca.len || ca.len - co < n + 33u64 || jo > so || so - jo < jn) { return 0u64 }
+  ja.sub(so, need).fill(0u64)
+  val h0 = t1Compile(ca.sub(co, n + 33u64), ja, jo, jn, so + 1u64)
+  if (h0 == T_FULL) { return 0u64 }
+  ja[so] = h0
+  ja[hl] = so
+  ja[hl - 1u64] = so ^ SA_MAGIC
+  ct[e + 3u64] = TW_READY | (so << 8)
+  so
+}
+
+// A frame of code id starts or resumes at pc: the offset of its schedule when it has one,
+// else 0. The T1_ENTRIES-th start compiles it.
+fun tierEnter(ct: &mut Slice<U64>, ca: &Slice<U8>, ja: &mut Slice<U64>, id: U64, pc: U64): U64 {
+  if (id == 0u64) { return 0u64 }
+  val ix = CT_HDR +% (id -% 1u64) *% CT_ENT +% 3u64
+  if (ix >= ct.len) { return 0u64 }
+  val tw = ct[ix]
+  if ((tw & 3u64) == TW_READY) { return tw >> 8 }
+  if ((tw & 3u64) != TW_COLD || pc != 0u64) { return 0u64 }
+  val c = (tw >> 2) +% 1u64
+  if (c < T1_ENTRIES) {
+    ct[ix] = c << 2
+    return 0u64
+  }
+  tierCompile(ct, ca, ja, id)
+}
+
+inline fun tierCold(ct: &Slice<U64>, id: U64): Bool =
+  id != 0u64 && (rdw(ct, CT_HDR +% (id -% 1u64) *% CT_ENT +% 3u64) & 3u64) == TW_COLD
 
 // Adds src[s .. s + n) as code; returns its id, 0 for empty code, T_FULL when a store is full.
 fun codeAdd(ct: &mut Slice<U64>, ca: &mut Slice<U8>, ja: &mut Slice<U64>, src: &Slice<U8>, s: U64, n: U64): U64 {
@@ -109,12 +189,25 @@ fun codeAdd(ct: &mut Slice<U64>, ca: &mut Slice<U8>, ja: &mut Slice<U64>, src: &
   val jo = ct[2]
   val jn = (n >> 6) + 1u64
   if (n > 0xFFFF_FFFFu64 || co > ca.len || ca.len - co < n +% 33u64 || jo > ja.len || ja.len - jo < jn) { return T_FULL }
+  if (schedFloor(ct, ca, ja) != 0u64 && ja.len >= 4u64) {
+    val hl = ja.len - 1u64
+    if (k == 0u64) {
+      // an empty table: no schedules
+      ja[hl] = hl - 1u64
+      ja[hl - 1u64] = (hl - 1u64) ^ SA_MAGIC
+    } else {
+      // never into a schedule (the floor keeps bitmaps below them when the host's buffers
+      // keep their lengths)
+      val lo = ja[hl]
+      if ((lo ^ ja[hl - 1u64]) == SA_MAGIC && lo < hl && ja.len - jo - jn < ja.len - lo) { return T_FULL }
+    }
+  }
   if (evmAnalyze(src.sub(s, n), ca.sub(co, n + 33u64), ja.sub(jo, jn)) != n) { return T_FULL }
   val h = keccak256Of(src, s, n)
   ct[e] = co
   ct[e + 1u64] = n
   ct[e + 2u64] = jo
-  ct[e + 3u64] = jn
+  ct[e + 3u64] = TW_COLD
   ct[e + 4u64] = h.w0
   ct[e + 5u64] = h.w1
   ct[e + 6u64] = h.w2
@@ -645,7 +738,7 @@ fun runMessage(cx: &mut Array<U64, 64>, env: &mut Slice<U64>, bh: &Slice<U64>, a
                st: &mut Slice<U64>, tt: &mut Slice<U64>, ct: &mut Slice<U64>, ca: &mut Slice<U8>,
                ja: &mut Slice<U64>, jr: &mut Slice<U64>, fs: &mut Slice<U64>, ss: &mut Slice<U64>,
                stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, inb: &mut Slice<U8>, rd: &mut Slice<U8>,
-               logs: &mut Slice<U64>, ldata: &mut Slice<U8>, res: &mut Slice<U64>): U64 {
+               logs: &mut Slice<U64>, ldata: &mut Slice<U8>, kc: &mut Slice<U64>, res: &mut Slice<U64>): U64 {
   if (res.len < R_LEN || env.len < (ENV_CALLVALUE + 1u64) << 2) { return ST_HOST_WS }
   for (it in 0u64 until 0x10_0000_0000u64) {
     val nf = cx[CX_FRAMES]
@@ -676,8 +769,26 @@ fun runMessage(cx: &mut Array<U64, 64>, env: &mut Slice<U64>, bh: &Slice<U64>, a
     }
     var s = ST_STOP
     if (cl > 0u64) {
-      s = evmResume(ca.sub(co, cl + 33u64), ja.sub(jo, jl), inb.sub(io, il), env, stk, mem.sub(mb, mem.len - mb),
-                    st, tt, logs, ldata, rd, jr, res)
+      // on the code's schedule when it has one; else in the byte loop, which hands a long
+      // run over at a JUMPDEST (ST_HOT) and takes back a block the schedule loop cannot
+      // enter (ST_DEOPT): at most byte loop, schedule loop, byte loop
+      var so = tierEnter(ct, ca, ja, id, rdw(res, R_PC))
+      var hot = if (so == 0u64 && tierCold(ct, id)) { cl +% (cl >> 2) +% 512u64 } else { HOT_NEVER }
+      for (round in 0u64 until 3u64) {
+        if (so != 0u64 && so < ja.len && ja.len - so > cl) {
+          s = evmRunT1(ja.sub(so + 1u64, cl), ja[so], ca.sub(co, cl + 33u64), inb.sub(io, il), env, stk,
+                       mem.sub(mb, mem.len - mb), st, tt, logs, ldata, rd, jr, kc, res)
+          if (s != ST_DEOPT) { break }
+          so = 0u64
+        } else {
+          s = evmResume(ca.sub(co, cl + 33u64), ja.sub(jo, jl), inb.sub(io, il), env, stk, mem.sub(mb, mem.len - mb),
+                        st, tt, logs, ldata, rd, jr, kc, hot, res)
+          if (s != ST_HOT) { break }
+          so = tierCompile(ct, ca, ja, id)
+        }
+        hot = HOT_NEVER
+      }
+      if (s == ST_HOT || s == ST_DEOPT) { return ST_HOST_WS }
     } else {
       wrw(res, R_RETLEN, 0u64)
     }
@@ -922,6 +1033,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   jr[0] = 0u64
   var res: Array<U64, 16> = [0u64; 16]
   var cx: Array<U64, 64> = [0u64; 64]
+  var kc: Array<U64, 256> = [0u64; 256]       // the digests keccak64 remembers (src/interp.clvr)
   cx[CX_FORK] = fork
   cx[CX_NPRE] = if (fork >= FORK_PRAGUE) { 0x11u64 } else { 0x0Au64 }
   var ok: Array<Bool, 1> = [true]
@@ -1049,7 +1161,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
       fset(fs, 0u64, FR_INLEN, 0u64)
       cx[CX_FRAMES] = 1u64
       if (!enterEffects(at, FK_CREATE, sb, nb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
-      status = runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, res)
+      status = runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, kc, res)
     }
   } else {
     val tb = acct(at, to)
@@ -1084,7 +1196,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
         status = ST_RETURN
       }
     } else {
-      status = runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, res)
+      status = runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, kc, res)
     }
   }
   if (status >= ST_HOST_WS) { out[0] = TX_HOST; out[1] = status; return TX_HOST }
