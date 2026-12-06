@@ -59,8 +59,8 @@ private const FRAME_BYTES: U64 = 3072u64
 private const LINK_SAVE: U64 = 80u64
 private const CALL_SAVE: U64 = 96u64
 private const CALL_ARGS: U64 = 224u64
-private const CALL_RESULT: U64 = 320u64
-private const SPILLS: U64 = 352u64
+private const CALL_RESULT: U64 = 416u64
+private const SPILLS: U64 = 448u64
 private const BLOCK_OPS: U64 = 64u64
 private const OP_ADD: U64 = 1u64
 private const OP_MUL: U64 = 2u64
@@ -123,6 +123,8 @@ private const OP_DUP1: U64 = 128u64
 private const OP_DUP16: U64 = 143u64
 private const OP_SWAP1: U64 = 144u64
 private const OP_SWAP16: U64 = 159u64
+private const OP_LOG0: U64 = 160u64
+private const OP_LOG4: U64 = 164u64
 private const CONSTANT: U64 = 0u64
 private const STACK_SLOT: U64 = 1u64
 private const SPILL_SLOT: U64 = 2u64
@@ -712,8 +714,9 @@ private fun helperDynamic(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, 
 }
 
 private fun helperOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, pc: U64, gasCredit: U64) {
-  val arity: U64 = ((if ((op == OP_SLOAD)) { 1i64 } else { (if (((op == OP_CALLDATACOPY) || (op == OP_CODECOPY))) { 3i64 } else { 2i64 }) })).truncU64()
-  helperDynamic(words, state, op, arity, pc, gasCredit, (((op == OP_KECCAK256) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)))
+  val isLog: Bool = ((op >= OP_LOG0) && (op <= OP_LOG4))
+  val arity: U64 = (if (isLog) { (2u64 +% (op -% OP_LOG0)) } else { (if ((op == OP_SLOAD)) { 1u64 } else { (if (((op == OP_CALLDATACOPY) || (op == OP_CODECOPY))) { 3u64 } else { 2u64 }) }) })
+  helperDynamic(words, state, op, arity, pc, gasCredit, ((((op == OP_KECCAK256) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || isLog))
   if (true) {
     var i: U64 = 0u64
     for (fuel1 in 0u64 until 128u64) {
@@ -1765,7 +1768,7 @@ private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, entries: 
 private fun supported(op: U64): Bool {
   val tmp1 = isMemoryOp(op)
   val tmp2 = envIndex(op)
-  ((((((((((((((((op >= OP_ADD) && (op <= OP_MULMOD)) || (op == OP_SIGNEXTEND)) || ((op >= OP_LT) && (op <= OP_SAR))) || ((op >= OP_PUSH0) && (op <= OP_SWAP16))) || (op == OP_POP)) || (op == OP_CALLDATASIZE)) || (op == OP_CODESIZE)) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || (op == OP_KECCAK256)) || (op == OP_SLOAD)) || (op == OP_SSTORE)) || tmp1) || ((op >= OP_JUMP) && (op <= OP_JUMPDEST))) || (tmp2 >= 0i64))
+  (((((((((((((((((op >= OP_ADD) && (op <= OP_MULMOD)) || (op == OP_SIGNEXTEND)) || ((op >= OP_LT) && (op <= OP_SAR))) || ((op >= OP_PUSH0) && (op <= OP_SWAP16))) || ((op >= OP_LOG0) && (op <= OP_LOG4))) || (op == OP_POP)) || (op == OP_CALLDATASIZE)) || (op == OP_CODESIZE)) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || (op == OP_KECCAK256)) || (op == OP_SLOAD)) || (op == OP_SSTORE)) || tmp1) || ((op >= OP_JUMP) && (op <= OP_JUMPDEST))) || (tmp2 >= 0i64))
 }
 
 private fun immediateSize(op: U64): U64 {
@@ -1930,7 +1933,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                       if (((op >= OP_DIV) && (op <= OP_MULMOD))) {
                         division(words, state, op)
                       } else {
-                        if ((((((op == OP_KECCAK256) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || (op == OP_SLOAD)) || (op == OP_SSTORE))) {
+                        if (((((((op == OP_KECCAK256) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || (op == OP_SLOAD)) || (op == OP_SSTORE)) || ((op >= OP_LOG0) && (op <= OP_LOG4)))) {
                           helperOp(words, state, op, pc, (remaining +% cost))
                         } else {
                           if (((op == OP_SIGNEXTEND) || ((op >= OP_BYTE) && (op <= OP_SAR)))) {

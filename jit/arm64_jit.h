@@ -30,6 +30,12 @@ typedef struct {
     uint64_t journal_len;
     uint8_t *context;
     uint8_t *modulus_cache;
+    uint8_t *logs;
+    uint64_t logs_len;
+    uint8_t *ldata;
+    uint64_t ldata_len;
+    uint64_t storage_mask;
+    uint64_t journal_cap;
 } CleverJitFrame;
 
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,

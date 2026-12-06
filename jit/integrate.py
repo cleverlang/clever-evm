@@ -50,13 +50,19 @@ def integrate(source):
     frame = f"""#ifdef CLEVER_EVM_JIT
   const CleverJitProgram *jit_program = v7_env_len >= 52 && {msize} <= v10_mem_len && !({msize} & 31)
       ? clever_jit_prepare(v0_cpad, v1_cpad_len, v2_jd, v3_jd_len, {table}) : NULL;
+  uint64_t jit_st_cap = (v12_st_len >= 24) ? clv_ld64(v11_st) : 0;
+  uint64_t jit_st_mask = (jit_st_cap && !(jit_st_cap & (jit_st_cap - 1)) && jit_st_cap <= ((v12_st_len - 8) >> 4)) ? (jit_st_cap - 1) : 0;
   CleverJitFrame jit_frame = {{
     .stack = v8_stk, .memory = v9_mem, .input = v4_input,
     .env = v6_env, .input_len = v5_input_len, .memory_len = v10_mem_len,
     .helper = jit_helper_address(), .code = v0_cpad, .code_len = v1_cpad_len - 33,
     .storage = v11_st, .storage_len = v12_st_len,
     .journal = v21_jr, .journal_len = v22_jr_len,
-    .context = {context}, .modulus_cache = {cache}
+    .context = {context}, .modulus_cache = {cache},
+    .logs = v15_logs, .logs_len = v16_logs_len,
+    .ldata = v17_ldata, .ldata_len = v18_ldata_len,
+    .storage_mask = jit_st_mask,
+    .journal_cap = (v22_jr_len > 0) ? ((v22_jr_len - 1) / 3) : 0
   }};
 #endif
 """
@@ -86,15 +92,15 @@ def integrate(source):
         + body[loop.end():] + source[end:]
     )
     out_src = re.sub(
-        r"^(uint64_t clv_f\d+_evm__tierEnter\(.*\) \{\n)",
+        r"^(uint64_t clv_f\d+_evm__tierCompile\(.*\) \{\n)",
         r"\1#ifdef CLEVER_EVM_JIT\n  return 0;\n#endif\n",
         out_src,
         count=1,
         flags=re.MULTILINE,
     )
     out_src = re.sub(
-        r"^(bool clv_f\d+_evm__tierCold\(.*\) \{\n)",
-        r"\1#ifdef CLEVER_EVM_JIT\n  return false;\n#endif\n",
+        r"^(uint64_t clv_f\d+_evm__evmRunT1\(.*\) \{\n)",
+        r"\1#ifdef CLEVER_EVM_JIT\n  return 81;\n#endif\n",
         out_src,
         count=1,
         flags=re.MULTILINE,
