@@ -117,3 +117,7 @@ fun jitEncodeXar(d: U64, n: U64, m: U64, imm6: U64): U64 =
 
 fun jitEncodeBcax(d: U64, n: U64, m: U64, a: U64): U64 =
   (((0xce200000u64 | ((m & 31u64) << 16u64)) | ((a & 31u64) << 10u64)) | ((n & 31u64) << 5u64)) | (d & 31u64)
+
+// Row-major lane position after Keccak's Pi permutation.
+fun jitKeccakPi(x: U8, y: U8): U8 =
+  y +% (5u8 *% (((2u8 *% x) +% (3u8 *% y)) % 5u8))

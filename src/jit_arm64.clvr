@@ -413,16 +413,11 @@ private fun emitKeccakExtract(words: &mut Slice<U32>, state: &mut Array<U64, 204
   emitRev(words, state, o3, o3)
 }
 
-// Compact L1-Icache-friendly zero-spill ARMv8.2 SHA-3 Keccak-256 subroutines (32B & 64B).
-// 32B entry specializes Round 0 (22 looped rounds + Row-0 Round 23); 64B runs 23 + Row-0 Round 23.
+// Zero-spill ARMv8.2 SHA-3 Keccak-256 subroutines (32B and 64B).
+// Each entry specializes round 0, then shares rounds 1–23.
 // Input: ADDR (x19) = pointer to source bytes. Clobbers ONLY T0, T1, v0..v31, x30.
 // Output: v0..v3 hold the 4 little-endian 64-bit state lanes (raw big-endian hash bytes).
 private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64, 2048>) {
-  val piCycle: Array<U64, 24> = [
-    1u64, 10u64, 7u64, 11u64, 17u64, 18u64, 3u64, 5u64,
-    16u64, 8u64, 21u64, 24u64, 4u64, 15u64, 23u64, 19u64,
-    13u64, 12u64, 2u64, 20u64, 14u64, 22u64, 9u64, 6u64
-  ]
   val rhoByIdx: Array<U64, 25> = [
     0u64, 1u64, 62u64, 28u64, 27u64,
     36u64, 44u64, 6u64, 55u64, 20u64,
@@ -430,7 +425,7 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     41u64, 45u64, 15u64, 21u64, 8u64,
     18u64, 2u64, 61u64, 56u64, 14u64
   ]
-  // 64-byte entry: specialized Round 0 directly into v0..v24, then 22 looped rounds!
+  // 64-byte entry: specialized round 0 directly into v0..v24
   state[KECCAK64_WORD_S] = state[WORDCOUNT_S]
   for (k in 0u64 until 8u64) {
     emitWord(words, state, ((0xfd400000u64 | (k << 10u64)) | (ADDR << 5u64) | k))
@@ -469,7 +464,7 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     for (x in 0u64 until 5u64) {
       val src: U64 = x +% (5u64 *% y)
       if (!(((src <= 8u64) || (src == 16u64)))) {
-        val dst: U64 = y +% (5u64 *% (((2u64 *% x) +% (3u64 *% y)) % 5u64))
+        val dst: U64 = jitKeccakPi(x.truncU8(), y.truncU8()).toU64()
         val r: U64 = rhoByIdx[src % 25u64]
         emitWord(words, state, jitEncodeXar((dst % 25u64), 25u64, dR064[x % 5u64], (64u64 -% r)))
       }
@@ -490,8 +485,8 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     }
     emitWord(words, state, (((0x4ea01c00u64 | (27u64 << 16u64)) | (27u64 << 5u64)) | (b +% 1u64)))
   }
-  val toLoop64: U64 = emitWord(words, state, A_B)
-  // 32-byte entry: specialized Round 0 directly into v0..v24, then 22 looped rounds!
+  val toSharedRounds: U64 = emitWord(words, state, A_B)
+  // 32-byte entry: specialized round 0 directly into v0..v24
   state[KECCAK32_WORD_S] = state[WORDCOUNT_S]
   for (k in 0u64 until 4u64) {
     emitWord(words, state, ((0xfd400000u64 | (k << 10u64)) | (ADDR << 5u64) | k))
@@ -523,7 +518,7 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     for (x in 0u64 until 5u64) {
       val src: U64 = x +% (5u64 *% y)
       if (!(((src <= 4u64) || (src == 16u64)))) {
-        val dst: U64 = y +% (5u64 *% (((2u64 *% x) +% (3u64 *% y)) % 5u64))
+        val dst: U64 = jitKeccakPi(x.truncU8(), y.truncU8()).toU64()
         val r: U64 = rhoByIdx[src % 25u64]
         emitWord(words, state, jitEncodeXar((dst % 25u64), 25u64, dR0[x % 5u64], (64u64 -% r)))
       }
@@ -544,71 +539,89 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     }
     emitWord(words, state, (((0x4ea01c00u64 | (28u64 << 16u64)) | (28u64 << 5u64)) | (b +% 1u64)))
   }
-  // Shared looped body for rounds 1..22 (both 32B and 64B!)
-  patchBranch(words, state, toLoop64, state[WORDCOUNT_S])
+  // Round 0 ends in canonical lane order. Unroll the remaining rounds so Pi and
+  // Chi can change the register assignment without shuffling their outputs.
+  patchBranch(words, state, toSharedRounds, state[WORDCOUNT_S])
   val adrWord: U64 = emitWord(words, state, (0x10000000u64 | T0))
-  loadImmediate(words, state, T1, 22u64)
-  val loopTop: U64 = state[WORDCOUNT_S]
-  for (x in 0u64 until 5u64) {
-    emitWord(words, state, jitEncodeEor3((25u64 +% x), x, (x +% 5u64), (x +% 10u64)))
-    emitWord(words, state, jitEncodeEor3((25u64 +% x), (25u64 +% x), (x +% 15u64), (x +% 20u64)))
+  var lanes: Array<U64, 25> = [0u64; 25]
+  for (i in 0u64 until 25u64) {
+    lanes[i % 25u64] = i
   }
-  emitWord(words, state, jitEncodeRax1(30u64, 29u64, 26u64))
-  emitWord(words, state, jitEncodeRax1(31u64, 26u64, 28u64))
-  emitWord(words, state, jitEncodeRax1(26u64, 25u64, 27u64))
-  emitWord(words, state, jitEncodeRax1(29u64, 27u64, 29u64))
-  emitWord(words, state, jitEncodeRax1(27u64, 28u64, 25u64))
-  val dRegs: Array<U64, 5> = [30u64, 26u64, 31u64, 29u64, 27u64]
-  emitWord(words, state, (0x6e201c00u64 | (30u64 << 16u64) | 0u64))
-  emitWord(words, state, jitEncodeXar(25u64, 1u64, dRegs[1], 63u64))
-  for (step in 0u64 until 23u64) {
-    val dstIdx: U64 = (24u64 -% step) % 24u64
-    val srcIdx: U64 = (23u64 -% step) % 24u64
-    val dst: U64 = piCycle[dstIdx]
-    val src: U64 = piCycle[srcIdx]
-    val r: U64 = rhoByIdx[src % 25u64]
-    emitWord(words, state, jitEncodeXar(dst, src, dRegs[src % 5u64], (64u64 -% r)))
-  }
-  emitWord(words, state, (((0x4ea01c00u64 | (25u64 << 16u64)) | (25u64 << 5u64)) | 10u64))
-  emitWord(words, state, ((0xfc408400u64 | (T0 << 5u64)) | 31u64))
-  for (y in 0u64 until 5u64) {
-    val b: U64 = y *% 5u64
-    emitWord(words, state, jitEncodeBcax(25u64, b, (b +% 2u64), (b +% 1u64)))
-    emitWord(words, state, jitEncodeBcax(26u64, (b +% 1u64), (b +% 3u64), (b +% 2u64)))
-    emitWord(words, state, jitEncodeBcax((b +% 2u64), (b +% 2u64), (b +% 4u64), (b +% 3u64)))
-    emitWord(words, state, jitEncodeBcax((b +% 3u64), (b +% 3u64), b, (b +% 4u64)))
-    emitWord(words, state, jitEncodeBcax((b +% 4u64), (b +% 4u64), (b +% 1u64), b))
-    if ((y == 0u64)) {
-      emitWord(words, state, (((0x6e201c00u64 | (31u64 << 16u64)) | (25u64 << 5u64)) | 0u64))
-    } else {
-      emitWord(words, state, (((0x4ea01c00u64 | (25u64 << 16u64)) | (25u64 << 5u64)) | b))
+  var free0: U64 = 25u64
+  var free1: U64 = 26u64
+  for (round in 1u64 until 24u64) {
+    val cRegs: Array<U64, 5> = [free0, free1, 27u64, 28u64, 29u64]
+    for (x in 0u64 until 5u64) {
+      val c: U64 = cRegs[x % 5u64]
+      emitWord(words, state, jitEncodeEor3(c, lanes[x % 25u64], lanes[(x +% 5u64) % 25u64],
+                                          lanes[(x +% 10u64) % 25u64]))
+      emitWord(words, state, jitEncodeEor3(c, c, lanes[(x +% 15u64) % 25u64], lanes[(x +% 20u64) % 25u64]))
     }
-    emitWord(words, state, (((0x4ea01c00u64 | (26u64 << 16u64)) | (26u64 << 5u64)) | (b +% 1u64)))
+    emitWord(words, state, jitEncodeRax1(30u64, 29u64, free1))
+    emitWord(words, state, jitEncodeRax1(31u64, free1, 28u64))
+    emitWord(words, state, jitEncodeRax1(free1, free0, 27u64))
+    emitWord(words, state, jitEncodeRax1(29u64, 27u64, 29u64))
+    emitWord(words, state, jitEncodeRax1(27u64, 28u64, free0))
+    val dRegs: Array<U64, 5> = [30u64, free1, 31u64, 29u64, 27u64]
+    if (round == 23u64) {
+      // Only row 0 contributes to the digest. Assign its five inputs to
+      // distinct registers outside v0..v3, consuming each Theta D once.
+      val bRegs: Array<U64, 5> = [30u64, 28u64, 31u64, 29u64, 27u64]
+      emitWord(words, state, 0x6e201c00u64 | (30u64 << 16u64) | (lanes[0] << 5u64) | 30u64)
+      for (x in 1u64 until 5u64) {
+        val i: U64 = x *% 6u64
+        emitWord(words, state, jitEncodeXar(bRegs[x % 5u64], lanes[i % 25u64],
+                                           dRegs[x % 5u64], 64u64 -% rhoByIdx[i % 25u64]))
+      }
+      emitWord(words, state, (0xfc408400u64 | (T0 << 5u64) | 4u64))
+      for (x in 0u64 until 4u64) {
+        emitWord(words, state, jitEncodeBcax(x, bRegs[x % 5u64], bRegs[(x +% 2u64) % 5u64],
+                                            bRegs[(x +% 1u64) % 5u64]))
+      }
+      emitWord(words, state, (0x6e201c00u64 | (4u64 << 16u64)))
+    } else {
+      var bRegs: Array<U64, 25> = [0u64; 25]
+      emitWord(words, state, (0xfc408400u64 | (T0 << 5u64) | 28u64))
+      val lane0: U64 = lanes[0]
+      emitWord(words, state, 0x6e201c00u64 | (30u64 << 16u64) | (lane0 << 5u64) | lane0)
+      for (y in 0u64 until 5u64) {
+        for (x in 0u64 until 5u64) {
+          val src: U64 = x +% (5u64 *% y)
+          val dst: U64 = jitKeccakPi(x.truncU8(), y.truncU8()).toU64()
+          val reg: U64 = lanes[src % 25u64]
+          if (src != 0u64) {
+            emitWord(words, state, jitEncodeXar(reg, reg, dRegs[x % 5u64], 64u64 -% rhoByIdx[src % 25u64]))
+          }
+          bRegs[dst % 25u64] = reg
+        }
+      }
+      for (y in 0u64 until 5u64) {
+        val b: U64 = y *% 5u64
+        val b0: U64 = bRegs[b % 25u64]
+        val b1: U64 = bRegs[(b +% 1u64) % 25u64]
+        val b2: U64 = bRegs[(b +% 2u64) % 25u64]
+        val b3: U64 = bRegs[(b +% 3u64) % 25u64]
+        val b4: U64 = bRegs[(b +% 4u64) % 25u64]
+        // Two free registers accommodate the first outputs while the old
+        // values are still live. Their old registers are free for the next row.
+        emitWord(words, state, jitEncodeBcax(free0, b0, b2, b1))
+        emitWord(words, state, jitEncodeBcax(free1, b1, b3, b2))
+        emitWord(words, state, jitEncodeBcax(b2, b2, b4, b3))
+        emitWord(words, state, jitEncodeBcax(b3, b3, b0, b4))
+        emitWord(words, state, jitEncodeBcax(b4, b4, b1, b0))
+        if (y == 0u64) {
+          emitWord(words, state, 0x6e201c00u64 | (28u64 << 16u64) | (free0 << 5u64) | free0)
+        }
+        lanes[b % 25u64] = free0
+        lanes[(b +% 1u64) % 25u64] = free1
+        lanes[(b +% 2u64) % 25u64] = b2
+        lanes[(b +% 3u64) % 25u64] = b3
+        lanes[(b +% 4u64) % 25u64] = b4
+        free0 = b0
+        free1 = b1
+      }
+    }
   }
-  emitImm(words, state, A_SUBS, T1, T1, 1u64)
-  val loopBr: U64 = emitWord(words, state, (A_BCOND | A_NE))
-  patchBranch(words, state, loopBr, loopTop)
-  // Round 23 (Row 0 only: outputs v0..v3)
-  for (x in 0u64 until 5u64) {
-    emitWord(words, state, jitEncodeEor3((25u64 +% x), x, (x +% 5u64), (x +% 10u64)))
-    emitWord(words, state, jitEncodeEor3((25u64 +% x), (25u64 +% x), (x +% 15u64), (x +% 20u64)))
-  }
-  emitWord(words, state, jitEncodeRax1(30u64, 29u64, 26u64))
-  emitWord(words, state, jitEncodeRax1(31u64, 26u64, 28u64))
-  emitWord(words, state, jitEncodeRax1(26u64, 25u64, 27u64))
-  emitWord(words, state, jitEncodeRax1(29u64, 27u64, 29u64))
-  emitWord(words, state, jitEncodeRax1(27u64, 28u64, 25u64))
-  emitWord(words, state, ((0xfc408400u64 | (T0 << 5u64)) | 28u64))
-  emitWord(words, state, (((0x6e201c00u64 | (30u64 << 16u64)) | (0u64 << 5u64)) | 10u64))
-  emitWord(words, state, jitEncodeXar(11u64, 6u64, 26u64, 20u64))
-  emitWord(words, state, jitEncodeXar(12u64, 12u64, 31u64, 21u64))
-  emitWord(words, state, jitEncodeXar(13u64, 18u64, 29u64, 43u64))
-  emitWord(words, state, jitEncodeXar(14u64, 24u64, 27u64, 50u64))
-  emitWord(words, state, jitEncodeBcax(0u64, 10u64, 12u64, 11u64))
-  emitWord(words, state, jitEncodeBcax(1u64, 11u64, 13u64, 12u64))
-  emitWord(words, state, jitEncodeBcax(2u64, 12u64, 14u64, 13u64))
-  emitWord(words, state, jitEncodeBcax(3u64, 13u64, 10u64, 14u64))
-  emitWord(words, state, (((0x6e201c00u64 | (28u64 << 16u64)) | (0u64 << 5u64)) | 0u64))
   emitWord(words, state, A_RET)
   if (((state[WORDCOUNT_S] & 1u64) != 0u64)) {
     emitWord(words, state, 0xd503201fu64)

@@ -1244,3 +1244,13 @@ law jit_mul_reassociate(a: U256, f: U64, g: U64):
       rw [single, single, single, hfg, ← Nat.mul_assoc, Nat.mod_mul_mod]
     delta «evm::eq256»
     simp [eq, UInt64.xor_self, UInt64.zero_or]
+
+// Each lane has one destination. The final digest row takes the diagonal lanes.
+law jit_keccak_pi_permutation(x: U8, y: U8, u: U8, v: U8):
+  if (x >= 5u8 || y >= 5u8 || u >= 5u8 || v >= 5u8) { true } else {
+    val p = jitKeccakPi(x, y)
+    val q = jitKeccakPi(u, v)
+    p < 25u8 && q < 25u8 && ((p == q) == (x == u && y == v)) &&
+      ((p < 5u8) == (x == y)) && (if (x == y) { p == x } else { true })
+  }
+  proof by bv
