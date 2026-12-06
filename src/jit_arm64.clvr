@@ -167,6 +167,9 @@ private const ROT_HDR_GAS_S: U64 = 15u64
 private const ROT_BODY_GAS_S: U64 = 2032u64
 private const ROT_BADGAS_WORD_S: U64 = 2033u64
 private const ROT_HDR_CARRY_S: U64 = 2034u64
+private const LASTMUL_PROD_S: U64 = 2035u64
+private const LASTMUL_LHS_S: U64 = 2036u64
+private const LASTMUL_RHS_S: U64 = 2037u64
 private const STACK_S: U64 = 16u64
 private const OWNER_S: U64 = 144u64
 private const ENTRY_S: U64 = 1968u64
@@ -979,6 +982,7 @@ private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2
   state[VALUECOUNT_S] = 0u64
   state[NEED_S] = carry
   state[USED_S] = 0u64
+  state[LASTMUL_PROD_S] = 128u64
   for (i in 0u64 until carry) {
     val pos: U64 = ((carry -% 1u64) -% i)
     val id: U64 = newValue(state, DIRTY, 256u64)
@@ -1734,6 +1738,9 @@ private fun binaryOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, mulMe
         val tmp12 = minBits((valueBits(state, x) +% valueBits(state, y)), 256u64)
         val tmp13 = pushResult(words, state, tmp12)
         mul(words, state, mulMeta, mulCount, tmp13, x, y)
+        state[LASTMUL_PROD_S] = tmp13
+        state[LASTMUL_LHS_S] = ai
+        state[LASTMUL_RHS_S] = bi
       }
     } else {
       if (((op >= OP_AND) && (op <= OP_XOR))) {
@@ -1902,6 +1909,212 @@ private fun emitSdivConst64(words: &mut Slice<U32>, state: &mut Array<U64, 2048>
   emitReg(words, state, A_ADD, dst, T0, T1)
 }
 
+// Exact Moller-Granlund reciprocal floor((2^128 - 1) / dn) - 2^64 for dn >= 2^63.
+private fun recip64(dn: U64): U64 {
+  var r: U64 = 0xffffffffffffffffu64 -% dn
+  var q: U64 = 0u64
+  for (i in 0u64 until 64u64) {
+    val hiBit: U64 = r >> 63u64
+    r = (r << 1u64) | 1u64
+    q = q << 1u64
+    if (((hiBit != 0u64) || (r >= dn))) {
+      r = r -% dn
+      q = q | 1u64
+    }
+  }
+  q
+}
+
+// Inline exact 128-by-constant-u64 division (signed or unsigned, d >= 3, not power of 2).
+// Returns branch word to fallback helper if x does not fit in 128 bits.
+private fun emitDiv128Const(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                            outputValue: U64, x: U64, d: U64, signedWord: Bool): U64 {
+  val o0: U64 = valueReg(state, outputValue, 0u64)
+  val o1: U64 = valueReg(state, outputValue, 1u64)
+  val o2: U64 = valueReg(state, outputValue, 2u64)
+  val o3: U64 = valueReg(state, outputValue, 3u64)
+  val x0: U64 = valueReg(state, x, 0u64)
+  val x1: U64 = valueReg(state, x, 1u64)
+  val x2: U64 = valueReg(state, x, 2u64)
+  val x3: U64 = valueReg(state, x, 3u64)
+  // Guard: check x fits in 128 bits (signed or unsigned).
+  if (signedWord) {
+    emitShift(words, state, A_ASRV, T0, x1, 63u64)
+    emitReg(words, state, A_EOR, ADDR, x2, T0)
+    emitReg(words, state, A_EOR, T1, x3, T0)
+    emitReg(words, state, A_ORR, ADDR, ADDR, T1)
+  } else {
+    emitReg(words, state, A_ORR, ADDR, x2, x3)
+  }
+  val tooWide: U64 = emitWord(words, state, (A_CBNZ | ADDR))
+  if (signedWord) {
+    // abs128(x1:x0) -> o1:o0 (exact even for INT128_MIN)
+    emitReg(words, state, A_EOR, T1, x0, T0)
+    emitReg(words, state, A_EOR, ADDR, x1, T0)
+    emitReg(words, state, A_SUBS, o0, T1, T0)
+    emitReg(words, state, A_SBC, o1, ADDR, T0)
+  } else {
+    emitMove(words, state, o0, x0)
+    emitMove(words, state, o1, x1)
+  }
+  val sh: U64 = clz(d) & 63u64
+  val dn: U64 = d << sh
+  val inv: U64 = recip64(dn)
+  if ((sh == 0u64)) {
+    emitMove(words, state, TARGET, A_ZR)
+  } else {
+    val rs: U64 = 64u64 -% sh
+    emitShift(words, state, A_LSRV, TARGET, o1, rs)
+    emitExtract(words, state, o1, o1, o0, rs)
+    emitShift(words, state, A_LSLV, o0, o0, sh)
+  }
+  loadImmediate(words, state, o2, dn)
+  loadImmediate(words, state, o3, inv)
+  // Step 1: divPre(n2=TARGET, n1=o1, dn=o2, inv=o3) -> q1=TARGET, r1=o1
+  emitReg(words, state, A_MUL, T0, o3, TARGET)
+  emitReg(words, state, A_UMULH, T1, o3, TARGET)
+  emitReg(words, state, A_ADDS, T0, T0, o1)
+  emitReg(words, state, A_ADC, T1, T1, TARGET)
+  emitImm(words, state, A_ADD, TARGET, T1, 1u64)
+  emitMsub(words, state, o1, TARGET, o2, o1)
+  emitReg(words, state, A_SUBS, A_ZR, o1, T0)
+  emitImm(words, state, A_SUB, T1, TARGET, 1u64)
+  emitReg(words, state, A_ADD, ADDR, o1, o2)
+  emitCsel(words, state, TARGET, T1, TARGET, A_HI)
+  emitCsel(words, state, o1, ADDR, o1, A_HI)
+  emitReg(words, state, A_SUBS, A_ZR, o1, o2)
+  emitImm(words, state, A_ADD, T1, TARGET, 1u64)
+  emitReg(words, state, A_SUB, ADDR, o1, o2)
+  emitCsel(words, state, TARGET, T1, TARGET, A_HS)
+  emitCsel(words, state, o1, ADDR, o1, A_HS)
+  // Step 2: divPre(r1=o1, n0=o0, dn=o2, inv=o3) -> q0=o1, r0=o0 (preserves TARGET=q1)
+  emitReg(words, state, A_MUL, T0, o3, o1)
+  emitReg(words, state, A_UMULH, T1, o3, o1)
+  emitReg(words, state, A_ADDS, T0, T0, o0)
+  emitReg(words, state, A_ADC, T1, T1, o1)
+  emitImm(words, state, A_ADD, o1, T1, 1u64)
+  emitMsub(words, state, o0, o1, o2, o0)
+  emitReg(words, state, A_SUBS, A_ZR, o0, T0)
+  emitImm(words, state, A_SUB, T1, o1, 1u64)
+  emitReg(words, state, A_ADD, ADDR, o0, o2)
+  emitCsel(words, state, o1, T1, o1, A_HI)
+  emitCsel(words, state, o0, ADDR, o0, A_HI)
+  emitReg(words, state, A_SUBS, A_ZR, o0, o2)
+  emitImm(words, state, A_ADD, T1, o1, 1u64)
+  emitReg(words, state, A_SUB, ADDR, o0, o2)
+  emitCsel(words, state, o1, T1, o1, A_HS)
+  emitCsel(words, state, o0, ADDR, o0, A_HS)
+  // Move (q1, q0) = (TARGET, o1) -> (o1, o0)
+  emitMove(words, state, o0, o1)
+  emitMove(words, state, o1, TARGET)
+  if (signedWord) {
+    emitShift(words, state, A_ASRV, T0, x1, 63u64)
+    emitReg(words, state, A_EOR, T1, o0, T0)
+    emitReg(words, state, A_EOR, ADDR, o1, T0)
+    emitReg(words, state, A_SUBS, o0, T1, T0)
+    emitReg(words, state, A_SBC, o1, ADDR, T0)
+    emitShift(words, state, A_ASRV, o2, o1, 63u64)
+    emitMove(words, state, o3, o2)
+  } else {
+    emitMove(words, state, o2, A_ZR)
+    emitMove(words, state, o3, A_ZR)
+  }
+  tooWide
+}
+
+private fun tryCheckedMulDiv(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                             op: U64, xi: U64, yi: U64): Bool {
+  if ((((op != OP_DIV) && (op != OP_SDIV)) || (state[LASTMUL_PROD_S] >= 128u64) || (xi != state[LASTMUL_PROD_S]))) {
+    return false
+  }
+  val lhs: U64 = state[LASTMUL_LHS_S]
+  val rhs: U64 = state[LASTMUL_RHS_S]
+  var otherId: U64 = 128u64
+  if ((yi == lhs)) {
+    otherId = rhs
+  } else if ((yi == rhs)) {
+    otherId = lhs
+  } else {
+    return false
+  }
+  if ((valueRefs(state, otherId) == 0u64)) {
+    return false
+  }
+  setValuePins(state, otherId, (valuePins(state, otherId) +% 1u64))
+  val a: U64 = materialize(words, state, yi)
+  val b: U64 = materialize(words, state, otherId)
+  val resultId: U64 = newValue(state, DIRTY, 256u64)
+  val out: U64 = materialize(words, state, resultId)
+  val o0: U64 = valueReg(state, out, 0u64)
+  val o1: U64 = valueReg(state, out, 1u64)
+  val o2: U64 = valueReg(state, out, 2u64)
+  val o3: U64 = valueReg(state, out, 3u64)
+  val a0: U64 = valueReg(state, a, 0u64)
+  val a1: U64 = valueReg(state, a, 1u64)
+  val a2: U64 = valueReg(state, a, 2u64)
+  val a3: U64 = valueReg(state, a, 3u64)
+  val b0: U64 = valueReg(state, b, 0u64)
+  val b1: U64 = valueReg(state, b, 1u64)
+  val b2: U64 = valueReg(state, b, 2u64)
+  val b3: U64 = valueReg(state, b, 3u64)
+  var slow1: U64 = 0u64
+  var slow2: U64 = 0u64
+  if ((op == OP_DIV)) {
+    // Unsigned no-overflow guard: (a2|a3|b3) == 0 && (b2 == 0 || a1 == 0)
+    emitReg(words, state, A_ORR, T0, a2, a3)
+    emitReg(words, state, A_ORR, T0, T0, b3)
+    slow1 = emitWord(words, state, (A_CBNZ | T0))
+    if (((a1 != A_ZR) && (b2 != A_ZR))) {
+      val okWide: U64 = emitWord(words, state, (A_CBZ | b2))
+      slow2 = emitWord(words, state, (A_CBNZ | a1))
+      patchBranch(words, state, okWide, state[WORDCOUNT_S])
+    }
+    emitReg(words, state, A_ORR, T0, a0, a1)
+    emitReg(words, state, A_SUBS, A_ZR, T0, A_ZR)
+    emitCsel(words, state, o0, A_ZR, b0, A_EQ)
+    emitCsel(words, state, o1, A_ZR, b1, A_EQ)
+    emitCsel(words, state, o2, A_ZR, b2, A_EQ)
+    emitMove(words, state, o3, A_ZR)
+  } else {
+    // Signed no-overflow guard: sext128(a) && sext128(b) -> |a*b| <= 2^254 < 2^255
+    emitShift(words, state, A_ASRV, T0, a1, 63u64)
+    emitReg(words, state, A_EOR, ADDR, a2, T0)
+    emitReg(words, state, A_EOR, T1, a3, T0)
+    emitReg(words, state, A_ORR, ADDR, ADDR, T1)
+    emitShift(words, state, A_ASRV, T0, b1, 63u64)
+    emitReg(words, state, A_EOR, T1, b2, T0)
+    emitReg(words, state, A_ORR, ADDR, ADDR, T1)
+    emitReg(words, state, A_EOR, T1, b3, T0)
+    emitReg(words, state, A_ORR, ADDR, ADDR, T1)
+    slow1 = emitWord(words, state, (A_CBNZ | ADDR))
+    emitReg(words, state, A_ORR, T0, a0, a1)
+    emitReg(words, state, A_ORR, T0, T0, a2)
+    emitReg(words, state, A_SUBS, A_ZR, T0, A_ZR)
+    emitCsel(words, state, o0, A_ZR, b0, A_EQ)
+    emitCsel(words, state, o1, A_ZR, b1, A_EQ)
+    emitCsel(words, state, o2, A_ZR, b2, A_EQ)
+    emitCsel(words, state, o3, A_ZR, b3, A_EQ)
+  }
+  val done: U64 = emitWord(words, state, A_B)
+  patchBranch(words, state, slow1, state[WORDCOUNT_S])
+  if ((slow2 != 0u64)) {
+    patchBranch(words, state, slow2, state[WORDCOUNT_S])
+  }
+  callHelper(words, state, op, 2u64)
+  for (i in 0u64 until 4u64) {
+    emitLoadStore(words, state, A_LDR, valueReg(state, out, i), A_SP, (CALL_RESULT +% (8u64 *% i)))
+  }
+  patchBranch(words, state, done, state[WORDCOUNT_S])
+  val tmp21 = popValue(state)
+  unpin(state, tmp21)
+  val tmp22 = popValue(state)
+  unpin(state, tmp22)
+  pushValue(state, resultId)
+  unpin(state, resultId)
+  unpin(state, otherId)
+  true
+}
+
 // Inline narrow division and modulo. Use the original EVM arithmetic helpers for wider operands.
 private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64) {
   val signedWord: Bool = ((op == OP_SDIV) || (op == OP_SMOD))
@@ -1939,6 +2152,11 @@ private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U
       }
     }
   } else {
+    if (tryCheckedMulDiv(words, state, op, xi, yi)) {
+      unpin(state, xi)
+      unpin(state, yi)
+      return
+    }
     materialize(words, state, yi)
     val zi: U64 = (if (modular) { state[STACK_S + ((state[HEIGHT_S] -% 3u64) & 127u64)] } else { yi })
     setValuePins(state, zi, (valuePins(state, zi) +% 1u64))
@@ -2009,26 +2227,39 @@ private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U
     }
     if (((((wideX != 0u64) || (wideY != 0u64)) || (wideZ != 0u64)) || (overflow != 0u64))) {
       val done: U64 = emitWord(words, state, A_B)
-      if ((wideX != 0u64)) {
+      val inline128Const: Bool = (((!remainder && !modular) && (valueBacking(state, y) == CONSTANT) && (limbs(state, outputValue) == 4u64) && (wideY == 0u64) && (wideZ == 0u64) && (overflow == 0u64) && (wideX != 0u64)) && (valueBits(state, y) <= (if (signedWord) { 63u64 } else { 64u64 })) && (valueLiteral(state, y, 0u64) >= 3u64))
+      if (inline128Const) {
         patchBranch(words, state, wideX, state[WORDCOUNT_S])
-      }
-      if ((wideY != 0u64)) {
-        patchBranch(words, state, wideY, state[WORDCOUNT_S])
-      }
-      if ((wideZ != 0u64)) {
-        patchBranch(words, state, wideZ, state[WORDCOUNT_S])
-      }
-      if ((overflow != 0u64)) {
-        patchBranch(words, state, overflow, state[WORDCOUNT_S])
-      }
-      callHelper(words, state, op, ((if (modular) { 3i64 } else { 2i64 })).truncU64())
-      if (true) {
-        var i: U64 = 0u64
-        for (fuel3 in 0u64 until 128u64) {
-          val tmp20 = limbs(state, outputValue)
-          if (!(i < tmp20)) { break }
+        val tooWide128: U64 = emitDiv128Const(words, state, outputValue, x, valueLiteral(state, y, 0u64), signedWord)
+        val done128: U64 = emitWord(words, state, A_B)
+        patchBranch(words, state, tooWide128, state[WORDCOUNT_S])
+        callHelper(words, state, op, 2u64)
+        for (i in 0u64 until 4u64) {
           emitLoadStore(words, state, A_LDR, valueReg(state, outputValue, i), A_SP, (CALL_RESULT +% (8u64 *% i)))
-          i = (i +% 1u64)
+        }
+        patchBranch(words, state, done128, state[WORDCOUNT_S])
+      } else {
+        if ((wideX != 0u64)) {
+          patchBranch(words, state, wideX, state[WORDCOUNT_S])
+        }
+        if ((wideY != 0u64)) {
+          patchBranch(words, state, wideY, state[WORDCOUNT_S])
+        }
+        if ((wideZ != 0u64)) {
+          patchBranch(words, state, wideZ, state[WORDCOUNT_S])
+        }
+        if ((overflow != 0u64)) {
+          patchBranch(words, state, overflow, state[WORDCOUNT_S])
+        }
+        callHelper(words, state, op, ((if (modular) { 3i64 } else { 2i64 })).truncU64())
+        if (true) {
+          var i: U64 = 0u64
+          for (fuel3 in 0u64 until 128u64) {
+            val tmp20 = limbs(state, outputValue)
+            if (!(i < tmp20)) { break }
+            emitLoadStore(words, state, A_LDR, valueReg(state, outputValue, i), A_SP, (CALL_RESULT +% (8u64 *% i)))
+            i = (i +% 1u64)
+          }
         }
       }
       patchBranch(words, state, done, state[WORDCOUNT_S])
@@ -2800,6 +3031,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
   state[VALUECOUNT_S] = 0u64
   state[NEED_S] = (initialB.need).truncU64()
   state[USED_S] = 0u64
+  state[LASTMUL_PROD_S] = 128u64
   val memNeed: U64 = (initialB.need).truncU64() -% entryCarry
   for (i in 0u64 until (initialB.need).truncU64()) {
     if ((i < memNeed)) {
