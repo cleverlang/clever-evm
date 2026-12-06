@@ -59,8 +59,8 @@ private const MEMORY: U64 = 25u64
 private const INPUT: U64 = 26u64
 private const INPUT_LEN: U64 = 27u64
 private const FRAME_BYTES: U64 = 4096u64
-private const LINK_SAVE: U64 = 80u64
-private const CALL_SAVE: U64 = 96u64
+private const LINK_SAVE: U64 = JIT_LINK_SAVE
+private const CALL_SAVE: U64 = JIT_CALL_SAVE
 private const CALL_ARGS: U64 = 224u64
 private const CALL_RESULT: U64 = 416u64
 private const SPILLS: U64 = 448u64
@@ -381,9 +381,24 @@ private fun addImm(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, dest: U
   }
 }
 
+// Keep a live virtual value in x30 separate from the saved entry link.
+private fun preserveCallLink(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64) {
+  if ((state[USED_S] & (1u64 << 30u64)) != 0u64) {
+    emitLoadStore(words, state, op, 30u64, A_SP, JIT_CALL_LINK_SAVE)
+  }
+}
+
+private fun emitCallHelper(words: &mut Slice<U32>, state: &mut Array<U64, 2048>) {
+  preserveCallLink(words, state, A_STR)
+  emitWord(words, state, (0xd63f0000u64 | (T0 << 5u64)))
+  preserveCallLink(words, state, A_LDR)
+}
+
 private fun emitBl(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, targetWord: U64) {
+  preserveCallLink(words, state, A_STR)
   val delta: I64 = targetWord.truncI64() -% state[WORDCOUNT_S].truncI64()
   emitWord(words, state, (0x94000000u64 | (delta.truncU64() & 0x3ffffffu64)))
+  preserveCallLink(words, state, A_LDR)
 }
 
 private fun emitKeccakExtract(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
@@ -722,12 +737,12 @@ private fun spill(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64)
 }
 
 private fun allocateReg(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64): U64 {
-  val pool: U64 = 0x1000fffdu64
+  val pool: U64 = 0x5000fffdu64
   var freeRegs: U64 = (pool & (state[USED_S] ^ 0xffffffffffffffffu64))
   if (freeRegs == 0u64) {
     var victim: U64 = 128u64
     var regs: U64 = state[USED_S]
-    for (fuel in 0u64 until 16u64) {
+    for (fuel in 0u64 until 17u64) {
       if (regs == 0u64) { break }
       val reg: U64 = ctz(regs)
       regs = regs & (regs -% 1u64)
@@ -2131,7 +2146,7 @@ private fun callHelperEx(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, o
   loadImmediate(words, state, 2u64, op)
   emitMove(words, state, 3u64, GAS)
   emitMove(words, state, 4u64, MSIZE)
-  emitWord(words, state, (0xd63f0000u64 | (T0 << 5u64)))
+  emitCallHelper(words, state)
   emitMove(words, state, T1, 0u64)
   if (true) {
     var bits: U64 = live
@@ -2447,7 +2462,7 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
       emitMove(words, state, 0u64, ADDR)
       emitImm(words, state, A_ADD, 1u64, A_SP, CALL_RESULT)
       loadImmediate(words, state, 2u64, cLen)
-      emitWord(words, state, (0xd63f0000u64 | (T0 << 5u64)))
+      emitCallHelper(words, state)
       bits = live
       for (fuel4 in 0u64 until 16u64) {
         if (!(bits != 0u64)) { break }
@@ -2568,7 +2583,7 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
     emitMove(words, state, 2u64, TARGET)
     emitMove(words, state, 0u64, ADDR)
     emitImm(words, state, A_ADD, 1u64, A_SP, CALL_RESULT)
-    emitWord(words, state, (0xd63f0000u64 | (T0 << 5u64)))
+    emitCallHelper(words, state)
     bits = live
     for (fuel4 in 0u64 until 16u64) {
       if (!(bits != 0u64)) { break }

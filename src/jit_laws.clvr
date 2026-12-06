@@ -252,7 +252,7 @@ fun carryRegsDisjoint(): Bool {
 }
 
 fun spillFrameLayoutOk(): Bool {
-  if (JIT_LINK_SAVE + 8u64 > JIT_CALL_SAVE) { return false }
+  if (JIT_LINK_SAVE + 8u64 > JIT_CALL_LINK_SAVE || JIT_CALL_LINK_SAVE + 8u64 > JIT_CALL_SAVE) { return false }
   if (JIT_CALL_SAVE + 128u64 > JIT_CALL_ARGS) { return false }
   if (JIT_CALL_ARGS + 192u64 > JIT_CALL_RESULT) { return false }
   if (JIT_CALL_RESULT + 32u64 > JIT_SPILLS) { return false }
