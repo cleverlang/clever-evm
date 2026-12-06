@@ -4900,7 +4900,7 @@ private fun isLeafCallee(code: &Slice<U8>, table: &Slice<U64>, start: U64, len: 
 private fun canInlineJump(state: &Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
                           entries: &Slice<U32>, bitmap: &Slice<U64>,
                           visitedPcs: &Array<U64, 16>, visitedCount: U64,
-                          initialBegin: U64, curBegin: U64, targetPc: U64,
+                          initialBegin: U64, curBegin: U64, returnPc: U64, targetPc: U64,
                           postHeight: U64, stubCount: U64, stubPoolUsed: U64,
                           maxCheckedGrowth: I64, inlinedOps: U64, isReturnJump: Bool): Bool {
   val len: U64 = state[CODELENGTH_S]
@@ -4931,7 +4931,18 @@ private fun canInlineJump(state: &Array<U64, 2048>, code: &Slice<U8>, table: &Sl
     return false
   }
   if (!isReturnJump && !isLeafCallee(code, table, targetPc, len, b1)) {
-    return false
+    if (!isTarget(state, bitmap, returnPc)) { return false }
+    var hasContinuation = false
+    for (depth in 0u64 until 17u64) {
+      if (depth >= postHeight) { break }
+      val id = state[STACK_S + ((postHeight -% 1u64 -% depth) & 127u64)]
+      if (valueBacking(state, id) == CONSTANT && valueBits(state, id) <= 64u64 &&
+          valueLiteral(state, id, 0u64) == returnPc) {
+        hasContinuation = true
+        break
+      }
+    }
+    if (!hasContinuation) { return false }
   }
   if (!isReturnJump && ((state[SEG_S] +% 2u64) >= MAX_SEGMENTS)) {
     return false
@@ -5485,7 +5496,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                     val repeat = loopTrace && !repeatedTrace && tgtPc == initialB.begin &&
                       seg +% 4u64 < MAX_SEGMENTS &&
                       canContinueToTakenBody(state, code, table, entries, bitmap, tgtPc, nextH, stubCount, stubPoolUsed, maxCheckedGrowth)
-                    if (repeat || (!isRotSelf && canInlineJump(state, code, table, entries, bitmap, visitedPcs, visitedCount, initialB.begin, curBegin, tgtPc, nextH, stubCount, stubPoolUsed, maxCheckedGrowth, inlinedOps, isRetJump))) {
+                    if (repeat || (!isRotSelf && canInlineJump(state, code, table, entries, bitmap, visitedPcs, visitedCount, initialB.begin, curBegin, curLast, tgtPc, nextH, stubCount, stubPoolUsed, maxCheckedGrowth, inlinedOps, isRetJump))) {
                       repeatedTrace = repeatedTrace || repeat
                       val p = popValue(state)
                       unpin(state, p)
