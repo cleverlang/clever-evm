@@ -4084,11 +4084,11 @@ private fun signextend(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, v: 
 
 private fun shiftOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, initialOp: U64) {
   var op = initialOp
-  val ai: U64 = popValue(state)
+  val shiftIndex: U64 = popValue(state)
   val bi: U64 = popValue(state)
-  val shiftIndex: U64 = materialize(words, state, ai)
-  val v: U64 = materialize(words, state, bi)
   val fixed: Bool = (valueBacking(state, shiftIndex) == CONSTANT)
+  if (!fixed) { materialize(words, state, shiftIndex) }
+  val v: U64 = materialize(words, state, bi)
   val limit: U64 = ((if (((op == OP_BYTE) || (op == OP_SIGNEXTEND))) { 32i64 } else { 256i64 })).truncU64()
   val n: U64 = (if (((valueBits(state, shiftIndex) > 64u64) || (valueLiteral(state, shiftIndex, 0u64) >= limit))) { limit } else { valueLiteral(state, shiftIndex, 0u64) })
   if (((op == OP_BYTE) && fixed)) {
@@ -4215,7 +4215,7 @@ private fun shiftOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, initia
       }
     }
   }
-  unpin(state, ai)
+  unpin(state, shiftIndex)
   unpin(state, bi)
 }
 
