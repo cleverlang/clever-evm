@@ -47,6 +47,9 @@ inline fun jitEncodeTbz(isNonZero: Bool, reg: U64, bit: U64, imm14: U64): U64 =
 inline fun jitEncodeCsel(d: U64, n: U64, m: U64, cond: U64): U64 =
   ((((0x9a800000u64 | (m << 16u64)) | (cond << 12u64)) | (n << 5u64)) | d)
 
+inline fun jitEncodeCcmpEq(n: U64, m: U64): U64 =
+  0xfa400000u64 | (m << 16u64) | (n << 5u64)
+
 // Inline 1-word and 2-word quadratic memory expansion gas deltas emitted by growOneWord
 inline fun jitGrow1Gas(w: U64): U64 =
   ((((w *% w) & 511u64) +% (w << 1u64) +% 1u64) >> 9u64) +% 3u64

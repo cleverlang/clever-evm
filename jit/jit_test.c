@@ -152,6 +152,20 @@ int main(void) {
     outcome(&f, 15, 1, 79, 0);
     assert(f.stack[0] == UINT64_C(0x8000000000000000));
     assert(!(f.stack[1] | f.stack[2] | f.stack[3]));
+
+    /* With signed arithmetic in the frame, MUL still handles two wide inputs. */
+    const uint8_t wide_mul[] = {
+        0x60, 1, 0x60, 1, 0x05, 0x50, 0x5f, 0x35,
+        0x68, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x02, 0
+    };
+    load(&f, wide_mul, sizeof(wide_mul));
+    memset(f.input, 0, sizeof(f.input));
+    f.input[23] = 1;
+    f.input[31] = 3;
+    assert(run(&f, sizeof(wide_mul), 100) == 0);
+    outcome(&f, 19, 1, 74, 0);
+    assert(f.stack[0] == 3 && f.stack[1] == 4 && f.stack[2] == 1 && f.stack[3] == 0);
+
     puts("jit_test: resume, gas, stack, memory, division, jump bitmap and code identity ok");
     return 0;
 }

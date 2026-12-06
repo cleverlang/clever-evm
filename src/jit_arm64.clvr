@@ -2856,49 +2856,23 @@ private fun emitMulSlows(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
     val on: U64 = (metaLimbs >> 16u64) & 255u64
     val isU64First: Bool = (mulMeta[(m +% 15u64) & 255u64] != 0u64)
     patchBranch(words, state, branchWord, state[WORDCOUNT_S])
-    if (isU64First) {
-      // Entry from u64-first mul(): T1 holds y1|y2|y3, T0 holds x1|x2|x3.
-      val notU64Y: U64 = emitWord(words, state, (A_CBNZ | T1))
-      mulLimbRegs(words, state, or, on, yr[0], xr, xn)
-      val b1: U64 = emitWord(words, state, A_B)
-      patchBranch(words, state, b1, rejoinWord)
-      patchBranch(words, state, notU64Y, state[WORDCOUNT_S])
-      val notU64X: U64 = emitWord(words, state, (A_CBNZ | T0))
-      mulLimbRegs(words, state, or, on, xr[0], yr, yn)
-      val b2: U64 = emitWord(words, state, A_B)
-      patchBranch(words, state, b2, rejoinWord)
-      patchBranch(words, state, notU64X, state[WORDCOUNT_S])
-    } else {
-      // Entry from sext64-first mul(): T0=(x1^sx)|.., T1=(y1^sy)|..
-      emitShift(words, state, A_ASRV, ADDR, yr[0], 63u64)
-      emitReg(words, state, A_ORR, ADDR, ADDR, T1)
-      val tryX: U64 = emitWord(words, state, (A_CBNZ | ADDR))
-      mulLimbRegs(words, state, or, on, yr[0], xr, xn)
-      val b1: U64 = emitWord(words, state, A_B)
-      patchBranch(words, state, b1, rejoinWord)
-      patchBranch(words, state, tryX, state[WORDCOUNT_S])
-      emitShift(words, state, A_ASRV, ADDR, xr[0], 63u64)
-      emitReg(words, state, A_ORR, ADDR, ADDR, T0)
-      val tryU: U64 = emitWord(words, state, (A_CBNZ | ADDR))
-      mulLimbRegs(words, state, or, on, xr[0], yr, yn)
-      val b2: U64 = emitWord(words, state, A_B)
-      patchBranch(words, state, b2, rejoinWord)
-      patchBranch(words, state, tryU, state[WORDCOUNT_S])
+    // Only the unsigned fast guard has already formed the upper-limb masks.
+    if (!isU64First) {
       emitReg(words, state, A_ORR, T0, xr[1], xr[2])
       emitReg(words, state, A_ORR, T0, T0, xr[3])
       emitReg(words, state, A_ORR, T1, yr[1], yr[2])
       emitReg(words, state, A_ORR, T1, T1, yr[3])
-      val wideX: U64 = emitWord(words, state, (A_CBNZ | T0))
-      mulLimbRegs(words, state, or, on, xr[0], yr, yn)
-      val b3: U64 = emitWord(words, state, A_B)
-      patchBranch(words, state, b3, rejoinWord)
-      patchBranch(words, state, wideX, state[WORDCOUNT_S])
-      val wideY: U64 = emitWord(words, state, (A_CBNZ | T1))
-      mulLimbRegs(words, state, or, on, yr[0], xr, xn)
-      val b4: U64 = emitWord(words, state, A_B)
-      patchBranch(words, state, b4, rejoinWord)
-      patchBranch(words, state, wideY, state[WORDCOUNT_S])
     }
+    val notU64Y: U64 = emitWord(words, state, (A_CBNZ | T1))
+    mulLimbRegs(words, state, or, on, yr[0], xr, xn)
+    val yDone: U64 = emitWord(words, state, A_B)
+    patchBranch(words, state, yDone, rejoinWord)
+    patchBranch(words, state, notU64Y, state[WORDCOUNT_S])
+    val notU64X: U64 = emitWord(words, state, (A_CBNZ | T0))
+    mulLimbRegs(words, state, or, on, xr[0], yr, yn)
+    val xDone: U64 = emitWord(words, state, A_B)
+    patchBranch(words, state, xDone, rejoinWord)
+    patchBranch(words, state, notU64X, state[WORDCOUNT_S])
     for (k in 0u64 until on) {
       emitMove(words, state, or[k & 3u64], A_ZR)
     }
@@ -2930,6 +2904,19 @@ private fun emitMulSlows(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
     val b5: U64 = emitWord(words, state, A_B)
     patchBranch(words, state, b5, rejoinWord)
   }
+}
+
+// CCMP with NZCV=0 keeps Z clear after any mismatching high limb.
+private fun compareSignExtension(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64, chain: Bool) {
+  emitShift(words, state, A_ASRV, ADDR, valueReg(state, id, 0u64), 63u64)
+  val high: U64 = valueReg(state, id, 1u64)
+  if (chain) {
+    emitWord(words, state, jitEncodeCcmpEq(high, ADDR))
+  } else {
+    emitReg(words, state, A_SUBS, A_ZR, high, ADDR)
+  }
+  emitWord(words, state, jitEncodeCcmpEq(valueReg(state, id, 2u64), ADDR))
+  emitWord(words, state, jitEncodeCcmpEq(valueReg(state, id, 3u64), ADDR))
 }
 
 private fun mul(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, mulMeta: &mut Array<U64, 256>, mulCount: &mut U64, outputValue: U64, x: U64, y: U64) {
@@ -2967,34 +2954,9 @@ private fun mul(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, mulMeta: &
         emitMove(words, state, valueReg(state, outputValue, 3u64), valueReg(state, outputValue, 2u64))
         return
       }
-      if (xS64) {
-        emitMove(words, state, T0, A_ZR)
-      } else {
-        emitShift(words, state, A_ASRV, ADDR, valueReg(state, x, 0u64), 63u64)
-        emitReg(words, state, A_EOR, T0, valueReg(state, x, 1u64), ADDR)
-        emitReg(words, state, A_EOR, TARGET, valueReg(state, x, 2u64), ADDR)
-        emitReg(words, state, A_ORR, T0, T0, TARGET)
-        emitReg(words, state, A_EOR, TARGET, valueReg(state, x, 3u64), ADDR)
-        emitReg(words, state, A_ORR, T0, T0, TARGET)
-      }
-      if (yS64) {
-        emitMove(words, state, T1, A_ZR)
-      } else {
-        emitShift(words, state, A_ASRV, ADDR, valueReg(state, y, 0u64), 63u64)
-        emitReg(words, state, A_EOR, T1, valueReg(state, y, 1u64), ADDR)
-        emitReg(words, state, A_EOR, TARGET, valueReg(state, y, 2u64), ADDR)
-        emitReg(words, state, A_ORR, T1, T1, TARGET)
-        emitReg(words, state, A_EOR, TARGET, valueReg(state, y, 3u64), ADDR)
-        emitReg(words, state, A_ORR, T1, T1, TARGET)
-      }
-      if (xS64) {
-        slowBranch = emitWord(words, state, (A_CBNZ | T1))
-      } else if (yS64) {
-        slowBranch = emitWord(words, state, (A_CBNZ | T0))
-      } else {
-        emitReg(words, state, A_ORR, ADDR, T0, T1)
-        slowBranch = emitWord(words, state, (A_CBNZ | ADDR))
-      }
+      if (!xS64) { compareSignExtension(words, state, x, false) }
+      if (!yS64) { compareSignExtension(words, state, y, !xS64) }
+      slowBranch = emitWord(words, state, (A_BCOND | A_NE))
       emitReg(words, state, A_MUL, valueReg(state, outputValue, 0u64), valueReg(state, x, 0u64), valueReg(state, y, 0u64))
       emitReg(words, state, A_SMULH, valueReg(state, outputValue, 1u64), valueReg(state, x, 0u64), valueReg(state, y, 0u64))
       emitShift(words, state, A_ASRV, valueReg(state, outputValue, 2u64), valueReg(state, outputValue, 1u64), 63u64)

@@ -1057,6 +1057,23 @@ law jit_encode_csel_roundtrip(d: U64, n: U64, m: U64, cond: U64):
   }
   proof by bv
 
+law jit_encode_ccmp_eq_roundtrip(n: U64, m: U64):
+  if (n >= 32u64 || m >= 32u64) { true } else {
+    val w = jitEncodeCcmpEq(n, m)
+    (w & 0xffe0fc1fu64) == 0xfa400000u64 &&
+      ((w >> 5u64) & 31u64) == n && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_ccmp_signed_word_guard(previousEqual: Bool, lo: U64, hi1: U64, hi2: U64, hi3: U64): {
+  val sign = 0u64 -% (lo >> 63u64)
+  val z1 = if (previousEqual) { hi1 == sign } else { false }
+  val z2 = if (z1) { hi2 == sign } else { false }
+  val z3 = if (z2) { hi3 == sign } else { false }
+  z3 == (previousEqual && (((hi1 ^ sign) | (hi2 ^ sign) | (hi3 ^ sign)) == 0u64))
+}
+  proof by bv
+
 // ==== 10. Tier-3 ARMv8.2 SHA-3 Encoders & Loop-Narrowing Soundness Laws ====
 
 law jit_encode_eor3_roundtrip(d: U64, n: U64, m: U64, a: U64):
