@@ -1,5 +1,22 @@
 /* Included in the generated interpreter's C translation unit, after its
  * helper declarations. Values use the interpreter's little-endian limbs. */
+static _Thread_local CleverJitHotSlot jit_hot_table[512];
+static _Thread_local uint64_t jit_frame_epoch = 0;
+
+static inline void jit_hot_put(CleverJitFrame *f, uint64_t acct,
+                               uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
+                               uint8_t *e) {
+    if (!f->hot_slots || !f->hot_epoch) return;
+    CleverJitHotSlot *hs = &f->hot_slots[(acct ^ k0) & 511u];
+    hs->epoch = f->hot_epoch;
+    hs->acct = acct;
+    hs->entry = e;
+    hs->key[0] = k0;
+    hs->key[1] = k1;
+    hs->key[2] = k2;
+    hs->key[3] = k3;
+}
+
 static bool jit_fits64(const uint8_t *value) {
     return !(clv_ld64(value + 8) | clv_ld64(value + 16) | clv_ld64(value + 24));
 }
@@ -48,10 +65,10 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
                             uint8_t *result, uint64_t gas, bool store) {
     if (store && (gas <= 2300 || clv_ld64(f->context + 13 * 8))) return UINT64_MAX;
     uint64_t acct = clv_ld64(f->context + 11 * 8);
+    uint64_t k0 = clv_ld64(key), k1 = clv_ld64(key + 8), k2 = clv_ld64(key + 16), k3 = clv_ld64(key + 24);
     uint64_t slot;
     if (f->storage_mask) {
-        slot = jit_tfind_fast(f->storage, f->storage_mask, acct,
-                              clv_ld64(key), clv_ld64(key + 8), clv_ld64(key + 16), clv_ld64(key + 24));
+        slot = jit_tfind_fast(f->storage, f->storage_mask, acct, k0, k1, k2, k3);
     } else {
         slot = jit_tFind(f->storage, f->storage_len, acct, key, false);
     }
@@ -69,6 +86,7 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
             jit_journal(f, count, slot, flags | 2);
             clv_st64(f->journal, count + 1);
         }
+        jit_hot_put(f, acct, k0, k1, k2, k3, e);
         __builtin_memcpy(result, e + 48, 32);
         return cost;
     }
@@ -78,6 +96,11 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
     uint64_t o0 = clv_ld64(orig), o1 = clv_ld64(orig + 8), o2 = clv_ld64(orig + 16), o3 = clv_ld64(orig + 24);
     uint64_t n0 = clv_ld64(value), n1 = clv_ld64(value + 8), n2 = clv_ld64(value + 16), n3 = clv_ld64(value + 24);
     bool cEqN = ((c0 ^ n0) | (c1 ^ n1) | (c2 ^ n2) | (c3 ^ n3)) == 0;
+    if (cEqN && !cold) {
+        if (gas < 100) return UINT64_MAX;
+        jit_hot_put(f, acct, k0, k1, k2, k3, e);
+        return 100;
+    }
     uint64_t cost = cold ? 2100 : 0;
     int64_t refund = 0;
     if (cEqN) {
@@ -101,28 +124,39 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
         }
     }
     if (gas < cost) return UINT64_MAX;
-    unsigned writes = cold + 4;
-    if (!f->journal_len) return UINT64_MAX;
-    uint64_t count = clv_ld64(f->journal);
-    if (count > f->journal_cap || f->journal_cap - count < writes) return UINT64_MAX;
-    uint8_t *rec = f->journal + 8 + count * 24;
-    if (cold) {
-        clv_st64(rec, 0);
-        clv_st64(rec + 8, slot);
-        clv_st64(rec + 16, flags);
-        clv_st64(e, flags | 2);
-        rec += 24;
+    bool already_dirty = !cold && f->hot_epoch && (clv_ld64(e + 112) == f->hot_epoch);
+    if (!already_dirty) {
+        unsigned writes = cold + (cEqN ? 0 : 4);
+        if (writes) {
+            if (!f->journal_len) return UINT64_MAX;
+            uint64_t count = clv_ld64(f->journal);
+            if (count > f->journal_cap || f->journal_cap - count < writes) return UINT64_MAX;
+            uint8_t *rec = f->journal + 8 + count * 24;
+            if (cold) {
+                clv_st64(rec, 0);
+                clv_st64(rec + 8, slot);
+                clv_st64(rec + 16, flags);
+                clv_st64(e, flags | 2);
+                rec += 24;
+            }
+            if (!cEqN) {
+                clv_st64(rec, 0);      clv_st64(rec + 8, slot + 6); clv_st64(rec + 16, c0);
+                clv_st64(rec + 24, 0); clv_st64(rec + 32, slot + 7); clv_st64(rec + 40, c1);
+                clv_st64(rec + 48, 0); clv_st64(rec + 56, slot + 8); clv_st64(rec + 64, c2);
+                clv_st64(rec + 72, 0); clv_st64(rec + 80, slot + 9); clv_st64(rec + 88, c3);
+                if (f->hot_epoch) clv_st64(e + 112, f->hot_epoch);
+            }
+            clv_st64(f->journal, count + writes);
+        }
     }
-    clv_st64(rec, 0);      clv_st64(rec + 8, slot + 6); clv_st64(rec + 16, c0);
-    clv_st64(rec + 24, 0); clv_st64(rec + 32, slot + 7); clv_st64(rec + 40, c1);
-    clv_st64(rec + 48, 0); clv_st64(rec + 56, slot + 8); clv_st64(rec + 64, c2);
-    clv_st64(rec + 72, 0); clv_st64(rec + 80, slot + 9); clv_st64(rec + 88, c3);
-    clv_st64(e + 48, n0);
-    clv_st64(e + 56, n1);
-    clv_st64(e + 64, n2);
-    clv_st64(e + 72, n3);
-    clv_st64(f->journal, count + writes);
+    if (!cEqN) {
+        clv_st64(e + 48, n0);
+        clv_st64(e + 56, n1);
+        clv_st64(e + 64, n2);
+        clv_st64(e + 72, n3);
+    }
     if (refund) clv_st64(f->context + 4 * 8, clv_ld64(f->context + 4 * 8) + (uint64_t)refund);
+    jit_hot_put(f, acct, k0, k1, k2, k3, e);
     return cost;
 }
 
@@ -206,6 +240,49 @@ static uint64_t jit_memory(CleverJitFrame *f, uint8_t *args, unsigned op,
     return gas - left;
 }
 
+static inline __uint128_t jit_udiv128_by_32(uint64_t hi, uint64_t lo, uint64_t d) {
+    uint64_t w3 = hi >> 32;
+    uint64_t q3 = w3 / d, r = w3 - q3 * d;
+    uint64_t t2 = (r << 32) | (uint32_t)hi;
+    uint64_t q2 = t2 / d; r = t2 - q2 * d;
+    uint64_t t1 = (r << 32) | (lo >> 32);
+    uint64_t q1 = t1 / d; r = t1 - q1 * d;
+    uint64_t t0 = (r << 32) | (uint32_t)lo;
+    uint64_t q0 = t0 / d;
+    return ((__uint128_t)((q3 << 32) | q2) << 64) | ((q1 << 32) | q0);
+}
+
+static bool jit_div192(uint8_t *out, const uint8_t *x, const uint8_t *y) {
+    if (clv_ld64(x + 24) | clv_ld64(y + 16) | clv_ld64(y + 24)) return false;
+    uint64_t y1 = clv_ld64(y + 8);
+    if (!y1) return false;
+    uint64_t x0 = clv_ld64(x), x1 = clv_ld64(x + 8), x2 = clv_ld64(x + 16);
+    uint64_t y0 = clv_ld64(y);
+    __uint128_t uhi = ((__uint128_t)x2 << 64) | x1;
+    __uint128_t v = ((__uint128_t)y1 << 64) | y0;
+    if (uhi >= v) return false;
+    unsigned s = (unsigned)__builtin_clzll(y1);
+    uint64_t vn1 = (y1 << s) | (s ? (y0 >> (64 - s)) : 0);
+    uint64_t un2 = (x2 << s) | (s ? (x1 >> (64 - s)) : 0);
+    uint64_t un1 = (x1 << s) | (s ? (x0 >> (64 - s)) : 0);
+    uint64_t qhat = (un2 >= vn1) ? UINT64_MAX : (uint64_t)((((__uint128_t)un2 << 64) | un1) / vn1);
+    /* Exact 192-bit compare: while qhat * v > u, decrement qhat (at most twice). */
+    for (;;) {
+        __uint128_t p01 = (__uint128_t)qhat * y0;
+        __uint128_t p12 = (__uint128_t)qhat * y1 + (p01 >> 64);
+        uint64_t p0 = (uint64_t)p01;
+        uint64_t p1 = (uint64_t)p12;
+        uint64_t p2 = (uint64_t)(p12 >> 64);
+        if (p2 < x2 || (p2 == x2 && (p1 < x1 || (p1 == x1 && p0 <= x0)))) break;
+        --qhat;
+    }
+    clv_st64(out, qhat);
+    clv_st64(out + 8, 0);
+    clv_st64(out + 16, 0);
+    clv_st64(out + 24, 0);
+    return true;
+}
+
 static bool jit_div128(uint8_t *out, const uint8_t *x, const uint8_t *y, bool sign) {
     uint64_t x0 = clv_ld64(x), x1 = clv_ld64(x + 8);
     uint64_t y0 = clv_ld64(y), y1 = clv_ld64(y + 8);
@@ -220,8 +297,15 @@ static bool jit_div128(uint8_t *out, const uint8_t *x, const uint8_t *y, bool si
     if (yn) b = 0 - b;
     __uint128_t quotient = 0;
     if (b) {
-        if ((a >> 64) == 0 && (b >> 64) == 0) quotient = (uint64_t)a / (uint64_t)b;
-        else quotient = a / b;
+        if ((b >> 64) == 0) {
+            uint64_t b0 = (uint64_t)b;
+            uint64_t a1 = (uint64_t)(a >> 64), a0 = (uint64_t)a;
+            if (a1 == 0) quotient = a0 / b0;
+            else if (b0 <= UINT32_MAX) quotient = jit_udiv128_by_32(a1, a0, b0);
+            else quotient = a / b0;
+        } else {
+            quotient = a / b;
+        }
     }
     uint64_t extension = 0;
     if (xn != yn && quotient) {
@@ -243,7 +327,7 @@ static uint64_t jit_helper(CleverJitFrame *f, uint8_t *args, unsigned op,
     uint8_t *x = args, *y = args + 32, *z = args + 64, *out = args + 192;
     switch (op) {
     case 0x04:
-        if (!jit_div128(out, x, y, false)) jit_div256(out, x, y);
+        if (!jit_div128(out, x, y, false) && !jit_div192(out, x, y)) jit_div256(out, x, y);
         return 0;
     case 0x05:
         if (!jit_div128(out, x, y, true)) jit_sdiv256(out, x, y);
@@ -252,6 +336,30 @@ static uint64_t jit_helper(CleverJitFrame *f, uint8_t *args, unsigned op,
     case 0x07: jit_smod256(out, x, y); return 0;
     case 0x08: jit_addmod256(out, x, y, z); return 0;
     case 0x09: jit_mulmod256Cached(out, x, y, z, f->modulus_cache); return 0;
+    case 0x20: {
+        if (jit_fits64(y)) {
+            uint64_t n = clv_ld64(y);
+            if (n <= UINT32_MAX) {
+                uint64_t extra = ((n + 31) >> 5) * 6;
+                if (gas >= extra) {
+                    if (!n) {
+                        f->msize = msize;
+                        jit_keccak256Of(out, f->memory, f->memory_len, 0, 0);
+                        return 0;
+                    }
+                    if (jit_fits64(x)) {
+                        uint64_t off = clv_ld64(x);
+                        if (off <= msize && n <= msize - off) {
+                            f->msize = msize;
+                            jit_keccak256Of(out, f->memory, f->memory_len, off, n);
+                            return extra;
+                        }
+                    }
+                }
+            }
+        }
+        return jit_memory(f, args, op, gas, msize);
+    }
     case 0x54:
     case 0x55: return jit_storage(f, x, y, out, gas, op == 0x55);
     case 0xa0:

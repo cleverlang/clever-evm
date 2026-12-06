@@ -21,7 +21,16 @@ FIELD_AT(jumps, 72);
 FIELD_AT(image, 80);
 FIELD_AT(helper, 88);
 FIELD_AT(memory_len, 112);
+FIELD_AT(hot_slots, 216);
+FIELD_AT(hot_epoch, 224);
+FIELD_AT(self_acct, 232);
+FIELD_AT(is_static, 240);
 #undef FIELD_AT
+_Static_assert(sizeof(CleverJitHotSlot) == 64, "JIT hot slot size");
+_Static_assert(offsetof(CleverJitHotSlot, epoch) == 0, "JIT hot slot epoch");
+_Static_assert(offsetof(CleverJitHotSlot, acct) == 8, "JIT hot slot acct");
+_Static_assert(offsetof(CleverJitHotSlot, entry) == 16, "JIT hot slot entry");
+_Static_assert(offsetof(CleverJitHotSlot, key) == 32, "JIT hot slot key");
 
 struct CleverJitProgram {
     uint8_t *code;

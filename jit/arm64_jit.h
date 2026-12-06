@@ -6,6 +6,15 @@
 
 typedef struct CleverJitProgram CleverJitProgram;
 
+/* 64-byte direct-mapped hot storage slot cache entry (per-evmResume epoch). */
+typedef struct {
+    uint64_t epoch;
+    uint64_t acct;
+    uint8_t *entry;
+    uint64_t pad;
+    uint64_t key[4];
+} CleverJitHotSlot;
+
 /* Frame state shared with generated code. Gas, PC, SP and MSIZE are published
  * before returning to the same interpreter loop that entered native code. */
 typedef struct {
@@ -36,6 +45,10 @@ typedef struct {
     uint64_t ldata_len;
     uint64_t storage_mask;
     uint64_t journal_cap;
+    CleverJitHotSlot *hot_slots;
+    uint64_t hot_epoch;
+    uint64_t self_acct;
+    uint64_t is_static;
 } CleverJitFrame;
 
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,

@@ -62,7 +62,11 @@ def integrate(source):
     .logs = v15_logs, .logs_len = v16_logs_len,
     .ldata = v17_ldata, .ldata_len = v18_ldata_len,
     .storage_mask = jit_st_mask,
-    .journal_cap = (v22_jr_len > 0) ? ((v22_jr_len - 1) / 3) : 0
+    .journal_cap = (v22_jr_len > 0) ? ((v22_jr_len - 1) / 3) : 0,
+    .hot_slots = jit_hot_table,
+    .hot_epoch = ++jit_frame_epoch,
+    .self_acct = clv_ld64({context} + 11 * 8),
+    .is_static = clv_ld64({context} + 13 * 8)
   }};
 #endif
 """
