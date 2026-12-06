@@ -267,6 +267,12 @@ fun spillFrameLayoutOk(): Bool {
 
 // ==== 1. Inline ARM64 Warm Dirty SSTORE Fast-Path Soundness (ALL 2^768 states!) ====
 
+private fun jitReverseWordBytes(a: U64): U64 {
+  val b = ((a & 0x00ff00ff00ff00ffu64) << 8u64) | ((a >> 8u64) & 0x00ff00ff00ff00ffu64)
+  val c = ((b & 0x0000ffff0000ffffu64) << 16u64) | ((b >> 16u64) & 0x0000ffff0000ffffu64)
+  (c << 32u64) | (c >> 32u64)
+}
+
 law jit_inline_sstore_exact(
   o0: U64, o1: U64, o2: U64, o3: U64,
   c0: U64, c1: U64, c2: U64, c3: U64,
@@ -1357,4 +1363,141 @@ law jit_log_zero_word_bounds(cursor: U64, size: U64):
   if (cursor >= size || (cursor & 31u64) != 0u64 || (size & 31u64) != 0u64) { true } else {
     cursor +% 32u64 > cursor && cursor +% 32u64 <= size
   }
+  proof by bv
+
+// ==== 10. CFG Width Joins and Carry Entry Guards ====
+
+law jit_cfg_width_join_upper_bound(a: U64, b: U64):
+  a <= jitJoinWidth(a, b) && b <= jitJoinWidth(a, b)
+  proof by bv
+
+law jit_cfg_carry_u64_guard(hi1: U64, hi2: U64, hi3: U64):
+  jitFitsCarryWidth(hi1, hi2, hi3, 1u64) == (hi1 == 0u64 && hi2 == 0u64 && hi3 == 0u64)
+  proof by bv
+
+law jit_cfg_carry_u128_guard(hi1: U64, hi2: U64, hi3: U64):
+  jitFitsCarryWidth(hi1, hi2, hi3, 2u64) == (hi2 == 0u64 && hi3 == 0u64)
+  proof by bv
+
+law jit_cfg_carry_append_preserves_fields(layout: U64, pos: U64, count: U64):
+  if (layout >= (1u64 << 28u64) || jitLayoutCount(layout) >= 12u64 || pos >= jitLayoutCount(layout) ||
+      count < 1u64 || count > 4u64) { true } else {
+    val oldCount = jitLayoutCount(layout)
+    val end = 4u64 +% (2u64 *% oldCount)
+    if ((layout >> (end & 63u64)) != 0u64) { true } else {
+      val next = jitLayoutAppend(layout, count)
+      jitLayoutCount(next) == oldCount +% 1u64 &&
+      jitLayoutLimbs(next, pos) == jitLayoutLimbs(layout, pos) &&
+      jitLayoutLimbs(next, oldCount) == count
+    }
+  }
+  proof by bv
+
+// ==== ARM64 Canonical Stack Copies ====
+
+law jit_encode_vector_pair_roundtrip(load: Bool, first: U64, second: U64, base: U64, scaled: U64):
+  if (first >= 32u64 || second >= 32u64 || base >= 32u64) {
+    true
+  } else {
+    val inst = jitEncodeVectorPair(load, first, second, base, scaled)
+    (inst & 31u64) == first && ((inst >> 5u64) & 31u64) == base &&
+    ((inst >> 10u64) & 31u64) == second && ((inst >> 15u64) & 127u64) == (scaled & 127u64) &&
+    ((inst >> 22u64) & 1u64) == (if (load) { 1u64 } else { 0u64 })
+  }
+  proof by bv
+
+law jit_cfg_carry_u64_partial_guard(lo: U64, hi1: U64, hi2: U64, hi3: U64, width: U64):
+  if (width == 0u64 || width >= 64u64) { true } else {
+    ((hi2 | hi3 | hi1 | (lo >> (width & 63u64))) == 0u64) ==
+    (hi3 == 0u64 && hi2 == 0u64 && hi1 == 0u64 && lo < (1u64 << (width & 63u64)))
+  }
+  proof by bv
+
+law jit_cfg_carry_u128_partial_guard(hi1: U64, hi2: U64, hi3: U64, width: U64):
+  if (width <= 64u64 || width >= 128u64) { true } else {
+    val shift = (width -% 64u64) & 63u64
+    ((hi2 | hi3 | (hi1 >> shift)) == 0u64) ==
+    (hi3 == 0u64 && hi2 == 0u64 && hi1 < (1u64 << shift))
+  }
+  proof by bv
+
+// ==== Multiplication and Folded Memory Loads ====
+
+law jit_encode_add_shifted_roundtrip(dest: U64, src: U64, shift: U64):
+  if (dest >= 32u64 || src >= 32u64 || shift >= 64u64) { true } else {
+    val inst = jitEncodeAddShifted(dest, src, shift)
+    (inst & 31u64) == dest && ((inst >> 5u64) & 31u64) == src &&
+    ((inst >> 16u64) & 31u64) == src && ((inst >> 10u64) & 63u64) == shift &&
+    (inst & 0xffe00000u64) == 0x8b000000u64
+  }
+  proof by bv
+
+law jit_mul_shift_add_mod64(x: U64, shift: U64):
+  if (shift >= 64u64) { true } else {
+    x *% (1u64 +% (1u64 << (shift & 63u64))) == x +% (x << (shift & 63u64))
+  }
+  proof by lean:
+    intro x shift
+    have identity (value distance : UInt64) :
+        value * (1 + ((1 : UInt64) <<< distance)) = value + (value <<< distance) := by
+      rw [UInt64.mul_add, UInt64.mul_one]
+      apply congrArg (value + ·)
+      apply UInt64.toBitVec_inj.mp
+      simp only [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, BitVec.shiftLeft_eq']
+      change value.toBitVec * ((1 : BitVec 64) <<< _) = value.toBitVec <<< _
+      rw [BitVec.shiftLeft_eq_mul_twoPow (1 : BitVec 64)]
+      change value.toBitVec * (1#64 * BitVec.twoPow 64 _) = _
+      rw [BitVec.one_mul, BitVec.mul_twoPow_eq_shiftLeft]
+    rw [identity x (shift &&& (63 : UInt64))]
+    simp
+
+law jit_mul_high_sar(lo: U64, hi: U64, shift: U64):
+  if (shift < 64u64 || shift >= 128u64) { true } else {
+    val result = sar256(U256(lo, hi, 0u64, 0u64), u256(shift))
+    eq256(result, u256(hi >> ((shift -% 64u64) & 63u64)))
+  }
+  proof by lean:
+    intro lo hi shift
+    by_cases low : shift < (64 : UInt64)
+    · simp [low]
+    by_cases high : shift ≥ (128 : UInt64)
+    · simp [low, high]
+    have lowNat : 64 ≤ shift.toNat := by
+      exact Nat.le_of_not_gt (fun h => low (UInt64.lt_iff_toNat_lt.mpr h))
+    have highNat : shift.toNat < 128 := by
+      exact Nat.lt_of_not_ge (fun h => high (UInt64.le_iff_toNat_le.mpr h))
+    have lowWord : (64 : UInt64) ≤ shift := UInt64.le_iff_toNat_le.mpr lowNat
+    have inRange : ¬shift ≥ (256 : UInt64) := by
+      intro h
+      have hNat := UInt64.le_iff_toNat_le.mp h
+      change 256 ≤ shift.toNat at hNat
+      omega
+    have limb : shift >>> (6 : UInt64) = 1 := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_shiftRight]
+      change shift.toNat >>> 6 = 1
+      rw [Nat.shiftRight_eq_div_pow]
+      change shift.toNat / 64 = 1
+      omega
+    have amount : (shift - (64 : UInt64)) &&& (63 : UInt64) = shift &&& (63 : UInt64) := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_and, UInt64.toNat_and, UInt64.toNat_sub_of_le _ _ lowWord]
+      change (shift.toNat - 64) &&& 63 = shift.toNat &&& 63
+      have mask (n : Nat) : n &&& 63 = n % 64 := Nat.and_two_pow_sub_one_eq_mod n 6
+      rw [mask, mask]
+      omega
+    delta «evm::sar256» «evm::shr256» «evm::shrSmall» «evm::fits64» «evm::u256» «evm::z256» «evm::eq256»
+    simp [low, high, inRange, limb, amount]
+    have maskTwice : shift &&& (63 : UInt64) &&& (63 : UInt64) = shift &&& (63 : UInt64) := by
+      rw [UInt64.and_assoc, UInt64.and_self]
+    split <;> simp_all
+
+law jit_u63_word_access_no_wrap(offset: U64):
+  if ((offset >> 63u64) != 0u64) { true } else { offset +% 32u64 >= offset }
+  proof by bv
+
+law jit_rev_preserves_sign_word(upper: U64, negative: Bool): {
+  val ext = if (negative) { 0xffffffffffffffffu64 } else { 0u64 }
+  (jitReverseWordBytes(upper) == ext) == (upper == ext)
+}
   proof by bv

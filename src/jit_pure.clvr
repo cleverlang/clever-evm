@@ -131,3 +131,30 @@ inline fun jitWordOverlap(a: U64, b: U64): Bool = a < b +% 32u64 && b < a +% 32u
 
 const JIT_HOT_INDEX_BITS: U64 = 13u64
 const JIT_HOT_ENTRY_SHIFT: U64 = 6u64
+
+// A carry layout describes a contiguous prefix of the stack, top first.
+// Four low bits hold the count and each following pair encodes limbs minus one.
+inline fun jitLayoutCount(layout: U64): U64 = layout & 15u64
+
+inline fun jitLayoutLimbs(layout: U64, pos: U64): U64 =
+  ((layout >> ((4u64 +% pos *% 2u64) & 63u64)) & 3u64) +% 1u64
+
+inline fun jitLayoutAppend(layout: U64, count: U64): U64 =
+  (layout +% 1u64) | ((count -% 1u64) << ((4u64 +% jitLayoutCount(layout) *% 2u64) & 63u64))
+
+inline fun jitJoinWidth(left: U64, right: U64): U64 = if (left > right) { left } else { right }
+
+inline fun jitFitsCarryWidth(hi1: U64, hi2: U64, hi3: U64, count: U64): Bool =
+  ((if (count == 1u64) { hi1 } else { 0u64 }) | hi2 | hi3) == 0u64
+
+inline fun jitLegacyLayout(count: U64): U64 =
+  count | (((1u64 << ((count *% 2u64) & 63u64)) -% 1u64) << 4u64)
+
+
+inline fun jitEncodeVectorPair(load: Bool, first: U64, second: U64, base: U64, scaledOffset: U64): U64 =
+  (if (load) { 0xad400000u64 } else { 0xad000000u64 }) |
+  ((scaledOffset & 127u64) << 15u64) |
+  ((second & 31u64) << 10u64) | ((base & 31u64) << 5u64) | (first & 31u64)
+inline fun jitEncodeAddShifted(dest: U64, src: U64, shift: U64): U64 =
+  0x8b000000u64 | ((src & 31u64) << 16u64) | ((shift & 63u64) << 10u64) |
+    ((src & 31u64) << 5u64) | (dest & 31u64)
