@@ -25,6 +25,7 @@ FIELD_AT(hot_slots, 216);
 FIELD_AT(hot_epoch, 224);
 FIELD_AT(self_acct, 232);
 FIELD_AT(is_static, 240);
+FIELD_AT(keccak_fast, 248);
 #undef FIELD_AT
 _Static_assert(sizeof(CleverJitHotSlot) == 64, "JIT hot slot size");
 _Static_assert(offsetof(CleverJitHotSlot, epoch) == 0, "JIT hot slot epoch");

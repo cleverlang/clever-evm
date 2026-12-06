@@ -147,31 +147,51 @@ fun jWord(t: &mut Slice<U64>, tid: U64, i: U64, v: U64, jr: &mut Slice<U64>): Bo
   true
 }
 
-// the four words t[b + o ..] = v, journaled (one entry a word); false when the journal is
-// full (nothing written then)
+// the four words t[b + o ..] = v, journaled (only changed limbs); false when the journal
+// lacks headroom for all four (nothing written then)
 fun jWord4(t: &mut Slice<U64>, tid: U64, b: U64, o: U64, v: U256, jr: &mut Slice<U64>): Bool {
   val p = b +% o
   if (p > t.len || t.len - p < 4u64 || jr.len < 13u64) { return false }
   val n = jr[0]
   if (n >= jr.len) { return false }
-  val e = 1u64 +% n *% 3u64
+  var e = 1u64 +% n *% 3u64
   if (e >= jr.len || jr.len - e < 12u64) { return false }
-  jr[e] = tid
-  jr[e + 1u64] = p
-  jr[e + 2u64] = t[p]
-  jr[e + 3u64] = tid
-  jr[e + 4u64] = p + 1u64
-  jr[e + 5u64] = t[p + 1u64]
-  jr[e + 6u64] = tid
-  jr[e + 7u64] = p + 2u64
-  jr[e + 8u64] = t[p + 2u64]
-  jr[e + 9u64] = tid
-  jr[e + 10u64] = p + 3u64
-  jr[e + 11u64] = t[p + 3u64]
-  jr[0] = n +% 4u64
-  t[p] = v.w0
-  t[p + 1u64] = v.w1
-  t[p + 2u64] = v.w2
-  t[p + 3u64] = v.w3
+  var added = 0u64
+  val o0 = t[p]
+  if (o0 != v.w0) {
+    jr[e] = tid
+    jr[e + 1u64] = p
+    jr[e + 2u64] = o0
+    t[p] = v.w0
+    e = e +% 3u64
+    added = added +% 1u64
+  }
+  val o1 = t[p + 1u64]
+  if (o1 != v.w1) {
+    jr[e] = tid
+    jr[e + 1u64] = p + 1u64
+    jr[e + 2u64] = o1
+    t[p + 1u64] = v.w1
+    e = e +% 3u64
+    added = added +% 1u64
+  }
+  val o2 = t[p + 2u64]
+  if (o2 != v.w2) {
+    jr[e] = tid
+    jr[e + 1u64] = p + 2u64
+    jr[e + 2u64] = o2
+    t[p + 2u64] = v.w2
+    e = e +% 3u64
+    added = added +% 1u64
+  }
+  val o3 = t[p + 3u64]
+  if (o3 != v.w3) {
+    jr[e] = tid
+    jr[e + 1u64] = p + 3u64
+    jr[e + 2u64] = o3
+    t[p + 3u64] = v.w3
+    added = added +% 1u64
+  }
+  if (added != 0u64) { jr[0] = n +% added }
   true
 }

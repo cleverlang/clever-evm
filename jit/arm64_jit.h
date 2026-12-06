@@ -49,6 +49,7 @@ typedef struct {
     uint64_t hot_epoch;
     uint64_t self_acct;
     uint64_t is_static;
+    uintptr_t keccak_fast;
 } CleverJitFrame;
 
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,

@@ -1,13 +1,13 @@
 /* Included in the generated interpreter's C translation unit, after its
  * helper declarations. Values use the interpreter's little-endian limbs. */
-static _Thread_local CleverJitHotSlot jit_hot_table[2048];
+static _Thread_local CleverJitHotSlot jit_hot_table[8192];
 static _Thread_local uint64_t jit_frame_epoch = 0;
 
 static inline void jit_hot_put(CleverJitFrame *f, uint64_t acct,
                                uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
                                uint8_t *e) {
     if (!f->hot_slots || !f->hot_epoch) return;
-    CleverJitHotSlot *hs = &f->hot_slots[(acct ^ k0) & 2047u];
+    CleverJitHotSlot *hs = &f->hot_slots[(acct ^ k0) & 8191u];
     hs->epoch = f->hot_epoch;
     hs->acct = acct;
     hs->entry = e;
@@ -24,6 +24,37 @@ static bool jit_fits64(const uint8_t *value) {
 static void jit_hash(uint8_t *out, const uint8_t *mem, uint64_t size,
                      uint64_t off, uint64_t len) {
     jit_keccak256Of(out, mem, size, off, len);
+}
+
+/* Direct single-block Keccak-256 fast path (len < 136, caller guarantees in-bounds). */
+static void jit_keccak_short(uint8_t *out, const uint8_t *src, uint64_t len) {
+    uint64_t s[25] = {0};
+    if (len == 64) {
+        __builtin_memcpy(s, src, 64);
+        s[8] = 0x01;
+        s[16] = UINT64_C(0x8000000000000000);
+    } else if (len == 32) {
+        __builtin_memcpy(s, src, 32);
+        s[4] = 0x01;
+        s[16] = UINT64_C(0x8000000000000000);
+    } else {
+        if (len) __builtin_memcpy(s, src, len);
+        ((uint8_t *)s)[len] ^= 0x01;
+        ((uint8_t *)s)[135] ^= 0x80;
+    }
+    jit_keccakP1600((uint8_t *)s);
+    clv_st64(out, __builtin_bswap64(s[3]));
+    clv_st64(out + 8, __builtin_bswap64(s[2]));
+    clv_st64(out + 16, __builtin_bswap64(s[1]));
+    clv_st64(out + 24, __builtin_bswap64(s[0]));
+}
+
+static uintptr_t jit_keccak_fast_address(void) {
+#if defined(__arm64e__)
+    return (uintptr_t)__builtin_ptrauth_strip(&jit_keccak_short, 0);
+#else
+    return (uintptr_t)&jit_keccak_short;
+#endif
 }
 
 static void jit_journal(CleverJitFrame *f, uint64_t entry, uint64_t slot, uint64_t value) {
@@ -287,21 +318,11 @@ static inline __uint128_t jit_udiv128_by_64(uint64_t a1, uint64_t a0, uint64_t d
     return ((__uint128_t)q1 << 64) | q0;
 }
 
-static bool jit_div192(uint8_t *out, const uint8_t *x, const uint8_t *y) {
-    if (clv_ld64(x + 24) | clv_ld64(y + 16) | clv_ld64(y + 24)) return false;
-    uint64_t y1 = clv_ld64(y + 8);
-    if (!y1) return false;
-    uint64_t x0 = clv_ld64(x), x1 = clv_ld64(x + 8), x2 = clv_ld64(x + 16);
-    uint64_t y0 = clv_ld64(y);
-    __uint128_t uhi = ((__uint128_t)x2 << 64) | x1;
-    __uint128_t v = ((__uint128_t)y1 << 64) | y0;
-    if (uhi >= v) return false;
-    unsigned s = (unsigned)__builtin_clzll(y1);
-    uint64_t vn1 = (y1 << s) | (s ? (y0 >> (64 - s)) : 0);
+static inline uint64_t jit_udiv_3by2_step(uint64_t x2, uint64_t x1, uint64_t x0,
+                                          uint64_t y1, uint64_t y0, unsigned s, uint64_t vn1) {
     uint64_t un2 = (x2 << s) | (s ? (x1 >> (64 - s)) : 0);
     uint64_t un1 = (x1 << s) | (s ? (x0 >> (64 - s)) : 0);
     uint64_t qhat = (un2 >= vn1) ? UINT64_MAX : jit_udiv_2by1_norm(un2, un1, vn1);
-    /* Exact 192-bit compare: while qhat * v > u, decrement qhat (at most twice). */
     for (;;) {
         __uint128_t p01 = (__uint128_t)qhat * y0;
         __uint128_t p12 = (__uint128_t)qhat * y1 + (p01 >> 64);
@@ -311,8 +332,29 @@ static bool jit_div192(uint8_t *out, const uint8_t *x, const uint8_t *y) {
         if (p2 < x2 || (p2 == x2 && (p1 < x1 || (p1 == x1 && p0 <= x0)))) break;
         --qhat;
     }
-    clv_st64(out, qhat);
-    clv_st64(out + 8, 0);
+    return qhat;
+}
+
+static bool jit_div192(uint8_t *out, const uint8_t *x, const uint8_t *y) {
+    if (clv_ld64(x + 24) | clv_ld64(y + 16) | clv_ld64(y + 24)) return false;
+    uint64_t y1 = clv_ld64(y + 8);
+    if (!y1) return false;
+    uint64_t x0 = clv_ld64(x), x1 = clv_ld64(x + 8), x2 = clv_ld64(x + 16);
+    uint64_t y0 = clv_ld64(y);
+    __uint128_t uhi = ((__uint128_t)x2 << 64) | x1;
+    __uint128_t v = ((__uint128_t)y1 << 64) | y0;
+    unsigned s = (unsigned)__builtin_clzll(y1);
+    uint64_t vn1 = (y1 << s) | (s ? (y0 >> (64 - s)) : 0);
+    uint64_t q1 = 0;
+    if (uhi >= v) {
+        q1 = jit_udiv_3by2_step(0, x2, x1, y1, y0, s, vn1);
+        uhi -= (__uint128_t)q1 * v;
+        x2 = (uint64_t)(uhi >> 64);
+        x1 = (uint64_t)uhi;
+    }
+    uint64_t q0 = jit_udiv_3by2_step(x2, x1, x0, y1, y0, s, vn1);
+    clv_st64(out, q0);
+    clv_st64(out + 8, q1);
     clv_st64(out + 16, 0);
     clv_st64(out + 24, 0);
     return true;
@@ -339,7 +381,24 @@ static bool jit_div128(uint8_t *out, const uint8_t *x, const uint8_t *y, bool si
             else if (b0 <= UINT32_MAX) quotient = jit_udiv128_by_32(a1, a0, b0);
             else quotient = jit_udiv128_by_64(a1, a0, b0);
         } else {
-            quotient = a / b;
+            if (a < b) {
+                quotient = 0;
+            } else {
+                uint64_t a1 = (uint64_t)(a >> 64), a0 = (uint64_t)a;
+                uint64_t b1 = (uint64_t)(b >> 64), b0 = (uint64_t)b;
+                unsigned s = (unsigned)__builtin_clzll(b1);
+                uint64_t bn1 = (b1 << s) | (s ? (b0 >> (64 - s)) : 0);
+                uint64_t an2 = s ? (a1 >> (64 - s)) : 0;
+                uint64_t an1 = (a1 << s) | (s ? (a0 >> (64 - s)) : 0);
+                uint64_t qhat = (an2 >= bn1) ? UINT64_MAX : jit_udiv_2by1_norm(an2, an1, bn1);
+                for (;;) {
+                    __uint128_t p01 = (__uint128_t)qhat * b0;
+                    __uint128_t p12 = (__uint128_t)qhat * b1 + (p01 >> 64);
+                    if (!(p12 >> 64) && ((uint64_t)p12 < a1 || ((uint64_t)p12 == a1 && (uint64_t)p01 <= a0))) break;
+                    --qhat;
+                }
+                quotient = qhat;
+            }
         }
     }
     uint64_t extension = 0;

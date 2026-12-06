@@ -26,6 +26,7 @@ def integrate(source):
         f"#define jit_{name} {unique(r'^.*\b(clv_f\d+_evm__' + name + r')\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
         for name in HELPERS
     )
+    aliases += f"#define jit_keccakP1600 {unique(r'^.*\b(clv_f\d+_keccakP1600)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
     resume = unique(r"^/\* Flow function evm__evmResume \*/\n", source)
     start = resume.end()
     end = source.index("\n/* Flow function ", start)
@@ -66,7 +67,8 @@ def integrate(source):
     .hot_slots = jit_hot_table,
     .hot_epoch = ++jit_frame_epoch,
     .self_acct = clv_ld64({context} + 11 * 8),
-    .is_static = clv_ld64({context} + 13 * 8)
+    .is_static = clv_ld64({context} + 13 * 8),
+    .keccak_fast = jit_keccak_fast_address()
   }};
 #endif
 """

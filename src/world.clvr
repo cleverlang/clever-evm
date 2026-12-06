@@ -293,7 +293,7 @@ const FK_CREATE2: U64 = 5u64
 const MAX_CODE_SIZE: U64 = 24576u64
 const MAX_DEPTH: U64 = 1024u64
 
-// tx-level context words (an Array<U64, 64> threaded through): fork, the number of frames,
+// tx-level context words (an Array<U64, 8> threaded through): fork, the number of frames,
 // stack-save top, input-arena top, the precompile address limit, the host status
 const CX_FORK: U64 = 0u64
 const CX_FRAMES: U64 = 1u64
@@ -364,7 +364,7 @@ fun enterEffects(at: &mut Slice<U64>, kind: U64, callerB: U64, self: U64, value:
 }
 
 // saves the running frame's stack items [0, sp) to ss at the stack-save top; false if full
-fun saveStack(stk: &Array<U64, 4096>, sp: U64, ss: &mut Slice<U64>, cx: &mut Array<U64, 64>): Bool {
+fun saveStack(stk: &Array<U64, 4096>, sp: U64, ss: &mut Slice<U64>, cx: &mut Array<U64, 8>): Bool {
   val o = cx[CX_SSTOP]
   val n = (if (sp > 1024u64) { 1024u64 } else { sp }) << 2
   if (o > ss.len || ss.len - o < n) { return false }
@@ -373,7 +373,7 @@ fun saveStack(stk: &Array<U64, 4096>, sp: U64, ss: &mut Slice<U64>, cx: &mut Arr
   true
 }
 
-fun restoreStack(stk: &mut Array<U64, 4096>, sp: U64, ss: &Slice<U64>, cx: &mut Array<U64, 64>) {
+fun restoreStack(stk: &mut Array<U64, 4096>, sp: U64, ss: &Slice<U64>, cx: &mut Array<U64, 8>) {
   val n = (if (sp > 1024u64) { 1024u64 } else { sp }) << 2
   val t = cx[CX_SSTOP]
   if (t < n) { return }
@@ -442,7 +442,7 @@ const W_ENTER: U64 = 0xFFFF_FFFF_FFFF_FF01u64
 
 // the account opcode `op` of frame f, at res[R_PC]. Precompiles are not run here yet: a call
 // to one stops the transaction with ST_UNSUPPORTED (except identity, 0x04).
-fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Slice<U64>,
+fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 8>, env: &Slice<U64>, bh: &Slice<U64>,
             at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, ct: &mut Slice<U64>,
             ca: &mut Slice<U8>, ja: &mut Slice<U64>, jr: &mut Slice<U64>, fs: &mut Slice<U64>,
             ss: &mut Slice<U64>, stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, inb: &mut Slice<U8>,
@@ -458,9 +458,10 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
   if (memBase > mem.len) { return ST_HOST_MEM }
   when (op) {
     OP_BALANCE, OP_EXTCODESIZE, OP_EXTCODEHASH -> {
-      val b = acct(at, sget(stk, top))
+      val addr = toAddr(sget(stk, top))
+      val b = acct(at, addr)
       if (b == T_FULL) { return ST_HOST_TABLE }
-      val cold = aWarm(at, b, jr, ok)
+      val cold = !isPrecompile(addr, npre) && aWarm(at, b, jr, ok)
       if (!ok[0]) { return ST_HOST_WS }
       if (!charge(res, if (cold) { 2600u64 } else { 100u64 })) { return ST_OOG }
       val v = if (op == OP_BALANCE) { aBalance(at, b) }
@@ -485,12 +486,13 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       sset(stk, top, h)
     }
     OP_EXTCODECOPY -> {
-      val b = acct(at, sget(stk, top))
+      val addr = toAddr(sget(stk, top))
+      val b = acct(at, addr)
       if (b == T_FULL) { return ST_HOST_TABLE }
       val dst = sget(stk, top -% 1u64)
       val src = sget(stk, top -% 2u64)
       val len = sget(stk, top -% 3u64)
-      val cold = aWarm(at, b, jr, ok)
+      val cold = !isPrecompile(addr, npre) && aWarm(at, b, jr, ok)
       if (!ok[0]) { return ST_HOST_WS }
       if (!isZero(len) && (!fits64(len) || len.w0 > MAX_MEM)) { return ST_OOG }
       if (!charge(res, (if (cold) { 2600u64 } else { 100u64 }) +% words(len.w0) *% 3u64)) { return ST_OOG }
@@ -513,7 +515,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val ben = toAddr(sget(stk, top))
       val b = acct(at, ben)
       if (b == T_FULL) { return ST_HOST_TABLE }
-      val cold = aWarm(at, b, jr, ok)
+      val cold = !isPrecompile(ben, npre) && aWarm(at, b, jr, ok)
       if (!ok[0]) { return ST_HOST_WS }
       val bal = aBalance(at, self)
       var cost = 5000u64 +% (if (cold) { 2600u64 } else { 0u64 })
@@ -552,7 +554,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
       val m2 = sz2
       val tb = acct(at, to)
       if (tb == T_FULL) { return ST_HOST_TABLE }
-      val cold = aWarm(at, tb, jr, ok)
+      val cold = !isPrecompile(to, npre) && aWarm(at, tb, jr, ok)
       if (!ok[0]) { return ST_HOST_WS }
       var extra = if (cold) { 2600u64 } else { 100u64 }
       // EIP-7702 (Prague): code of a delegated account is the delegate's
@@ -563,7 +565,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 64>, env: &Slice<U64>, bh: &Sli
         if (dlg) {
           val db = acct(at, da)
           if (db == T_FULL) { return ST_HOST_TABLE }
-          val dcold = aWarm(at, db, jr, ok)
+          val dcold = !isPrecompile(da, npre) && aWarm(at, db, jr, ok)
           if (!ok[0]) { return ST_HOST_WS }
           extra = extra +% (if (dcold) { 2600u64 } else { 100u64 })
           codeB = db
@@ -734,7 +736,7 @@ fun hasStorage(st: &Slice<U64>, b: U64): Bool {
 // res carries the running refund and log counters across frames. On return: res[R_STATUS]
 // the top frame's status, res[R_GAS] its gas left, and the output is rd[0 .. res[R_RDLEN]).
 // Returns the status (a host status aborts: the state is then unspecified).
-fun runMessage(cx: &mut Array<U64, 64>, env: &mut Slice<U64>, bh: &Slice<U64>, at: &mut Slice<U64>,
+fun runMessage(cx: &mut Array<U64, 8>, env: &mut Slice<U64>, bh: &Slice<U64>, at: &mut Slice<U64>,
                st: &mut Slice<U64>, tt: &mut Slice<U64>, ct: &mut Slice<U64>, ca: &mut Slice<U8>,
                ja: &mut Slice<U64>, jr: &mut Slice<U64>, fs: &mut Slice<U64>, ss: &mut Slice<U64>,
                stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, inb: &mut Slice<U8>, rd: &mut Slice<U8>,
@@ -1029,10 +1031,10 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
                 inb: &mut Slice<U8>, rd: &mut Slice<U8>, logs: &mut Slice<U64>, ldata: &mut Slice<U8>,
                 out: &mut Slice<U64>): U64 {
   if (out.len < 12u64 || tx.len < 32u64 || jr.len < 4u64) { return TX_HOST }
-  out.fill(0u64)
+  for (i in 0u64 until 12u64) { out[i] = 0u64 }
   jr[0] = 0u64
   var res: Array<U64, 16> = [0u64; 16]
-  var cx: Array<U64, 64> = [0u64; 64]
+  var cx: Array<U64, 8> = [0u64; 8]
   var kc: Array<U64, 1> = [0u64; 1]         // no Keccak digest cache (honest uncached)
   cx[CX_FORK] = fork
   cx[CX_NPRE] = if (fork >= FORK_PRAGUE) { 0x11u64 } else { 0x0Au64 }
@@ -1102,16 +1104,11 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   // the transaction's environment words
   tSetWord(env, 0u64, ENV_ORIGIN << 2, sender)
   tSetWord(env, 0u64, ENV_GASPRICE << 2, effPrice)
-  // ---- warm: sender, target, coinbase (EIP-3651), precompiles, the access list ----
+  // ---- warm: sender, target, coinbase (EIP-3651), access list (precompiles 1..npre are always warm) ----
   aWarm(at, sb, jr, ok)
   val cb = acct(at, coinbase)
   if (cb == T_FULL) { out[0] = TX_HOST; out[1] = ST_HOST_TABLE; return TX_HOST }
   aWarm(at, cb, jr, ok)
-  for (i in 1u64 until cx[CX_NPRE] +% 1u64) {
-    val pb = acct(at, u256(i))
-    if (pb == T_FULL) { out[0] = TX_HOST; out[1] = ST_HOST_TABLE; return TX_HOST }
-    aWarm(at, pb, jr, ok)
-  }
   var p = 0u64
   for (a in 0u64 until nal) {
     if (p > al.len || al.len - p < 5u64) { break }
@@ -1140,7 +1137,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   // ---- the message ----
   val gas = gasLimit - ig
   if (cdata.len > inb.len) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
-  inb.sub(0u64, cdata.len).copyFrom(cdata)
+  if (cdata.len > 0u64) { inb.sub(0u64, cdata.len).copyFrom(cdata) }
   cx[CX_INTOP] = cdata.len
   var status = ST_STOP
   var gasLeft = 0u64
@@ -1310,7 +1307,25 @@ fun txEnd(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mu
 // unreferenced. For simulation (execute, read the results, discard) and benchmarks.
 fun evmRollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mut Slice<U64>) {
   val n = jCount(jr)
-  jRevert(st, tt, at, jr, 0u64)
+  var hasSt = false
+  for (t in 0u64 until n) {
+    val k = n - 1u64 - t
+    val e = 1u64 +% k *% 3u64
+    if (e > jr.len || jr.len - e < 3u64) { break }
+    val tid = jr[e]
+    val i = jr[e + 1u64]
+    val old = jr[e + 2u64]
+    if (tid == J_ST) {
+      hasSt = true
+      wrw(st, i, old)
+    } else if (tid == J_TT) {
+      wrw(tt, i, old)
+    } else {
+      wrw(at, i, old)
+    }
+  }
+  wrw(jr, 0u64, 0u64)
+  if (!hasSt) { return }
   // the journal's entries are still in jr (only the count was reset): originals = current
   for (k in 0u64 until n) {
     val e = 1u64 +% k *% 3u64

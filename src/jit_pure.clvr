@@ -1,0 +1,96 @@
+package evm
+
+// Pure ARM64 Tier-2 JIT arithmetic, ABI layout, and instruction encoding primitives.
+// Both src/jit_arm64.clvr (the shipped native code generator) and src/jit_laws.clvr
+// (machine-checked Lean 4 / LRAT proofs) import these exact definitions.
+
+const JIT_FRAME_BYTES: U64 = 4096u64
+const JIT_LINK_SAVE: U64 = 80u64
+const JIT_CALL_SAVE: U64 = 96u64
+const JIT_CALL_ARGS: U64 = 224u64
+const JIT_CALL_RESULT: U64 = 416u64
+const JIT_SPILLS: U64 = 448u64
+
+// Top-3 virtual-stack carry registers (pos in 0..2, limb in 0..3): x2..x13
+inline fun jitCarryReg(pos: U64, limb: U64): U64 = ((2u64 +% (pos *% 4u64)) +% limb)
+
+// Spill slot byte offset in the 4096-byte JIT stack frame for virtual value id (< 114)
+inline fun jitSpillOffset(id: U64): I64 =
+  ((JIT_SPILLS +% (((id).truncI64() *% 32i64)).truncU64())).truncI64()
+
+// ARM64 12-bit (optionally << 12) immediate predicate
+inline fun jitFitsImmediate(imm: U64): Bool =
+  ((imm < 4096u64) || (!((imm & 4095u64) != 0u64) && ((imm >> 12u64) < 4096u64)))
+
+// ARM64 pure instruction encoders
+inline fun jitEncodeReg(op: U64, d: U64, n: U64, m: U64): U64 =
+  (((op | (m << 16u64)) | (n << 5u64)) | d)
+
+inline fun jitEncodeImm(op: U64, d: U64, n: U64, imm: U64): U64 {
+  val shift: U64 = if (imm >= 4096u64) { 1u64 } else { 0u64 }
+  (((((0x91000000u64 | (op & 0x60000000u64)) | (shift << 22u64)) | ((imm >> ((shift *% 12u64) & 63u64)) << 10u64)) | (n << 5u64)) | d)
+}
+
+inline fun jitEncodeBitfield(signedWord: Bool, d: U64, n: U64, lo: U64, hi: U64): U64 =
+  (((((if (signedWord) { 0x93400000u64 } else { 0xd3400000u64 }) | (lo << 16u64)) | (hi << 10u64)) | (n << 5u64)) | d)
+
+inline fun jitEncodeMsub(d: U64, n: U64, m: U64, minuend: U64): U64 =
+  ((((0x9b008000u64 | (m << 16u64)) | (minuend << 10u64)) | (n << 5u64)) | d)
+
+inline fun jitEncodeCsel(d: U64, n: U64, m: U64, cond: U64): U64 =
+  ((((0x9a800000u64 | (m << 16u64)) | (cond << 12u64)) | (n << 5u64)) | d)
+
+// Inline 1-word and 2-word quadratic memory expansion gas deltas emitted by growOneWord
+inline fun jitGrow1Gas(w: U64): U64 =
+  ((((w *% w) & 511u64) +% (w << 1u64) +% 1u64) >> 9u64) +% 3u64
+
+inline fun jitGrow2Gas(w: U64): U64 =
+  ((((w *% w) & 511u64) +% (w << 2u64) +% 4u64) >> 9u64) +% 6u64
+
+// Hacker's Delight Ch. 10 signed 64-bit division by constant d >= 3 (not power of 2):
+// returns (magic, shift) where magic is unsigned bit pattern of signed multiplier M.
+fun jitSignedMagic64(d: U64): (U64, U64) {
+  if ((d < 3u64)) { return (0u64, 0u64) }
+  val two63: U64 = 0x8000000000000000u64
+  val anc: U64 = (two63 -% 1u64) -% (two63 % d)
+  if ((anc == 0u64)) { return (0u64, 0u64) }
+  var p: U64 = 63u64
+  var q1: U64 = two63 / anc
+  var r1: U64 = two63 -% (q1 *% anc)
+  var q2: U64 = two63 / d
+  var r2: U64 = two63 -% (q2 *% d)
+  for (iter in 0u64 until 128u64) {
+    p = p +% 1u64
+    q1 = q1 << 1u64
+    r1 = r1 << 1u64
+    if ((r1 >= anc)) {
+      q1 = q1 +% 1u64
+      r1 = r1 -% anc
+    }
+    q2 = q2 << 1u64
+    r2 = r2 << 1u64
+    if ((r2 >= d)) {
+      q2 = q2 +% 1u64
+      r2 = r2 -% d
+    }
+    val delta: U64 = d -% r2
+    if (!((q1 < delta) || ((q1 == delta) && (r1 == 0u64)))) { break }
+  }
+  ((q2 +% 1u64), (p -% 64u64))
+}
+
+// Division-free Möller-Granlund reciprocal v = floor((2^128 - 1) / dn) - 2^64 for dn >= 2^63
+fun jitRecip64(dn: U64): U64 {
+  var r: U64 = 0xffffffffffffffffu64 -% dn
+  var q: U64 = 0u64
+  for (i in 0u64 until 64u64) {
+    val hiBit: U64 = r >> 63u64
+    r = (r << 1u64) | 1u64
+    q = q << 1u64
+    if (((hiBit != 0u64) || (r >= dn))) {
+      r = r -% dn
+      q = q | 1u64
+    }
+  }
+  q
+}
