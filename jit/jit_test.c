@@ -115,6 +115,26 @@ int main(void) {
     f.cpad[4] = 0x10;
     assert(run(&f, sizeof(compared), 100) == 0);
     outcome(&f, 8, 0, 78, 0);
-    puts("jit_test: resume, gas, stack, memory, jump bitmap and code identity ok");
+
+    /* Failed storage lookup restores all prepaid gas after the current op. */
+    uint8_t expensive[66];
+    memset(expensive, 0x19, sizeof(expensive));
+    expensive[0] = 0x5f;
+    expensive[1] = 0x54;
+    expensive[65] = 0;
+    load(&f, expensive, sizeof(expensive));
+    assert(run(&f, sizeof(expensive), 7000) == 66);
+    outcome(&f, 1, 1, 6998, 0);
+
+    /* SDIV widens a signed machine overflow into a positive EVM word. */
+    const uint8_t signed_div[] = {
+        0x5f, 0x19, 0x67, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x60, 7, 0x0b, 0x05, 0
+    };
+    load(&f, signed_div, sizeof(signed_div));
+    assert(run(&f, sizeof(signed_div), 100) == 0);
+    outcome(&f, 15, 1, 79, 0);
+    assert(f.stack[0] == UINT64_C(0x8000000000000000));
+    assert(!(f.stack[1] | f.stack[2] | f.stack[3]));
+    puts("jit_test: resume, gas, stack, memory, division, jump bitmap and code identity ok");
     return 0;
 }

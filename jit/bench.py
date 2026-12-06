@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Measure all nine launch fixtures via the repository's evm2 comparison harness.
 
-Run under tools/heavy.sh with EVM2REF_KECCAK_CACHE=256. A cold measurement
-is the first JIT transaction in a fresh process, including native compilation.
+Run under tools/heavy.sh with EVM2REF_KECCAK_CACHE=256. First-visit and cold
+measurements run in fresh processes, with two-visit admission and forced native
+compilation respectively.
 Compile timings come from separate runs to keep stderr out of the timed paths.
 """
 import argparse
@@ -39,6 +40,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--only")
+    ap.add_argument("--baseline", type=Path, help="previous JIT executable to time in the same run")
     ap.add_argument("--json", type=Path, default=BENCH / "jit-chart.json")
     a = ap.parse_args()
     if a.rounds < 1:
@@ -50,8 +52,9 @@ def main():
             ap.error("--only must name launch fixtures")
         chart = only
     rows = []
-    print(f"{'fixture':27} {'interp µs':>10} {'warm µs':>10} {'cold µs':>10} "
-          f"{'evm2 µs':>10} {'revm µs':>10} {'evm2/JIT':>9} {'revm/JIT':>9}", flush=True)
+    print(f"{'fixture':27} {'interp µs':>10} {'warm µs':>10} {'first µs':>10} {'cold µs':>10} "
+          f"{'evm2 µs':>10} {'revm µs':>10} {'evm2/JIT':>9} {'revm/JIT':>9}"
+          + (f" {'prior µs':>10}" if a.baseline else ""), flush=True)
     for name, line in BASE["fixture_lines"]():
         if name.split("/")[0] not in chart:
             continue
@@ -68,10 +71,13 @@ def main():
         engines = {
             "interp": ([INTERP, path, str(iters)], {}),
             "warm": ([JIT, path, str(iters)], {"CLEVER_JIT_THRESHOLD": "1"}),
+            "first": ([JIT, path, "1"], {"CLEVER_JIT_COLD": "1", "CLEVER_JIT_THRESHOLD": "2"}),
             "cold": ([JIT, path, "1"], {"CLEVER_JIT_COLD": "1"}),
             "evm2": ([EVM2, "txbench", path, str(iters)], {}),
             "revm": ([REVM, "txbench", path, str(iters)], {}),
         }
+        if a.baseline:
+            engines["baseline"] = ([a.baseline.resolve(), path, str(iters)], {"CLEVER_JIT_THRESHOLD": "1"})
         times = {key: [] for key in engines}
         stats = {}
         for rnd in range(a.rounds):
@@ -97,11 +103,16 @@ def main():
             entry["median_ns"] = statistics.median(entry["samples_ns"])
         rows.append({"name": name, "iters": iters, "ns": ns, "runs_ns": times, "compile": stats})
         print(f"{name:27} {ns['interp']/1000:10.2f} {ns['warm']/1000:10.2f} "
-              f"{ns['cold']/1000:10.2f} {ns['evm2']/1000:10.2f} {ns['revm']/1000:10.2f} "
-              f"{ns['evm2']/ns['warm']:8.2f}x {ns['revm']/ns['warm']:8.2f}x", flush=True)
+              f"{ns['first']/1000:10.2f} {ns['cold']/1000:10.2f} "
+              f"{ns['evm2']/1000:10.2f} {ns['revm']/1000:10.2f} "
+              f"{ns['evm2']/ns['warm']:8.2f}x {ns['revm']/ns['warm']:8.2f}x"
+              + (f" {ns['baseline']/1000:10.2f}" if a.baseline else ""), flush=True)
     observed = {row["name"].split("/")[0] for row in rows}
     if observed != chart:
         raise SystemExit(f"missing fixtures: {', '.join(sorted(chart - observed))}")
+    for key in ("evm2", "revm"):
+        ratio = statistics.geometric_mean(row["ns"][key] / row["ns"]["warm"] for row in rows)
+        print(f"{key}/JIT geomean {ratio:.4f}x", flush=True)
     a.json.write_text(json.dumps({
         "evm2_keccak_cache": os.environ.get("EVM2REF_KECCAK_CACHE", "default"),
         "rows": rows,

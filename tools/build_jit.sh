@@ -28,6 +28,7 @@ if [[ ! -s out/c/clever_evm.c || ! -s out/c/clever_evm.h ]]; then
 fi
 python3 -I jit/integrate.py out/c/clever_evm.c out/jit/clever_evm.c
 flags=(-std=c11 -O3 -mcpu=native -DCLEVER_EVM_JIT -Iout/c -Ijit)
+if [[ ${CLEVER_JIT_PROFILE:-} == 1 ]]; then flags+=(-DCLEVER_JIT_PROFILE); fi
 "$cc" "${flags[@]}" -c out/jit/clever_evm.c -o out/jit/clever_evm.o
 "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/arm64_jit.c -o out/jit/arm64_jit.o
 objects=(out/jit/clever_evm.o out/jit/arm64_jit.o)

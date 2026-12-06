@@ -29,6 +29,8 @@ enum {
 #define A_ORN UINT32_C(0xaa200000)
 #define A_MUL UINT32_C(0x9b007c00)
 #define A_UMULH UINT32_C(0x9bc07c00)
+#define A_UDIV UINT32_C(0x9ac00800)
+#define A_SDIV UINT32_C(0x9ac00c00)
 #define A_LSLV UINT32_C(0x9ac02000)
 #define A_LSRV UINT32_C(0x9ac02400)
 #define A_ASRV UINT32_C(0x9ac02800)
@@ -122,6 +124,14 @@ static inline void a_shift(A64 *a, uint32_t op, unsigned d, unsigned n, unsigned
 
 static inline void a_bits(A64 *a, bool sign, unsigned d, unsigned n, unsigned lo, unsigned hi) {
     a_emit(a, (sign ? 0x93400000 : 0xd3400000) | (lo << 16) | (hi << 10) | (n << 5) | d);
+}
+
+static inline void a_extract(A64 *a, unsigned d, unsigned hi, unsigned lo, unsigned count) {
+    a_emit(a, 0x93c00000 | (lo << 16) | (count << 10) | (hi << 5) | d);
+}
+
+static inline void a_msub(A64 *a, unsigned d, unsigned n, unsigned m, unsigned minuend) {
+    a_emit(a, 0x9b008000 | (m << 16) | (minuend << 10) | (n << 5) | d);
 }
 
 static inline void a_load(A64 *a, uint32_t op, unsigned d, unsigned n, unsigned byte_offset) {

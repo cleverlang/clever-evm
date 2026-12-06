@@ -188,10 +188,11 @@ int main(int argc, char **argv) {
   uint64_t r = 0, gas_first = 0, st_first = 0;
   long warm = iters / 10 > 0 ? iters / 10 : 1;
 #ifdef CLEVER_EVM_JIT
-  // Time the first transaction in a fresh process, with compilation included.
+  // Time the first transaction in a fresh process. Force compilation by default
+  // for this mode, unless the caller selected an admission threshold.
   const char *cold = getenv("CLEVER_JIT_COLD");
   if (cold && strcmp(cold, "1") == 0) {
-    if (iters != 1 || setenv("CLEVER_JIT_THRESHOLD", "1", 1) != 0) {
+    if (iters != 1 || setenv("CLEVER_JIT_THRESHOLD", "1", 0) != 0) {
       fprintf(stderr, "txbench: cold JIT timing requires ITERS=1\n");
       return 2;
     }

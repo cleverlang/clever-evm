@@ -20,11 +20,26 @@ typedef struct {
     uint64_t msize;
     const uint32_t *jumps;
     const uint8_t *image;
+    uintptr_t helper;
+    const uint8_t *code;
+    uint64_t code_len;
+    uint64_t memory_len;
+    uint8_t *storage;
+    uint64_t storage_len;
+    uint8_t *journal;
+    uint64_t journal_len;
+    uint8_t *context;
+    uint8_t *modulus_cache;
 } CleverJitFrame;
 
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,
                                           const uint8_t *jd, uint64_t jd_len,
                                           const uint8_t *optable);
 void clever_jit_run(const CleverJitProgram *program, CleverJitFrame *frame);
+
+#ifdef CLEVER_JIT_PROFILE
+void clever_jit_profile(unsigned op, uint64_t sp, const uint8_t *stack);
+void clever_jit_profile_helper(unsigned op, const uint8_t *args);
+#endif
 
 #endif
