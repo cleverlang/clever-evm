@@ -2106,7 +2106,7 @@ private fun fallback(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, pc: U
   exitAt(words, state, pc)
 }
 
-// Preserve volatile live values and pass up to three EVM words to a runtime helper.
+// Marshal EVM arguments and preserve live volatile registers across the helper call.
 private fun callHelperEx(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, arity: U64, excludeMask: U64) {
   if (true) {
     var i: U64 = 0u64
@@ -2169,10 +2169,51 @@ private fun callHelper(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op:
   callHelperEx(words, state, op, arity, 0u64)
 }
 
+// The argument area already holds a copy of these values. On success their
+// registers are dead, and a side exit can reload them from the argument area.
+private fun consumedArgRegs(state: &Array<U64, 2048>, arity: U64): U64 {
+  val top: U64 = state[HEIGHT_S] -% 1u64
+  var mask: U64 = 0u64
+  for (i in 0u64 until arity) {
+    val id: U64 = state[STACK_S + ((top -% i) & 127u64)]
+    if (valueInRegs(state, id)) {
+      var refs: U64 = 0u64
+      for (j in 0u64 until arity) {
+        if (id == state[STACK_S + ((top -% j) & 127u64)]) { refs = refs +% 1u64 }
+      }
+      if (refs == valueRefs(state, id)) {
+        for (limb in 0u64 until 4u64) {
+          val reg: U64 = valueReg(state, id, limb)
+          if (reg < 16u64) { mask = mask | (1u64 << (reg & 63u64)) }
+        }
+      }
+    }
+  }
+  mask
+}
+
+private fun reloadConsumedArgs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, arity: U64, mask: U64) {
+  val top: U64 = state[HEIGHT_S] -% 1u64
+  for (i in 0u64 until arity) {
+    val id: U64 = state[STACK_S + ((top -% i) & 127u64)]
+    if (valueInRegs(state, id)) {
+      for (limb in 0u64 until 4u64) {
+        val reg: U64 = valueReg(state, id, limb)
+        if ((mask & (1u64 << (reg & 63u64))) != 0u64) {
+          emitLoadStore(words, state, A_LDR, reg, A_SP, CALL_ARGS +% (i *% 32u64) +% (limb *% 8u64))
+        }
+      }
+    }
+  }
+}
+
 private fun helperDynamicEx(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, arity: U64, pc: U64, gasCredit: U64, updatesMemory: Bool, excludeMask: U64) {
-  callHelperEx(words, state, op, arity, excludeMask)
+  val dropsArgs: Bool = op >= OP_LOG0 && op <= OP_LOG4
+  val dead: U64 = if (dropsArgs) { consumedArgRegs(state, arity) } else { 0u64 }
+  callHelperEx(words, state, op, arity, excludeMask | dead)
   emitImm(words, state, A_ADDS, A_ZR, T1, 1u64)
   val success: U64 = emitWord(words, state, (A_BCOND | A_NE))
+  if (dead != 0u64) { reloadConsumedArgs(words, state, arity, dead) }
   fallback(words, state, pc, gasCredit)
   patchBranch(words, state, success, state[WORDCOUNT_S])
   emitReg(words, state, A_SUB, GAS, GAS, T1)
