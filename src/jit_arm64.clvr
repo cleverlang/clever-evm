@@ -724,22 +724,27 @@ private fun spill(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64)
 private fun allocateReg(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64): U64 {
   val pool: U64 = 0x1000fffdu64
   var freeRegs: U64 = (pool & (state[USED_S] ^ 0xffffffffffffffffu64))
-  if (!(freeRegs != 0u64)) {
-    if (true) {
-      var regs: U64 = state[USED_S]
-      for (fuel1 in 0u64 until 128u64) {
-        if (!(regs != 0u64)) { break }
-        val reg: U64 = ctz(regs)
-        val victim: U64 = state[OWNER_S + (reg & 31u64)]
-        if (!(valuePins(state, victim) != 0u64)) {
-          spill(words, state, victim)
-          freeRegs = (pool & (state[USED_S] ^ 0xffffffffffffffffu64))
+  if (freeRegs == 0u64) {
+    var victim: U64 = 128u64
+    var regs: U64 = state[USED_S]
+    for (fuel in 0u64 until 16u64) {
+      if (regs == 0u64) { break }
+      val reg: U64 = ctz(regs)
+      regs = regs & (regs -% 1u64)
+      val owner: U64 = state[OWNER_S + (reg & 31u64)]
+      if (valuePins(state, owner) == 0u64) {
+        if ((valueBacking(state, owner) != DIRTY) || (valueRefs(state, owner) == 0u64)) {
+          victim = owner
           break
         }
-        regs = (regs & (regs -% 1u64))
+        if (victim == 128u64) { victim = owner }
       }
     }
-    if (!(freeRegs != 0u64)) {
+    if (victim != 128u64) {
+      spill(words, state, victim)
+      freeRegs = pool & (state[USED_S] ^ 0xffffffffffffffffu64)
+    }
+    if (freeRegs == 0u64) {
       state[FAILED_S] = 1u64
       return 9u64
     }
