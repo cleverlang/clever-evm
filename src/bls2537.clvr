@@ -463,21 +463,82 @@ fun blsJ2Psi(p: BlsJ2.J): BlsJ2.J =
   BlsJ2.J(Bls12Fp2.mul(Bls12Fp2.conj(p.x), BLS_PSI_X), Bls12Fp2.mul(Bls12Fp2.conj(p.y), BLS_PSI_Y),
     Bls12Fp2.conj(p.z))
 
-// [h_eff] (x, y) on the twist (RFC 9380 §8.8.2) by Budroni and Pintore's endomorphism
+// [h_eff] P on the twist (RFC 9380 §8.8.2) by Budroni and Pintore's endomorphism
 // method (RFC 9380 appendix G.4): [x^2 - x - 1] P + [x - 1] psi(P) + psi^2(2 P), two
 // multiplications by |x| instead of one by the 636 bits of h_eff
-fun blsG2ClearCofactor(x: &Array<U64, 12>, y: &Array<U64, 12>): BlsJ2.J {
-  val p = BlsJ2.J(x, y, Bls12Fp2.ONE)
-  val t1 = blsJ2Neg(BlsJ2.mulX(x, y))                                // [x] P
+fun blsG2ClearCofactor(p: BlsJ2.J): BlsJ2.J {
+  val t1 = blsJ2Neg(BlsJ2.mulXJ(p))                                    // [x] P
   val ps = blsJ2Psi(p)
   var t3 = BlsJ2.add(blsJ2Psi(blsJ2Psi(BlsJ2.dbl(p))), blsJ2Neg(ps))   // psi^2(2 P) - psi(P)
   val t2 = blsJ2Neg(BlsJ2.mulXJ(BlsJ2.add(t1, ps)))                   // [x] ([x] P + psi(P))
   t3 = BlsJ2.add(BlsJ2.add(t3, t2), blsJ2Neg(t1))
-  BlsJ2.addAff(t3, x, Bls12Fp2.neg(y))
+  BlsJ2.add(t3, blsJ2Neg(p))
 }
 
-// mapToG1 (src/mapcurve.clvr) with the second square root taken only when the first fails
-// and h_eff = |x| + 1 as one multiplication by |x|
+// a^e in Fp for a public exponent: 4-bit windows from the first non-zero one
+fun blsFpPow(a: &Array<U64, 6>, e: &Array<U64, 6>): Array<U64, 6> {
+  var t: Array<Array<U64, 6>, 16> = [Bls12Fp.ONE; 16]
+  for (i in 1u64 until 16u64) { t[i] = Bls12Fp.mul(t[i - 1u64], a) }
+  var r = Bls12Fp.ONE
+  var started = false
+  for (s in 0u64 until 96u64) {
+    val w = 95u64 - s
+    if (started) { r = Bls12Fp.sq(Bls12Fp.sq(Bls12Fp.sq(Bls12Fp.sq(r)))) }
+    val li = w >> 4
+    val d = if (li < 6u64) { (e[li] >> ((w & 15u64) << 2)) & 15u64 } else { 0u64 }
+    if (d != 0u64) {
+      r = if (started) { Bls12Fp.mul(r, t[d]) } else { t[d] }
+      started = true
+    }
+  }
+  r
+}
+// c = a^((p+1)/4) and whether c^2 = a; c^2 = -a when a is not a square (p = 3 mod 4)
+fun blsFpSqrt(a: &Array<U64, 6>): (Bool, Array<U64, 6>) {
+  val c = blsFpPow(a, Bls12Fp.SQRT_E)
+  (Bls12Fp.eq(Bls12Fp.sq(c), a), c)
+}
+
+// A square root of a = a0 + a1 u in Fp2 (u^2 = -1), or not ok: by the norm n = a0^2 + a1^2
+// (a is a square iff n is one in Fp). With s^2 = n and d = (a0 + s) / 2, x = x0 + x1 u for
+// x0^2 = d, x1 = a1 / (2 x0); when d is not a square its candidate root c has c^2 = -d, and
+// (a0 - s) / 2 = (a1 / (2 c))^2: x0 = a1 / (2 c), x1 = c. Two exponentiations in Fp and an
+// inversion, instead of two exponentiations in Fp2. Also returns the norm's candidate root
+// (its square is -n when a is not a square).
+fun blsFp2Sqrt(a: &Array<U64, 12>): (Bool, Array<U64, 6>, Array<U64, 12>) {
+  val a0 = Bls12Fp2.c0(a)
+  val a1 = Bls12Fp2.c1(a)
+  if (Bls12Fp.isZero(a1)) {
+    val (ok, c) = blsFpSqrt(a0)
+    return (true, Bls12Fp.ZERO, if (ok) { Bls12Fp2.join(c, Bls12Fp.ZERO) } else { Bls12Fp2.join(Bls12Fp.ZERO, c) })
+  }
+  val (okn, sn) = blsFpSqrt(Bls12Fp.add(Bls12Fp.sq(a0), Bls12Fp.sq(a1)))
+  if (!okn) { return (false, sn, Bls12Fp2.ZERO) }
+  val (ok, x) = blsFp2SqrtN(a, sn)
+  (ok, sn, x)
+}
+// the same for a1 != 0, given a square root sn of the norm
+fun blsFp2SqrtN(a: &Array<U64, 12>, sn: &Array<U64, 6>): (Bool, Array<U64, 12>) {
+  val a1 = Bls12Fp2.c1(a)
+  val (okd, c) = blsFpSqrt(Bls12Fp.half(Bls12Fp.add(Bls12Fp2.c0(a), sn)))
+  val q = Bls12Fp.mul(a1, Bls12Fp.inv(Bls12Fp.dbl(c)))
+  val x = if (okd) { Bls12Fp2.join(c, q) } else { Bls12Fp2.join(q, c) }
+  (Bls12Fp2.eq(Bls12Fp2.sq(x), a), x)
+}
+fun blsFp2Sqrt2(a: &Array<U64, 12>): (Bool, Array<U64, 12>) {
+  val (ok, _, x) = blsFp2Sqrt(a)
+  (ok, x)
+}
+// sqrt(-5): the norm of the SWU constant Z = -(2 + u) of E2' is 5
+const BLS_MAP2_S5: Array<U64, 6> = Bls12Fp.cmont([0x4D39C9DB7B263CD4, 0x6C12A6D436BEFCF9, 0xA014C40BCEB7D230, 0x4614AA5E2EEBDEB1, 0x7A88B0F999AB2B50, 0x186417302D5A6534])
+
+// 11 sqrt(-11): its square is -Z^3 for the SWU constant Z = 11 of E1'
+const BLS_MAP1_K: Array<U64, 6> = Bls12Fp.cmont([0x4AD141543D44BAB6, 0x946B836243A26A1F, 0xEF824EB644C66A98, 0xF92ACA974C8901F0, 0x5128E8F030489656, 0x162A8818589883CB])
+
+// mapToG1 (src/mapcurve.clvr) with one exponentiation and one inversion fewer: x1 = -B (den
+// + 1) / (A den); when g(x1) is not a square its candidate root c has c^2 = -g(x1), so
+// c u^3 K is a root of g(x2) = Z^3 u^6 g(x1) (K^2 = -Z^3); h_eff = |x| + 1 is one
+// multiplication by |x|
 fun blsMapG1(u: Array<U64, 6>): BlsJ1.J {
   var aa: Array<U64, 6> = [0u64; 6]
   var bb: Array<U64, 6> = [0u64; 6]
@@ -486,16 +547,19 @@ fun blsMapG1(u: Array<U64, 6>): BlsJ1.J {
     bb[k] = MAP1_B[k]
   }
   val z = Bls12Fp.ofU64(11u64)
-  val zu2 = Bls12Fp.mul(z, Bls12Fp.sq(u))
+  val u2 = Bls12Fp.sq(u)
+  val zu2 = Bls12Fp.mul(z, u2)
   val den = Bls12Fp.add(Bls12Fp.sq(zu2), zu2)
   val x1 = if (Bls12Fp.isZero(den)) { Bls12Fp.mul(bb, Bls12Fp.inv(Bls12Fp.mul(z, aa))) }
-    else { Bls12Fp.mul(Bls12Fp.mul(Bls12Fp.neg(bb), Bls12Fp.inv(aa)), Bls12Fp.add(Bls12Fp.ONE, Bls12Fp.inv(den))) }
-  val s1 = Bls12Fp.sqrt(Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x1), aa), x1), bb))
+    else { Bls12Fp.mul(Bls12Fp.mul(Bls12Fp.neg(bb), Bls12Fp.add(den, Bls12Fp.ONE)), Bls12Fp.inv(Bls12Fp.mul(aa, den))) }
+  val (ok1, c) = blsFpSqrt(Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x1), aa), x1), bb))
   var x = x1
-  var y = s1.v
-  if (!s1.ok) {
+  var y = c
+  if (!ok1) {
     x = Bls12Fp.mul(zu2, x1)
-    y = Bls12Fp.sqrt(Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x), aa), x), bb)).v
+    y = Bls12Fp.mul(Bls12Fp.mul(c, Bls12Fp.mul(u2, u)), BLS_MAP1_K)
+    val g2 = Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x), aa), x), bb)
+    if (!Bls12Fp.eq(Bls12Fp.sq(y), g2)) { y = Bls12Fp.sqrt(g2).v }      // never
   }
   if (Bls12Fp.sgn0(u) != Bls12Fp.sgn0(y)) { y = Bls12Fp.neg(y) }
   val xn = fpPoly(MAP1_X_NUM, 12u64, x, false)
@@ -503,13 +567,15 @@ fun blsMapG1(u: Array<U64, 6>): BlsJ1.J {
   val yn = fpPoly(MAP1_Y_NUM, 16u64, x, false)
   val yd = fpPoly(MAP1_Y_DEN, 15u64, x, true)
   if (Bls12Fp.isZero(xd) || Bls12Fp.isZero(yd)) { return BlsJ1.INF }
-  val di = Bls12Fp.inv(Bls12Fp.mul(xd, yd))
-  val px = Bls12Fp.mul(xn, Bls12Fp.mul(di, yd))
-  val py = Bls12Fp.mul(y, Bls12Fp.mul(yn, Bls12Fp.mul(di, xd)))
-  BlsJ1.addAff(BlsJ1.mulX(px, py), px, py)
+  // (xn / xd, y yn / yd) in Jacobian coordinates with Z = xd yd: no inversion
+  val zz = Bls12Fp.mul(xd, yd)
+  val yz = Bls12Fp.mul(yd, zz)
+  val p = BlsJ1.J(Bls12Fp.mul(xn, yz), Bls12Fp.mul(Bls12Fp.mul(y, yn), Bls12Fp.mul(Bls12Fp.sq(xd), yz)), zz)
+  BlsJ1.add(BlsJ1.mulXJ(p), p)
 }
 
-// mapToG2 (src/mapcurve.clvr) likewise, the cofactor cleared by blsG2ClearCofactor
+// mapToG2 (src/mapcurve.clvr) likewise: the square roots by blsFp2Sqrt, the second only
+// when the first fails; the cofactor cleared by blsG2ClearCofactor
 fun blsMapG2(u: Array<U64, 12>): BlsJ2.J {
   var aa: Array<U64, 12> = [0u64; 12]
   var bb: Array<U64, 12> = [0u64; 12]
@@ -521,13 +587,22 @@ fun blsMapG2(u: Array<U64, 12>): BlsJ2.J {
   val zu2 = Bls12Fp2.mul(z, Bls12Fp2.sq(u))
   val den = Bls12Fp2.add(Bls12Fp2.sq(zu2), zu2)
   val x1 = if (Bls12Fp2.isZero(den)) { Bls12Fp2.mul(bb, Bls12Fp2.inv(Bls12Fp2.mul(z, aa))) }
-    else { Bls12Fp2.mul(Bls12Fp2.mul(Bls12Fp2.neg(bb), Bls12Fp2.inv(aa)), Bls12Fp2.add(Bls12Fp2.ONE, Bls12Fp2.inv(den))) }
-  val s1 = Bls12Fp2.sqrt(Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x1), aa), x1), bb))
+    else { Bls12Fp2.mul(Bls12Fp2.mul(Bls12Fp2.neg(bb), Bls12Fp2.add(den, Bls12Fp2.ONE)), Bls12Fp2.inv(Bls12Fp2.mul(aa, den))) }
+  val g1 = Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x1), aa), x1), bb)
+  val (ok1, cn, s1) = blsFp2Sqrt(g1)
   var x = x1
-  var y = s1.v
-  if (!s1.ok) {
+  var y = s1
+  if (!ok1) {
+    // g(x2) = Z^3 u^6 g(x1) = (Z u^3)^2 (Z g(x1)), and the norm of Z g(x1) is 5 n = (cn
+    // sqrt(-5))^2 for the candidate cn of g(x1)'s norm n (cn^2 = -n): no third exponentiation
     x = Bls12Fp2.mul(zu2, x1)
-    y = Bls12Fp2.sqrt(Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x), aa), x), bb)).v
+    val zg = Bls12Fp2.mul(z, g1)
+    val (ok2, s2) = if (Bls12Fp.isZero(Bls12Fp2.c1(zg))) { blsFp2Sqrt2(zg) }
+      else { blsFp2SqrtN(zg, Bls12Fp.mul(cn, BLS_MAP2_S5)) }
+    y = Bls12Fp2.mul(s2, Bls12Fp2.mul(zu2, u))
+    if (!ok2) {                                                          // never
+      y = Bls12Fp2.sqrt(Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x), aa), x), bb)).v
+    }
   }
   if (fp2Sgn0(u) != fp2Sgn0(y)) { y = Bls12Fp2.neg(y) }
   val xn = fp2Poly(MAP2_X_NUM, 4u64, x, false)
@@ -535,10 +610,11 @@ fun blsMapG2(u: Array<U64, 12>): BlsJ2.J {
   val yn = fp2Poly(MAP2_Y_NUM, 4u64, x, false)
   val yd = fp2Poly(MAP2_Y_DEN, 3u64, x, true)
   if (Bls12Fp2.isZero(xd) || Bls12Fp2.isZero(yd)) { return BlsJ2.INF }
-  val di = Bls12Fp2.inv(Bls12Fp2.mul(xd, yd))
-  val px = Bls12Fp2.mul(xn, Bls12Fp2.mul(di, yd))
-  val py = Bls12Fp2.mul(y, Bls12Fp2.mul(yn, Bls12Fp2.mul(di, xd)))
-  blsG2ClearCofactor(px, py)
+  // (xn / xd, y yn / yd) in Jacobian coordinates with Z = xd yd: no inversion
+  val zz = Bls12Fp2.mul(xd, yd)
+  val yz = Bls12Fp2.mul(yd, zz)
+  blsG2ClearCofactor(BlsJ2.J(Bls12Fp2.mul(xn, yz),
+    Bls12Fp2.mul(Bls12Fp2.mul(y, yn), Bls12Fp2.mul(Bls12Fp2.sq(xd), yz)), zz))
 }
 
 // The product of the Miller loops of cnt <= 8 pairs of affine points, none the identity

@@ -49,11 +49,11 @@ fun blsG1Decompress(b: &Slice<U8>, o: U64): (Bool, Bls12G1.Point) {
   val x = blsFpAt(b, o, true)
   if (!x.ok) { return (false, Bls12G1.IDENTITY) }
   val rhs = Bls12Fp.add(Bls12Fp.mul(Bls12Fp.sq(x.v), x.v), Bls12G1.BM)
-  val r = Bls12Fp.sqrt(rhs)
-  if (!r.ok) { return (false, Bls12G1.IDENTITY) }
-  val ny = Bls12Fp.neg(r.v)
+  val (rok, rv) = blsFpSqrt(rhs)
+  if (!rok) { return (false, Bls12G1.IDENTITY) }
+  val ny = Bls12Fp.neg(rv)
   val larger = (f & 0x20u8) != 0u8
-  val y = if (blsFpGreater(r.v, ny) == larger) { r.v } else { ny }
+  val y = if (blsFpGreater(rv, ny) == larger) { rv } else { ny }
   val p = Bls12G1.fromAffine(x.v, y)
   if (!blsG1InSubgroup(x.v, y)) { return (false, Bls12G1.IDENTITY) }
   (true, p)

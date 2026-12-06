@@ -6,8 +6,7 @@ package evm
 // PC_UNSUPPORTED (not implemented here: the transaction stops with ST_UNSUPPORTED).
 //   0x01 ecrecover   0x02 sha256   0x03 ripemd160   0x04 identity   0x05 modexp
 //   0x06 ecadd   0x07 ecmul   0x08 ecpairing (alt_bn128)   0x09 blake2f   0x0a KZG point evaluation
-// The BLS12-381 precompiles of EIP-2537 (0x0b .. 0x11, Prague) are
-// PC_UNSUPPORTED for now.
+// The BLS12-381 precompiles of EIP-2537 (0x0b .. 0x11, Prague) are in src/bls2537.clvr.
 
 const PC_OK: U64 = 0u64
 const PC_FAIL: U64 = 1u64
