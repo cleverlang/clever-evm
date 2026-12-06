@@ -1333,7 +1333,7 @@ private fun inlineSload(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   } else {
     emitReg(words, state, A_EOR, T1, T0, k0)
   }
-  emitBitfield(words, state, false, T1, T1, 0u64, 8u64)
+  emitBitfield(words, state, false, T1, T1, 0u64, 10u64)
   emitShift(words, state, A_LSLV, T1, T1, 6u64)
   emitReg(words, state, A_ADD, ADDR, ADDR, T1)
   emitPair(words, state, A_LDP, T1, TARGET, ADDR, 0i64, T0)
@@ -1402,7 +1402,7 @@ private fun inlineSstore(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   } else {
     emitReg(words, state, A_EOR, T1, T0, k0)
   }
-  emitBitfield(words, state, false, T1, T1, 0u64, 8u64)
+  emitBitfield(words, state, false, T1, T1, 0u64, 10u64)
   emitShift(words, state, A_LSLV, T1, T1, 6u64)
   emitReg(words, state, A_ADD, ADDR, ADDR, T1)
   emitPair(words, state, A_LDP, T1, TARGET, ADDR, 0i64, T0)
@@ -2882,11 +2882,11 @@ private fun isMemoryOp(op: U64): Bool {
   ((((op == OP_MLOAD) || (op == OP_MSTORE)) || (op == OP_MSTORE8)) || (op == OP_CALLDATALOAD))
 }
 
-// Fast memory expansion by a single word, including the quadratic gas increment.
+// Fast memory expansion by 1 or 2 words (32 or 64 bytes), including the quadratic gas increment.
 private fun growOneWord(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, fixed: Bool, fullStore: Bool): U64 {
   emitReg(words, state, A_SUB, T1, T0, MSIZE)
   compareImm(words, state, T1, 32u64)
-  val gap: U64 = emitWord(words, state, (A_BCOND | A_HI))
+  val tryTwo: U64 = emitWord(words, state, (A_BCOND | A_HI))
   var tooLarge: U64 = 0u64
   if (!fixed) {
     emitShift(words, state, A_LSRV, T1, T0, 32u64)
@@ -2913,13 +2913,50 @@ private fun growOneWord(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, fi
     emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, 16i64, ADDR)
   }
   emitMove(words, state, MSIZE, T0)
+  val ok1: U64 = emitWord(words, state, A_B)
+  // 2-word (64-byte) expansion path: delta = ((w^2 % 512) + 4*w + 4) >> 9 + 6
+  patchBranch(words, state, tryTwo, state[WORDCOUNT_S])
+  compareImm(words, state, T1, 64u64)
+  val gap2: U64 = emitWord(words, state, (A_BCOND | A_HI))
+  var tooLarge2: U64 = 0u64
+  if (!fixed) {
+    emitShift(words, state, A_LSRV, T1, T0, 32u64)
+    val tmp3 = emitWord(words, state, (A_CBNZ | T1))
+    tooLarge2 = tmp3
+  }
+  emitImm(words, state, A_ADD, T0, MSIZE, 64u64)
+  emitLoadStore(words, state, A_LDR, T1, FRAME, FRAME_MEMORY_LEN)
+  emitReg(words, state, A_SUBS, A_ZR, T0, T1)
+  val capacity2: U64 = emitWord(words, state, (A_BCOND | A_HI))
+  emitShift(words, state, A_LSRV, T1, MSIZE, 5u64)
+  emitReg(words, state, A_MUL, ADDR, T1, T1)
+  emitBitfield(words, state, false, ADDR, ADDR, 0u64, 8u64)
+  emitWord(words, state, ((((A_ADD | (T1 << 16u64)) | (((2u64 << 10u64)).truncI64()).truncU64()) | (ADDR << 5u64)) | ADDR))
+  emitImm(words, state, A_ADD, ADDR, ADDR, 4u64)
+  emitShift(words, state, A_LSRV, ADDR, ADDR, 9u64)
+  emitImm(words, state, A_ADD, ADDR, ADDR, 6u64)
+  emitReg(words, state, A_SUBS, A_ZR, GAS, ADDR)
+  val balance2: U64 = emitWord(words, state, (A_BCOND | A_LO))
+  emitReg(words, state, A_SUB, GAS, GAS, ADDR)
+  emitReg(words, state, A_ADD, TARGET, MEMORY, MSIZE)
+  emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, 0i64, ADDR)
+  emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, 16i64, ADDR)
+  emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, 32i64, ADDR)
+  emitPair(words, state, A_STP, A_ZR, A_ZR, TARGET, 48i64, ADDR)
+  emitMove(words, state, MSIZE, T0)
+  patchBranch(words, state, ok1, state[WORDCOUNT_S])
   val done: U64 = emitWord(words, state, A_B)
-  patchBranch(words, state, gap, state[WORDCOUNT_S])
+  patchBranch(words, state, gap2, state[WORDCOUNT_S])
   if ((tooLarge != 0u64)) {
     patchBranch(words, state, tooLarge, state[WORDCOUNT_S])
   }
+  if ((tooLarge2 != 0u64)) {
+    patchBranch(words, state, tooLarge2, state[WORDCOUNT_S])
+  }
   patchBranch(words, state, capacity, state[WORDCOUNT_S])
   patchBranch(words, state, balance, state[WORDCOUNT_S])
+  patchBranch(words, state, capacity2, state[WORDCOUNT_S])
+  patchBranch(words, state, balance2, state[WORDCOUNT_S])
   done
 }
 

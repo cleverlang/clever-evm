@@ -1,13 +1,13 @@
 /* Included in the generated interpreter's C translation unit, after its
  * helper declarations. Values use the interpreter's little-endian limbs. */
-static _Thread_local CleverJitHotSlot jit_hot_table[512];
+static _Thread_local CleverJitHotSlot jit_hot_table[2048];
 static _Thread_local uint64_t jit_frame_epoch = 0;
 
 static inline void jit_hot_put(CleverJitFrame *f, uint64_t acct,
                                uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
                                uint8_t *e) {
     if (!f->hot_slots || !f->hot_epoch) return;
-    CleverJitHotSlot *hs = &f->hot_slots[(acct ^ k0) & 511u];
+    CleverJitHotSlot *hs = &f->hot_slots[(acct ^ k0) & 2047u];
     hs->epoch = f->hot_epoch;
     hs->acct = acct;
     hs->entry = e;
@@ -252,6 +252,41 @@ static inline __uint128_t jit_udiv128_by_32(uint64_t hi, uint64_t lo, uint64_t d
     return ((__uint128_t)((q3 << 32) | q2) << 64) | ((q1 << 32) | q0);
 }
 
+/* Fast normalized Knuth 2-step 32-bit UDIV for 128-by-64 division (no ___udivti3). */
+static inline uint64_t jit_udiv_2by1_norm(uint64_t u1, uint64_t u0, uint64_t d) {
+    uint64_t d1 = d >> 32, d0 = (uint32_t)d;
+    uint64_t qh = u1 / d1;
+    uint64_t rh = u1 - qh * d1;
+    while (qh >= (UINT64_C(1) << 32) || qh * d0 > ((rh << 32) | (u0 >> 32))) {
+        --qh;
+        rh += d1;
+        if (rh >= (UINT64_C(1) << 32)) break;
+    }
+    uint64_t rem = ((u1 << 32) | (u0 >> 32)) - qh * d;
+    uint64_t ql = rem / d1;
+    uint64_t rl = rem - ql * d1;
+    while (ql >= (UINT64_C(1) << 32) || ql * d0 > ((rl << 32) | (uint32_t)u0)) {
+        --ql;
+        rl += d1;
+        if (rl >= (UINT64_C(1) << 32)) break;
+    }
+    return (qh << 32) | ql;
+}
+
+static inline __uint128_t jit_udiv128_by_64(uint64_t a1, uint64_t a0, uint64_t d) {
+    uint64_t q1 = 0, r = a1;
+    if (a1 >= d) {
+        q1 = a1 / d;
+        r = a1 - q1 * d;
+    }
+    unsigned s = (unsigned)__builtin_clzll(d);
+    uint64_t dn = d << s;
+    uint64_t rn = (r << s) | (s ? (a0 >> (64 - s)) : 0);
+    uint64_t a0n = a0 << s;
+    uint64_t q0 = jit_udiv_2by1_norm(rn, a0n, dn);
+    return ((__uint128_t)q1 << 64) | q0;
+}
+
 static bool jit_div192(uint8_t *out, const uint8_t *x, const uint8_t *y) {
     if (clv_ld64(x + 24) | clv_ld64(y + 16) | clv_ld64(y + 24)) return false;
     uint64_t y1 = clv_ld64(y + 8);
@@ -265,7 +300,7 @@ static bool jit_div192(uint8_t *out, const uint8_t *x, const uint8_t *y) {
     uint64_t vn1 = (y1 << s) | (s ? (y0 >> (64 - s)) : 0);
     uint64_t un2 = (x2 << s) | (s ? (x1 >> (64 - s)) : 0);
     uint64_t un1 = (x1 << s) | (s ? (x0 >> (64 - s)) : 0);
-    uint64_t qhat = (un2 >= vn1) ? UINT64_MAX : (uint64_t)((((__uint128_t)un2 << 64) | un1) / vn1);
+    uint64_t qhat = (un2 >= vn1) ? UINT64_MAX : jit_udiv_2by1_norm(un2, un1, vn1);
     /* Exact 192-bit compare: while qhat * v > u, decrement qhat (at most twice). */
     for (;;) {
         __uint128_t p01 = (__uint128_t)qhat * y0;
@@ -302,7 +337,7 @@ static bool jit_div128(uint8_t *out, const uint8_t *x, const uint8_t *y, bool si
             uint64_t a1 = (uint64_t)(a >> 64), a0 = (uint64_t)a;
             if (a1 == 0) quotient = a0 / b0;
             else if (b0 <= UINT32_MAX) quotient = jit_udiv128_by_32(a1, a0, b0);
-            else quotient = a / b0;
+            else quotient = jit_udiv128_by_64(a1, a0, b0);
         } else {
             quotient = a / b;
         }
