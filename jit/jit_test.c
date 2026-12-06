@@ -99,6 +99,20 @@ static void test_log_and_halt(Frame *f) {
         assert(run_with_state(f, len, 4000, state, 8, journal, 8, logs, 24, ldata, sizeof(ldata)) == 21);
         f->env[57] = 0;
     }
+    /* LOG0 expands two words and includes the zero-filled suffix. */
+    const uint8_t expanding_log[] = {0x60, 33, 0x5f, 0xa0, 0x00};
+    uint8_t large_log[64];
+    load(f, expanding_log, sizeof(expanding_log));
+    memset(f->memory, 0xff, sizeof(f->memory));
+    assert(run_with_state(f, sizeof(expanding_log), 1000, state, 8, journal, 8,
+                          logs, 24, large_log, sizeof(large_log)) == 0);
+    outcome(f, 4, 0, 350, 64);
+    assert(f->res[5] == 1 && f->res[6] == 33 && logs[3] == 33);
+    for (size_t i = 0; i < 33; ++i) assert(large_log[i] == 0);
+    assert(run_with_state(f, sizeof(expanding_log), 649, state, 8, journal, 8,
+                          logs, 24, large_log, sizeof(large_log)) == 16);
+    outcome(f, 3, 2, 0, 0);
+
     const uint8_t empty_revert[] = {0x5f, 0x5f, 0x19, 0xfd};
     load(f, empty_revert, sizeof(empty_revert));
     assert(run(f, sizeof(empty_revert), 7) == 2);

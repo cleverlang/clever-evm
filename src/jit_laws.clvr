@@ -1312,3 +1312,25 @@ law jit_const_keccak_covered(off: U64, n: U64, msize: U64):
     (n >> 5u64) *% 6u64 == words(n) *% 6u64 && msize -% off >= n
   }
   proof by bv
+
+law jit_log_rounded_memory(off: U64, len: U64):
+  if (off > MAX_MEM || len > MAX_MEM || len == 0u64) { true } else {
+    val end = off +% len
+    val rounded = ((end +% 31u64) >> 5u64) << 5u64
+    rounded == (words(end) << 5u64) && rounded >= end && rounded -% end < 32u64
+  }
+  proof by bv
+
+law jit_log_growth_gas(newSize: U64, oldSize: U64): {
+  val w = newSize >> 5u64
+  val old = oldSize >> 5u64
+  val emitted = ((w *% w) >> 9u64) +% w +% (w << 1u64) -% ((old *% old) >> 9u64) -% old -% (old << 1u64)
+  emitted == memCostFor(oldSize, newSize)
+}
+  proof by bv
+
+law jit_log_zero_word_bounds(cursor: U64, size: U64):
+  if (cursor >= size || (cursor & 31u64) != 0u64 || (size & 31u64) != 0u64) { true } else {
+    cursor +% 32u64 > cursor && cursor +% 32u64 <= size
+  }
+  proof by bv

@@ -24,7 +24,7 @@ static inline uint64_t jit_publish(const CleverJitFrame *f, uint8_t *res) {
 enum { JIT_HOT_SLOTS = 8192 };
 static _Thread_local struct {
     uint64_t epoch;
-    CleverJitHotSlot slots[JIT_HOT_SLOTS];
+    _Alignas(64) CleverJitHotSlot slots[JIT_HOT_SLOTS];
 } jit_hot;
 
 static void jit_start_storage(CleverJitFrame *f) {

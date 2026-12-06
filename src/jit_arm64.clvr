@@ -2457,6 +2457,73 @@ private fun copyLogData(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, of
   if (empty != 0u64) { patchBranch(words, state, empty, state[WORDCOUNT_S]) }
 }
 
+// Leaves the context, log count and payload cursor in ADDR, T0 and T1.
+private fun checkLogCapacity(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, size: U64): (U64, U64, U64) {
+  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
+  emitPair(words, state, A_LDP, T0, T1, ADDR, 56i64, TARGET)
+  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LOG_CAP)
+  emitReg(words, state, A_SUBS, A_ZR, T0, TARGET)
+  val count = emitWord(words, state, A_BCOND | A_HS)
+  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LDATA_LEN)
+  emitReg(words, state, A_SUBS, TARGET, TARGET, T1)
+  val cursor = emitWord(words, state, A_BCOND | A_LO)
+  var payload = 0u64
+  if (size != A_ZR) {
+    emitReg(words, state, A_SUBS, A_ZR, TARGET, size)
+    payload = emitWord(words, state, A_BCOND | A_LO)
+  }
+  (count, cursor, payload)
+}
+
+// The growth path runs only for nonempty, checked 32-bit offset and length.
+// Before writing memory it proves enough gas for growth and the full LOG payload.
+private fun growLogMemory(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                          offset: U64, size: U64, rejoin: U64) {
+  val (badCount, badCursor, badPayload) = checkLogCapacity(words, state, size)
+  emitReg(words, state, A_ADD, TARGET, offset, size)
+  emitImm(words, state, A_ADD, TARGET, TARGET, 31u64)
+  emitShift(words, state, A_LSRV, TARGET, TARGET, 5u64)
+  emitShift(words, state, A_LSLV, ADDR, TARGET, 5u64)
+  emitLoadStore(words, state, A_LDR, T1, FRAME, FRAME_MEMORY_LEN)
+  emitReg(words, state, A_SUBS, A_ZR, ADDR, T1)
+  val tooLarge = emitWord(words, state, A_BCOND | A_HI)
+  emitReg(words, state, A_MUL, T0, TARGET, TARGET)
+  emitShift(words, state, A_LSRV, T0, T0, 9u64)
+  emitReg(words, state, A_ADD, T0, T0, TARGET)
+  emitShift(words, state, A_LSLV, TARGET, TARGET, 1u64)
+  emitReg(words, state, A_ADD, T0, T0, TARGET)
+  emitShift(words, state, A_LSRV, T1, MSIZE, 5u64)
+  emitReg(words, state, A_MUL, TARGET, T1, T1)
+  emitShift(words, state, A_LSRV, TARGET, TARGET, 9u64)
+  emitReg(words, state, A_SUB, T0, T0, TARGET)
+  emitReg(words, state, A_SUB, T0, T0, T1)
+  emitShift(words, state, A_LSLV, T1, T1, 1u64)
+  emitReg(words, state, A_SUB, T0, T0, T1)
+  emitShift(words, state, A_LSLV, T1, size, 3u64)
+  emitReg(words, state, A_ADD, T1, T1, T0)
+  emitReg(words, state, A_SUBS, A_ZR, GAS, T1)
+  val insufficientGas = emitWord(words, state, A_BCOND | A_LO)
+  emitReg(words, state, A_SUB, GAS, GAS, T0)
+  emitReg(words, state, A_ADD, T0, MEMORY, MSIZE)
+  emitReg(words, state, A_ADD, T1, MEMORY, ADDR)
+  emitMove(words, state, MSIZE, ADDR)
+  val loop = state[WORDCOUNT_S]
+  emitPair(words, state, A_STP, A_ZR, A_ZR, T0, 0i64, TARGET)
+  emitPair(words, state, A_STP, A_ZR, A_ZR, T0, 16i64, TARGET)
+  emitImm(words, state, A_ADD, T0, T0, 32u64)
+  emitReg(words, state, A_SUBS, A_ZR, T0, T1)
+  val again = emitWord(words, state, A_BCOND | A_LO)
+  patchBranch(words, state, again, loop)
+  val back = emitWord(words, state, A_B)
+  patchBranch(words, state, back, rejoin)
+  val fail = state[WORDCOUNT_S]
+  patchBranch(words, state, badCount, fail)
+  patchBranch(words, state, badCursor, fail)
+  if (badPayload != 0u64) { patchBranch(words, state, badPayload, fail) }
+  patchBranch(words, state, tooLarge, fail)
+  patchBranch(words, state, insufficientGas, fail)
+}
+
 private fun inlineLog(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, pc: U64, gasCredit: U64) {
   val top = state[HEIGHT_S] -% 1u64
   val off = state[STACK_S + (top & 127u64)]
@@ -2468,30 +2535,26 @@ private fun inlineLog(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: 
   val size = valueReg(state, len, 0u64)
   val empty = valueBacking(state, len) == CONSTANT && valueBits(state, len) == 0u64
   if (!empty) { materialize(words, state, off) }
-  var misses: Array<U64, 8> = [0u64; 8]
+  var misses: Array<U64, 7> = [0u64; 7]
+  var expansion = 0u64
   emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_IS_STATIC)
   misses[0] = emitWord(words, state, A_CBNZ | T0)
   if (!empty) {
     misses[1] = guardMemOperand(words, state, len)
     val skip = if (valueBacking(state, len) != CONSTANT) { emitWord(words, state, A_CBZ | size) } else { 0u64 }
     misses[2] = guardMemOperand(words, state, off)
-    misses[3] = guardMemoryWindow(words, state, off, len)
+    expansion = guardMemoryWindow(words, state, off, len)
     if (skip != 0u64) { patchBranch(words, state, skip, state[WORDCOUNT_S]) }
   }
-  emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_CONTEXT)
-  emitPair(words, state, A_LDP, T0, T1, ADDR, 56i64, TARGET)
-  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LOG_CAP)
-  emitReg(words, state, A_SUBS, A_ZR, T0, TARGET)
-  misses[4] = emitWord(words, state, A_BCOND | A_HS)
-  emitLoadStore(words, state, A_LDR, TARGET, FRAME, FRAME_LDATA_LEN)
-  emitReg(words, state, A_SUBS, TARGET, TARGET, T1)
-  misses[5] = emitWord(words, state, A_BCOND | A_LO)
+  val rejoin = state[WORDCOUNT_S]
+  val (badCount, badCursor, badPayload) = checkLogCapacity(words, state, size)
+  misses[3] = badCount
+  misses[4] = badCursor
+  misses[5] = badPayload
   if (!empty) {
-    emitReg(words, state, A_SUBS, A_ZR, TARGET, size)
-    misses[6] = emitWord(words, state, A_BCOND | A_LO)
     emitShift(words, state, A_LSLV, TARGET, size, 3u64)
     emitReg(words, state, A_SUBS, A_ZR, GAS, TARGET)
-    misses[7] = emitWord(words, state, A_BCOND | A_LO)
+    misses[6] = emitWord(words, state, A_BCOND | A_LO)
     emitReg(words, state, A_SUB, GAS, GAS, TARGET)
   }
   emitImm(words, state, A_ADD, TARGET, T0, 1u64)
@@ -2522,8 +2585,12 @@ private fun inlineLog(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: 
   }
   if (!empty) { copyLogData(words, state, off, len) }
   val fast = emitWord(words, state, A_B)
+  if (expansion != 0u64) {
+    patchBranch(words, state, expansion, state[WORDCOUNT_S])
+    growLogMemory(words, state, valueReg(state, off, 0u64), size, rejoin)
+  }
   val slow = state[WORDCOUNT_S]
-  for (i in 0u64 until 8u64) {
+  for (i in 0u64 until 7u64) {
     if (misses[i] != 0u64) { patchBranch(words, state, misses[i], slow) }
   }
   helperDynamic(words, state, op, topics +% 2u64, pc, gasCredit, true)
@@ -2539,15 +2606,17 @@ private fun inlineLog(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: 
 // Results: the cache slot in ADDR and a branch taken on an epoch/key miss.
 private fun hotStorageProbe(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, key: U64): U64 {
   emitLoadStore(words, state, A_LDR, ADDR, FRAME, FRAME_HOT_SLOTS)
-  emitBitfield(words, state, false, T1, valueReg(state, key, 0u64), 0u64, JIT_HOT_INDEX_BITS -% 1u64)
-  emitShift(words, state, A_LSLV, T1, T1, JIT_HOT_ENTRY_SHIFT)
+  emitBitfield(words, state, false, T1, valueReg(state, key, 0u64),
+               64u64 -% JIT_HOT_ENTRY_SHIFT, JIT_HOT_INDEX_BITS -% 1u64)
   emitReg(words, state, A_ADD, ADDR, ADDR, T1)
   emitLoadStore(words, state, A_LDR, T0, FRAME, FRAME_HOT_EPOCH)
   emitLoadStore(words, state, A_LDR, T1, ADDR, 0u64)
   emitReg(words, state, A_SUBS, A_ZR, T0, T1)
-  for (i in 0u64 until 4u64) {
-    emitLoadStore(words, state, A_LDR, T0, ADDR, 32u64 +% (i << 3u64))
-    emitWord(words, state, jitEncodeCcmpEq(T0, valueReg(state, key, i)))
+  for (pair in 0u64 until 2u64) {
+    val limb = pair << 1u64
+    emitPair(words, state, A_LDP, T0, T1, ADDR, (32u64 +% (limb << 3u64)).truncI64(), TARGET)
+    emitWord(words, state, jitEncodeCcmpEq(T0, valueReg(state, key, limb)))
+    emitWord(words, state, jitEncodeCcmpEq(T1, valueReg(state, key, limb +% 1u64)))
   }
   emitWord(words, state, A_BCOND | A_NE)
 }

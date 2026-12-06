@@ -258,6 +258,7 @@ const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_
         p->bitmap = NULL;
     }
     if (!p->image) return NULL;
+    if (code_hash && matches_binding(p, code, len, jd, code_hash)) return p;
     /* Direct and indirect branches use canonical destinations from analysis. */
     if (memcmp(jd, p->bitmap, words * sizeof(*p->bitmap))) return NULL;
     if (code_hash) {
