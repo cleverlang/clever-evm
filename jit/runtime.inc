@@ -255,6 +255,26 @@ static uint64_t jit_memory(CleverJitFrame *f, uint8_t *args, unsigned op,
     if (n && (!jit_fits64(off) || clv_ld64(off) > UINT32_MAX)) return UINT64_MAX;
     uint64_t offset = n ? clv_ld64(off) : 0;
     uint64_t left = gas - extra;
+    if (copy && n == 32 && offset == msize && msize + 32 <= f->memory_len) {
+        uint64_t w = msize >> 5;
+        uint64_t grow = 3 + (((w * w & 511) + 2 * w + 1) >> 9); /* jitGrow1Gas */
+        if (left >= grow) {
+            const uint8_t *input = op == 0x37 ? f->input : f->code;
+            uint64_t input_len = op == 0x37 ? f->input_len : f->code_len;
+            uint64_t start = clv_ld64(src);
+            // The copy writes the entire newly allocated word, including any
+            // zero padding at EOF, so it can also initialize the word.
+            if (!jit_fits64(src) || start >= input_len) {
+                __builtin_memset(f->memory + offset, 0, 32);
+            } else if (input_len - start >= 32) {
+                __builtin_memcpy(f->memory + offset, input + start, 32);
+            } else {
+                jit_copyPadded(f->memory, f->memory_len, offset, input, input_len, src, 32);
+            }
+            f->msize = msize + 32;
+            return extra + grow;
+        }
+    }
     if (n && offset + n > msize) {
         struct clv_ret_u64_u64_u64 grown =
             jit_memExpand(f->memory, f->memory_len, msize, left, off, len);

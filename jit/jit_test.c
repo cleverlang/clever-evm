@@ -59,6 +59,23 @@ int main(void) {
     outcome(&f, 7, 1, 78, 64);
     assert(f.stack[0] == sizeof(copy) && f.memory[33] == 0xab);
 
+    /* A word copied into freshly expanded memory must initialize every byte. */
+    uint8_t copy_word[] = {0x60, 32, 0x60, 0, 0x5f, 0x37, 0};
+    const uint8_t starts[] = {0, 31, 32};
+    f.input[31] = 0xcd;
+    for (size_t k = 0; k < sizeof(starts); ++k) {
+        copy_word[3] = starts[k];
+        load(&f, copy_word, sizeof(copy_word));
+        memset(f.memory, 0xa5, sizeof(f.memory));
+        assert(run(&f, sizeof(copy_word), 100) == 0);
+        outcome(&f, 6, 0, 83, 32);
+        for (size_t i = 0; i < 32; ++i) {
+            size_t src = starts[k] + i;
+            assert(f.memory[i] == (src < sizeof(f.input) ? f.input[src] : 0));
+        }
+        assert(f.memory[32] == 0xa5);
+    }
+
     const uint8_t underflow[] = {0x5f, 0x01};
     load(&f, underflow, sizeof(underflow));
     assert(run(&f, sizeof(underflow), 100) == 17);
