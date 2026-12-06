@@ -37,6 +37,12 @@ inline fun jitEncodeBitfield(signedWord: Bool, d: U64, n: U64, lo: U64, hi: U64)
 inline fun jitEncodeMsub(d: U64, n: U64, m: U64, minuend: U64): U64 =
   ((((0x9b008000u64 | (m << 16u64)) | (minuend << 10u64)) | (n << 5u64)) | d)
 
+inline fun jitEncodeMadd(d: U64, n: U64, m: U64, addend: U64): U64 =
+  ((((0x9b000000u64 | (m << 16u64)) | (addend << 10u64)) | (n << 5u64)) | d)
+
+inline fun jitEncodeTbz(isNonZero: Bool, reg: U64, bit: U64, imm14: U64): U64 =
+  (((((0x36000000u64 | ((bit & 32u64) << 26u64)) | ((if (isNonZero) { 1u64 } else { 0u64 }) << 24u64)) | ((bit & 31u64) << 19u64)) | ((imm14 & 0x3fffu64) << 5u64)) | (reg & 31u64))
+
 inline fun jitEncodeCsel(d: U64, n: U64, m: U64, cond: U64): U64 =
   ((((0x9a800000u64 | (m << 16u64)) | (cond << 12u64)) | (n << 5u64)) | d)
 

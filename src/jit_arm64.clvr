@@ -177,6 +177,8 @@ private const LASTMUL_PROD_S: U64 = 2035u64
 private const LASTMUL_LHS_S: U64 = 2036u64
 private const LASTMUL_RHS_S: U64 = 2037u64
 private const HAS_SIGNED_S: U64 = 2038u64
+private const CHECKED_MSIZE_S: U64 = 2039u64
+private const CHECKED_INLEN_S: U64 = 2040u64
 private const STACK_S: U64 = 16u64
 private const OWNER_S: U64 = 144u64
 private const ENTRY_S: U64 = 1968u64
@@ -211,6 +213,12 @@ private fun patchBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, at
   val delta: I64 = ((to).truncI64() -% (at).truncI64())
   if ((((word == A_B) && (delta >= (0i64 -% ((1u64 << 25u64)).truncI64()))) && (delta < ((1u64 << 25u64)).truncI64()))) {
     writeU32(words, at, (word | ((delta).truncU64() & 0x3ffffffu64)))
+  } else if ((((word >> 25u64) & 0x3fu64) == 0x1bu64)) {
+    if (((delta >= (0i64 -% ((1u64 << 13u64)).truncI64())) && (delta < ((1u64 << 13u64)).truncI64()))) {
+      writeU32(words, at, (word | (((delta).truncU64() & 0x3fffu64) << 5u64)))
+    } else {
+      state[FAILED_S] = 1u64
+    }
   } else {
     if ((((word != A_B) && (delta >= (0i64 -% ((1u64 << 18u64)).truncI64()))) && (delta < ((1u64 << 18u64)).truncI64()))) {
       writeU32(words, at, (word | (((delta).truncU64() & 0x7ffffu64) << 5u64)))
@@ -287,6 +295,14 @@ private fun emitExtract(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, d:
 
 private fun emitMsub(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, d: U64, n: U64, m: U64, minuend: U64) {
   emitWord(words, state, jitEncodeMsub(d, n, m, minuend))
+}
+
+private fun emitMadd(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, d: U64, n: U64, m: U64, addend: U64) {
+  emitWord(words, state, jitEncodeMadd(d, n, m, addend))
+}
+
+private fun emitTbz(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, isNonZero: Bool, reg: U64, bit: U64): U64 {
+  emitWord(words, state, jitEncodeTbz(isNonZero, reg, bit, 0u64))
 }
 
 private fun emitLoadStore(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, d: U64, n: U64, byteOffset: U64) {
@@ -422,13 +438,16 @@ private fun spillOffset(id: U64): I64 = jitSpillOffset(id)
 private fun spill(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64) {
   val value: U64 = id
   if (((valueBacking(state, value) == DIRTY) && (valueRefs(state, value) != 0u64))) {
-    if (true) {
-      var i: U64 = 0u64
-      for (fuel1 in 0u64 until 128u64) {
-        val tmp1 = limbs(state, value)
-        if (!(i < tmp1)) { break }
-        val tmp2 = spillOffset(id)
-        emitLoadStore(words, state, A_STR, valueReg(state, value, i), A_SP, ((tmp2).truncU64() +% (8u64 *% i)))
+    val n: U64 = limbs(state, value)
+    val baseOff: I64 = spillOffset(id)
+    var i: U64 = 0u64
+    for (fuel1 in 0u64 until 4u64) {
+      if (!(i < n)) { break }
+      if (((i +% 2u64) <= n)) {
+        emitPair(words, state, A_STP, valueReg(state, value, i), valueReg(state, value, (i +% 1u64)), A_SP, (baseOff +% ((8u64 *% i)).truncI64()), ADDR)
+        i = (i +% 2u64)
+      } else {
+        emitLoadStore(words, state, A_STR, valueReg(state, value, i), A_SP, ((baseOff).truncU64() +% (8u64 *% i)))
         i = (i +% 1u64)
       }
     }
@@ -507,12 +526,15 @@ private fun materialize(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id
       emitPair(words, state, A_LDP, valueReg(state, value, 2u64), valueReg(state, value, 3u64), STACK, (valueSlot(state, value) +% 16i64), ADDR)
     } else {
       if ((valueBacking(state, value) == SPILL_SLOT)) {
-        if (true) {
-          var i: U64 = 0u64
-          for (fuel4 in 0u64 until 128u64) {
-            if (!(i < n)) { break }
-            val tmp4 = spillOffset(id)
-            emitLoadStore(words, state, A_LDR, valueReg(state, value, i), A_SP, ((tmp4).truncU64() +% (8u64 *% i)))
+        val baseOff: I64 = spillOffset(id)
+        var i: U64 = 0u64
+        for (fuel4 in 0u64 until 4u64) {
+          if (!(i < n)) { break }
+          if (((i +% 2u64) <= n)) {
+            emitPair(words, state, A_LDP, valueReg(state, value, i), valueReg(state, value, (i +% 1u64)), A_SP, (baseOff +% ((8u64 *% i)).truncI64()), ADDR)
+            i = (i +% 2u64)
+          } else {
+            emitLoadStore(words, state, A_LDR, valueReg(state, value, i), A_SP, ((baseOff).truncU64() +% (8u64 *% i)))
             i = (i +% 1u64)
           }
         }
@@ -987,6 +1009,8 @@ private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2
   state[NEED_S] = carry
   state[USED_S] = 0u64
   state[LASTMUL_PROD_S] = 128u64
+  state[CHECKED_MSIZE_S] = 0u64
+  state[CHECKED_INLEN_S] = 0u64
   for (i in 0u64 until carry) {
     val pos: U64 = ((carry -% 1u64) -% i)
     val id: U64 = newValue(state, DIRTY, 256u64)
@@ -1517,8 +1541,12 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
       emitMove(words, state, ADDR, MEMORY)
     } else if (offConst) {
       val cOff: U64 = valueLiteral(state, offId, 0u64)
-      compareImm(words, state, MSIZE, (cOff +% cLen))
-      miss2 = emitWord(words, state, (A_BCOND | A_LO))
+      val needMem: U64 = (cOff +% cLen)
+      if ((needMem > state[CHECKED_MSIZE_S])) {
+        compareImm(words, state, MSIZE, needMem)
+        miss2 = emitWord(words, state, (A_BCOND | A_LO))
+        state[CHECKED_MSIZE_S] = needMem
+      }
       if ((cOff == 0u64)) {
         emitMove(words, state, ADDR, MEMORY)
       } else {
@@ -1875,9 +1903,11 @@ private fun mulLimb(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, output
     var i: U64 = 1u64
     for (fuel1 in 0u64 until 128u64) {
       if (!(i < n)) { break }
-      emitReg(words, state, A_MUL, T1, limb, valueReg(state, v, i))
-      emitReg(words, state, (if (((i +% 1u64) == n)) { A_ADD } else { A_ADDS }), valueReg(state, outputValue, i), T0, T1)
-      if (((i +% 1u64) < n)) {
+      if (((i +% 1u64) == n)) {
+        emitMadd(words, state, valueReg(state, outputValue, i), limb, valueReg(state, v, i), T0)
+      } else {
+        emitReg(words, state, A_MUL, T1, limb, valueReg(state, v, i))
+        emitReg(words, state, A_ADDS, valueReg(state, outputValue, i), T0, T1)
         emitReg(words, state, A_UMULH, T0, limb, valueReg(state, v, i))
         emitReg(words, state, A_ADC, T0, T0, A_ZR)
       }
@@ -1897,9 +1927,11 @@ private fun mulLimbRegs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   }
   emitReg(words, state, A_UMULH, T0, limb, vRegs[0])
   for (i in 1u64 until on) {
-    emitReg(words, state, A_MUL, T1, limb, vRegs[i & 3u64])
-    emitReg(words, state, (if (((i +% 1u64) == on)) { A_ADD } else { A_ADDS }), oRegs[i & 3u64], T0, T1)
-    if (((i +% 1u64) < on)) {
+    if (((i +% 1u64) == on)) {
+      emitMadd(words, state, oRegs[i & 3u64], limb, vRegs[i & 3u64], T0)
+    } else {
+      emitReg(words, state, A_MUL, T1, limb, vRegs[i & 3u64])
+      emitReg(words, state, A_ADDS, oRegs[i & 3u64], T0, T1)
       emitReg(words, state, A_UMULH, T0, limb, vRegs[i & 3u64])
       emitReg(words, state, A_ADC, T0, T0, A_ZR)
     }
@@ -2570,6 +2602,7 @@ private fun emitDiv128By128Core(words: &mut Slice<U32>, state: &mut Array<U64, 2
   val isZero: U64 = emitWord(words, state, (A_BCOND | A_LO))
   emitPair(words, state, A_STP, o0, o1, A_SP, (CALL_ARGS).truncI64(), ADDR)
   emitPair(words, state, A_STP, o2, o3, A_SP, ((CALL_ARGS +% 16u64)).truncI64(), ADDR)
+  val alreadyNorm: U64 = emitTbz(words, state, true, o3, 63u64)
   emitWord(words, state, ((A_CLZ | ((o3 & 31u64) << 5u64)) | (T0 & 31u64)))
   loadImmediate(words, state, ADDR, 63u64)
   emitReg(words, state, A_SUB, ADDR, ADDR, T0)
@@ -2584,6 +2617,12 @@ private fun emitDiv128By128Core(words: &mut Slice<U32>, state: &mut Array<U64, 2
   emitReg(words, state, A_LSRV, TARGET, TARGET, ADDR)
   emitReg(words, state, A_ORR, o3, o3, TARGET)
   emitMove(words, state, o0, T1)
+  val normDone: U64 = emitWord(words, state, A_B)
+  patchBranch(words, state, alreadyNorm, state[WORDCOUNT_S])
+  emitMove(words, state, o2, o3)
+  emitMove(words, state, o3, o1)
+  emitMove(words, state, o0, A_ZR)
+  patchBranch(words, state, normDone, state[WORDCOUNT_S])
   emitUdiv2By1Norm(words, state, o0, o2, o3)
   emitPair(words, state, A_LDP, o2, o3, A_SP, ((CALL_ARGS +% 16u64)).truncI64(), ADDR)
   val checkLoop: U64 = state[WORDCOUNT_S]
@@ -3436,18 +3475,30 @@ private fun memoryOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   val fixed: Bool = (((valueBacking(state, offset) == CONSTANT) && (valueLiteral(state, offset, 0u64) <= 4095u64)) && (valueBits(state, offset) <= 12u64))
   val fullStore: Bool = (((op == OP_MSTORE) && fixed) && ((valueLiteral(state, offset, 0u64) % 32u64) == 0u64))
   val canOutOfLine: Bool = (((stubCount < MAX_STUBS) && ((stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S])) <= STUB_POOL_CAP)) && (pc < 0xffffffu64) && (remaining < 0xffffffffu64))
+  var skipBoundsCheck: Bool = false
   if (fixed) {
     displacement = valueLiteral(state, offset, 0u64)
-    compareImm(words, state, sizeReg, (displacement +% accessSize))
-    if (canOutOfLine) {
-      val miss: U64 = emitWord(words, state, (A_BCOND | A_LO))
-      val flags: U64 = ((1u64 | (if (fullStore) { 2u64 } else { 0u64 })) | (if (calldata) { 4u64 } else { 0u64 }))
-      val packedTarget: U64 = (((pc | (op << 24u64)) | (flags << 32u64)) | (displacement << 40u64))
-      val packedGas: U64 = (remaining | (state[WORDCOUNT_S] << 32u64))
-      stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, miss, STUB_KIND_MEM, packedTarget, packedGas, state[HEIGHT_S], 0u64, 0u64)
-      stubCount = stubCount +% 1u64
+    val needBound: U64 = (displacement +% accessSize)
+    val alreadyChecked: Bool = if (calldata) { (needBound <= state[CHECKED_INLEN_S]) } else { (needBound <= state[CHECKED_MSIZE_S]) }
+    if (alreadyChecked) {
+      skipBoundsCheck = true
     } else {
-      fits = emitWord(words, state, (A_BCOND | A_HS))
+      compareImm(words, state, sizeReg, needBound)
+      if (canOutOfLine) {
+        val miss: U64 = emitWord(words, state, (A_BCOND | A_LO))
+        val flags: U64 = ((1u64 | (if (fullStore) { 2u64 } else { 0u64 })) | (if (calldata) { 4u64 } else { 0u64 }))
+        val packedTarget: U64 = (((pc | (op << 24u64)) | (flags << 32u64)) | (displacement << 40u64))
+        val packedGas: U64 = (remaining | (state[WORDCOUNT_S] << 32u64))
+        stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, miss, STUB_KIND_MEM, packedTarget, packedGas, state[HEIGHT_S], 0u64, 0u64)
+        stubCount = stubCount +% 1u64
+      } else {
+        fits = emitWord(words, state, (A_BCOND | A_HS))
+      }
+      if (calldata) {
+        state[CHECKED_INLEN_S] = needBound
+      } else {
+        state[CHECKED_MSIZE_S] = needBound
+      }
     }
   } else {
     materialize(words, state, id)
@@ -3484,7 +3535,7 @@ private fun memoryOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
       fits = emitWord(words, state, (A_BCOND | A_LS))
     }
   }
-  if (!canOutOfLine) {
+  if ((!canOutOfLine && !skipBoundsCheck)) {
     var grown: U64 = 0u64
     if (!calldata) {
       if (fixed) {
@@ -3865,6 +3916,8 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
   state[NEED_S] = (initialB.need).truncU64()
   state[USED_S] = 0u64
   state[LASTMUL_PROD_S] = 128u64
+  state[CHECKED_MSIZE_S] = 0u64
+  state[CHECKED_INLEN_S] = 0u64
   val memNeed: U64 = (initialB.need).truncU64() -% entryCarry
   for (i in 0u64 until (initialB.need).truncU64()) {
     if ((i < memNeed)) {

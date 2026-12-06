@@ -1034,6 +1034,22 @@ law jit_encode_msub_roundtrip(d: U64, n: U64, m: U64, a: U64):
   }
   proof by bv
 
+law jit_encode_madd_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeMadd(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_tbz_roundtrip(nz: Bool, reg: U64, bit: U64, imm14: U64):
+  if (reg >= 32u64 || bit >= 64u64 || imm14 >= 16384u64) { true } else {
+    val w = jitEncodeTbz(nz, reg, bit, imm14)
+    val decBit = (((w >> 31u64) & 1u64) << 5u64) | ((w >> 19u64) & 31u64)
+    val decNz = ((w >> 24u64) & 1u64) == 1u64
+    (w & 31u64) == reg && ((w >> 5u64) & 0x3fffu64) == imm14 && decBit == bit && decNz == nz
+  }
+  proof by bv
+
 law jit_encode_csel_roundtrip(d: U64, n: U64, m: U64, cond: U64):
   if (d >= 32u64 || n >= 32u64 || m >= 32u64 || cond >= 16u64) { true } else {
     val w = jitEncodeCsel(d, n, m, cond)
