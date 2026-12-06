@@ -124,6 +124,8 @@ fun jitCfgTransfer(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
   for (opIndex in 0u64 until 64u64) {
     if (pc >= end) { break }
     val op = cfgByte(code, pc)
+    // A terminal instruction has no edge to the next bytecode block.
+    if (jitIsHalt(op)) { return (0u64, len, 0u64) }
     val id = opIndex +% 16u64
     val a = stack[(height -% 1u64) & 127u64]
     if (op == 0x56u64 || op == 0x57u64) {

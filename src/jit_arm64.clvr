@@ -2410,8 +2410,6 @@ private fun helperDynamic(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, 
   helperDynamicEx(words, state, op, arity, pc, gasCredit, updatesMemory, 0u64)
 }
 
-private fun isHalt(op: U64): Bool = op == OP_STOP || op == OP_RETURN || op == OP_REVERT
-
 // Branch if a nonzero memory operand is outside the interpreter's 32-bit limit.
 private fun guardMemOperand(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64): U64 {
   if (valueBits(state, id) <= 32u64) { return 0u64 }
@@ -5588,7 +5586,7 @@ private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Sl
 }
 
 private fun supported(op: U64): Bool {
-  if (isHalt(op)) { return true }
+  if (jitIsHalt(op)) { return true }
   val tmp1 = isMemoryOp(op)
   val tmp2 = envIndex(op)
   (((((((((((((((((op >= OP_ADD) && (op <= OP_MULMOD)) || (op == OP_SIGNEXTEND)) || ((op >= OP_LT) && (op <= OP_SAR))) || ((op >= OP_PUSH0) && (op <= OP_SWAP16))) || ((op >= OP_LOG0) && (op <= OP_LOG4))) || (op == OP_POP)) || (op == OP_CALLDATASIZE)) || (op == OP_CODESIZE)) || (op == OP_CALLDATACOPY)) || (op == OP_CODECOPY)) || (op == OP_KECCAK256)) || (op == OP_SLOAD)) || (op == OP_SSTORE)) || tmp1) || ((op >= OP_JUMP) && (op <= OP_JUMPDEST))) || (tmp2 >= 0i64))
@@ -5961,7 +5959,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
         }
         break
       }
-      if (isHalt(op)) {
+      if (jitIsHalt(op)) {
         inlineHalt(words, state, op, pc, remaining +% cost)
         terminal = true
         break
@@ -6525,7 +6523,7 @@ private fun analyzeBlock(code: &Slice<U8>, table: &Slice<U64>, start: U64, len: 
     gas = gas +% (info & 65535u64)
     ops = ops +% 1u64
     pc = pc +% 1u64 +% immediateSize(op)
-    if (op == OP_JUMP || op == OP_JUMPI || isHalt(op)) { break }
+    if (op == OP_JUMP || op == OP_JUMPI || jitIsHalt(op)) { break }
   }
   JitBlock(start, pc, gas, need, growth, ops, delta)
 }

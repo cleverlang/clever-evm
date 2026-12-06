@@ -132,6 +132,9 @@ inline fun jitWordOverlap(a: U64, b: U64): Bool = a < b +% 32u64 && b < a +% 32u
 const JIT_HOT_INDEX_BITS: U64 = 13u64
 const JIT_HOT_ENTRY_SHIFT: U64 = 6u64
 
+// Native terminal opcodes end both emission and CFG transfer.
+inline fun jitIsHalt(op: U64): Bool = op == 0x00u64 || op == 0xf3u64 || op == 0xfdu64
+
 // A carry layout describes a contiguous prefix of the stack, top first.
 // Four low bits hold the count and each following pair encodes limbs minus one.
 inline fun jitLayoutCount(layout: U64): U64 = layout & 15u64
