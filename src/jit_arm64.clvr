@@ -625,7 +625,7 @@ private fun flushStack(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, hei
       val id: U64 = state[STACK_S + (i & 127u64)]
       val entryId: U64 = (if ((i < need)) { state[ENTRY_S + (i & 63u64)] } else { 128u64 })
       if (!((i < need) && (id == entryId))) {
-        if (((((i < need) && (valueBacking(state, entryId) == STACK_SLOT)) && !valueInRegs(state, entryId)) && (valueRefs(state, entryId) != 0u64))) {
+        if ((((((i < need) && (entryId < 128u64)) && (valueBacking(state, entryId) == STACK_SLOT)) && !valueInRegs(state, entryId)) && (valueRefs(state, entryId) != 0u64))) {
           if (true) {
             var limb: U64 = 0u64
             for (fuel2 in 0u64 until 128u64) {
@@ -693,8 +693,147 @@ private fun recordStub(state: &Array<U64, 2048>, stubMeta: &mut Array<U64, 64>, 
   p
 }
 
+private inline fun carryReg(pos: U64, limb: U64): U64 {
+  ((2u64 +% (pos *% 4u64)) +% limb)
+}
+
+private fun isMoveSource(moveSrc: &Array<U64, 16>, reg: U64): Bool {
+  for (i in 0u64 until 12u64) {
+    if ((moveSrc[i] == reg)) { return true }
+  }
+  false
+}
+
+private fun flushToCarry(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, height: U64, carry: U64) {
+  var saved: Array<Bool, 128> = [false; 128]
+  val need: U64 = state[NEED_S]
+  val stored: U64 = height -% carry
+  for (i in 0u64 until stored) {
+    val id: U64 = state[STACK_S + (i & 127u64)]
+    val entryId: U64 = (if ((i < need)) { state[ENTRY_S + (i & 63u64)] } else { 128u64 })
+    if (!((i < need) && (id == entryId))) {
+      if ((((((i < need) && (entryId < 128u64)) && (valueBacking(state, entryId) == STACK_SLOT)) && !valueInRegs(state, entryId)) && (valueRefs(state, entryId) != 0u64))) {
+        var limb: U64 = 0u64
+        for (fuel2 in 0u64 until 2u64) {
+          readPair(words, state, entryId, limb, false)
+          val tmp1 = spillOffset(entryId)
+          emitPair(words, state, A_STP, T0, T1, A_SP, (tmp1 +% ((limb).truncI64() *% 8i64)), ADDR)
+          limb = (limb +% 2u64)
+        }
+        saved[entryId & 127u64] = true
+      }
+      val offset: I64 = (((i).truncI64() -% (need).truncI64()) *% 32i64)
+      var limb: U64 = 0u64
+      for (fuel3 in 0u64 until 2u64) {
+        writePair(words, state, id, limb, STACK, (offset +% ((limb).truncI64() *% 8i64)), saved[id & 127u64])
+        limb = (limb +% 2u64)
+      }
+    }
+  }
+  var moveSrc: Array<U64, 16> = [A_ZR; 16]
+  var pending: U64 = 0u64
+  for (pos in 0u64 until carry) {
+    val id: U64 = state[STACK_S + (((height -% 1u64) -% pos) & 127u64)]
+    if (valueInRegs(state, id)) {
+      for (limb in 0u64 until 4u64) {
+        val src: U64 = valueReg(state, id, limb)
+        val dst: U64 = carryReg(pos, limb)
+        if (((src != A_ZR) && (src != dst))) {
+          moveSrc[(dst -% 2u64) & 15u64] = src
+          pending = pending +% 1u64
+        }
+      }
+    }
+  }
+  for (step in 0u64 until 32u64) {
+    if ((pending == 0u64)) { break }
+    var moved: Bool = false
+    for (d in 0u64 until 12u64) {
+      val s: U64 = moveSrc[d]
+      if (((s != A_ZR) && !isMoveSource(moveSrc, (d +% 2u64)))) {
+        emitMove(words, state, (d +% 2u64), s)
+        moveSrc[d] = A_ZR
+        pending = pending -% 1u64
+        moved = true
+      }
+    }
+    if (!moved) {
+      var savedReg: U64 = A_ZR
+      for (d in 0u64 until 12u64) {
+        if ((moveSrc[d] != A_ZR)) {
+          savedReg = d +% 2u64
+          break
+        }
+      }
+      if ((savedReg == A_ZR)) { break }
+      emitMove(words, state, T0, savedReg)
+      for (d in 0u64 until 12u64) {
+        if ((moveSrc[d] == savedReg)) {
+          moveSrc[d] = T0
+        }
+      }
+    }
+  }
+  for (pos in 0u64 until carry) {
+    val id: U64 = state[STACK_S + (((height -% 1u64) -% pos) & 127u64)]
+    if (valueInRegs(state, id)) {
+      for (limb in 0u64 until 4u64) {
+        if ((valueReg(state, id, limb) == A_ZR)) {
+          emitMove(words, state, carryReg(pos, limb), A_ZR)
+        }
+      }
+    } else if ((valueBacking(state, id) == CONSTANT)) {
+      for (limb in 0u64 until 4u64) {
+        val lit: U64 = valueLiteral(state, id, limb)
+        if ((lit != 0u64)) {
+          loadImmediate(words, state, carryReg(pos, limb), lit)
+        } else {
+          emitMove(words, state, carryReg(pos, limb), A_ZR)
+        }
+      }
+    } else if (((valueBacking(state, id) == STACK_SLOT) && !saved[id & 127u64])) {
+      val slotOff: I64 = valueSlot(state, id)
+      emitPair(words, state, A_LDP, carryReg(pos, 0u64), carryReg(pos, 1u64), STACK, slotOff, ADDR)
+      emitPair(words, state, A_LDP, carryReg(pos, 2u64), carryReg(pos, 3u64), STACK, (slotOff +% 16i64), ADDR)
+    } else {
+      val n: U64 = limbs(state, id)
+      val spOff: I64 = spillOffset(id)
+      var limb: U64 = 0u64
+      for (fuel4 in 0u64 until 2u64) {
+        val r0: U64 = carryReg(pos, limb)
+        val r1: U64 = carryReg(pos, (limb +% 1u64))
+        if (((limb +% 1u64) < n)) {
+          emitPair(words, state, A_LDP, r0, r1, A_SP, (spOff +% ((limb).truncI64() *% 8i64)), ADDR)
+        } else {
+          if ((limb < n)) {
+            emitLoadStore(words, state, A_LDR, r0, A_SP, ((spOff).truncU64() +% (limb *% 8u64)))
+          } else {
+            emitMove(words, state, r0, A_ZR)
+          }
+          emitMove(words, state, r1, A_ZR)
+        }
+        limb = limb +% 2u64
+      }
+    }
+  }
+  cursorDelta(words, state, ((height).truncI64() -% (need).truncI64()))
+}
+
+private fun jumpToStatic(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                         entries: &mut Slice<U32>, jumps: &Slice<U32>, patches: &mut Slice<U32>,
+                         targetPc: U64, height: U64) {
+  val targetCarry: U64 = (if ((targetPc < state[CODELENGTH_S])) { (readU32(jumps, targetPc) & 3u64) } else { 0u64 })
+  if (((targetCarry != 0u64) && (height >= targetCarry))) {
+    flushToCarry(words, state, height, targetCarry)
+    linkAt(words, state, entries, patches, targetPc, true)
+  } else {
+    flushStack(words, state, height)
+    linkAt(words, state, entries, patches, targetPc, false)
+  }
+}
+
 private fun emitStubs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
-                      entries: &mut Slice<U32>, patches: &mut Slice<U32>,
+                      entries: &mut Slice<U32>, jumps: &Slice<U32>, patches: &mut Slice<U32>,
                       stubMeta: &Array<U64, 64>, stubPool: &Array<U64, 8192>, stubCount: U64) {
   for (s in 0u64 until stubCount) {
     val m: U64 = (s *% 8u64) & 63u64
@@ -724,8 +863,7 @@ private fun emitStubs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
       p = p +% 1u64
     }
     if ((kind == STUB_KIND_JUMP)) {
-      flushStack(words, state, flushHeight)
-      linkAt(words, state, entries, patches, targetPc)
+      jumpToStatic(words, state, entries, jumps, patches, targetPc, flushHeight)
     } else {
       fallback(words, state, targetPc, gasCredit)
     }
@@ -1080,6 +1218,30 @@ private fun binaryOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U
     unpin(state, ai)
     unpin(state, bi)
     return
+  }
+  if (((op == OP_ADD) || (op == OP_SUB))) {
+    val ySmallConst: Bool = ((valueBacking(state, y) == CONSTANT) && (valueBits(state, y) <= 12u64) && (valueLiteral(state, y, 0u64) < 4096u64))
+    val xSmallConst: Bool = ((op == OP_ADD) && (valueBacking(state, x) == CONSTANT) && (valueBits(state, x) <= 12u64) && (valueLiteral(state, x, 0u64) < 4096u64))
+    if ((ySmallConst || xSmallConst)) {
+      val baseId: U64 = (if (ySmallConst) { ai } else { bi })
+      val constId: U64 = (if (ySmallConst) { bi } else { ai })
+      materialize(words, state, baseId)
+      if ((valueReg(state, baseId, 0u64) != A_ZR)) {
+        val width: U64 = maxBits(valueBits(state, baseId), valueBits(state, constId))
+        val bits: U64 = (if ((op == OP_SUB)) { 256u64 } else { minBits((width +% 1u64), 256u64) })
+        val outputValue: U64 = pushResult(words, state, bits)
+        val n: U64 = limbs(state, outputValue)
+        val imm: U64 = valueLiteral(state, constId, 0u64)
+        emitImm(words, state, (if ((op == OP_ADD)) { (if ((n == 1u64)) { A_ADD } else { A_ADDS }) } else { A_SUBS }), valueReg(state, outputValue, 0u64), valueReg(state, baseId, 0u64), imm)
+        for (i in 1u64 until n) {
+          val insn: U64 = (if ((op == OP_ADD)) { (if (((i +% 1u64) == n)) { A_ADC } else { A_ADCS }) } else { (if (((i +% 1u64) == n)) { A_SBC } else { A_SBCS }) })
+          emitReg(words, state, insn, valueReg(state, outputValue, i), valueReg(state, baseId, i), A_ZR)
+        }
+        unpin(state, ai)
+        unpin(state, bi)
+        return
+      }
+    }
   }
   materialize(words, state, ai)
   materialize(words, state, bi)
@@ -1823,7 +1985,7 @@ private fun canContinueFallthrough(state: &Array<U64, 2048>, code: &Slice<U8>, t
 }
 
 private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
-                 entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
+                 entries: &mut Slice<U32>, jumps: &Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
                  stubMeta: &mut Array<U64, 64>, stubPool: &mut Array<U64, 8192>,
                  stubCount: &mut U64, stubPoolUsed: &mut U64, maxCheckedGrowth: I64,
                  op: U64, pc: U64, availableGas: U64): Bool {
@@ -1891,8 +2053,7 @@ private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Sl
   if (!dynamic) {
     val tmp4 = isTarget(state, bitmap, valueLiteral(state, dest, 0u64))
     if ((((valueBits(state, dest) <= 64u64) && (valueLiteral(state, dest, 0u64) < state[CODELENGTH_S])) && tmp4)) {
-      flushStack(words, state, nextHeight)
-      linkAt(words, state, entries, patches, valueLiteral(state, dest, 0u64))
+      jumpToStatic(words, state, entries, jumps, patches, valueLiteral(state, dest, 0u64), nextHeight)
     } else {
       fallback(words, state, pc, availableGas)
     }
@@ -1918,8 +2079,7 @@ private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Sl
   }
   if ((notTaken != 0u64)) {
     patchBranch(words, state, notTaken, state[WORDCOUNT_S])
-    flushStack(words, state, nextHeight)
-    linkAt(words, state, entries, patches, (pc +% 1u64))
+    jumpToStatic(words, state, entries, jumps, patches, (pc +% 1u64), nextHeight)
   }
   if ((badRange != 0u64)) {
     if ((badHigh != 0u64)) {
@@ -1945,7 +2105,7 @@ private fun immediateSize(op: U64): U64 {
 // A predicate consumed by JUMPI can branch directly on the condition flags.
 // Returns: 0 = not fused, 1 = fused & terminated, 2 = fused & continue fallthrough.
 private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
-                        entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
+                        entries: &mut Slice<U32>, jumps: &Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
                         stubMeta: &mut Array<U64, 64>, stubPool: &mut Array<U64, 8192>,
                         stubCount: &mut U64, stubPoolUsed: &mut U64, maxCheckedGrowth: I64,
                         b: &JitBlock, pc: U64, op: U64): U64 {
@@ -2002,11 +2162,10 @@ private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, co
     stubCount = stubCount +% 1u64
     return 2u64
   }
-  flushStack(words, state, state[HEIGHT_S])
   val notTaken: U64 = emitWord(words, state, (A_BCOND | ((condition ^ invert) ^ 1u64)))
-  linkAt(words, state, entries, patches, target)
+  jumpToStatic(words, state, entries, jumps, patches, target, state[HEIGHT_S])
   patchBranch(words, state, notTaken, state[WORDCOUNT_S])
-  linkAt(words, state, entries, patches, b.last)
+  jumpToStatic(words, state, entries, jumps, patches, b.last, state[HEIGHT_S])
   1u64
 }
 
@@ -2039,24 +2198,41 @@ private fun prependEntrySlots(state: &mut Array<U64, 2048>, extraNeed: U64) {
 }
 
 // Each native block checks the stack and prepays its static gas before executing.
-// Continues straight through non-JUMPDEST JUMPI fallthroughs without flushing registers.
-private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>, entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>, initialB: &JitBlock): U64 {
-  writeU32(entries, initialB.begin, (state[WORDCOUNT_S] *% 4u64))
-  emitWord(words, state, A_BTI_J)
+// Continues straight through non-JUMPDEST JUMPI fallthroughs without flushing registers,
+// and carries up to 3 top stack items in x2..x13 across loop headers and static jumps.
+private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>, entries: &mut Slice<U32>, jumps: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>, initialB: &JitBlock): U64 {
+  val entryCarry: U64 = (readU32(jumps, initialB.begin) & 3u64)
+  if ((entryCarry != 0u64)) {
+    writeU32(jumps, initialB.begin, ((state[WORDCOUNT_S] << 2) | entryCarry))
+  } else {
+    writeU32(entries, initialB.begin, (state[WORDCOUNT_S] *% 4u64))
+    emitWord(words, state, A_BTI_J)
+  }
   state[HEIGHT_S] = 0u64
   state[VALUECOUNT_S] = 0u64
   state[NEED_S] = (initialB.need).truncU64()
   state[USED_S] = 0u64
-  if (true) {
-    var i: I64 = 0i64
-    for (fuel1 in 0u64 until 128u64) {
-      if (!(i < initialB.need)) { break }
+  val memNeed: U64 = (initialB.need).truncU64() -% entryCarry
+  for (i in 0u64 until (initialB.need).truncU64()) {
+    if ((i < memNeed)) {
       val id: U64 = newValue(state, STACK_SLOT, 256u64)
-      setValueSlot(state, id, ((i -% initialB.need) *% 32i64))
-      state[ENTRY_S + ((i).truncU64() & 63u64)] = id
+      setValueSlot(state, id, (((i).truncI64() -% initialB.need) *% 32i64))
+      state[ENTRY_S + (i & 63u64)] = id
       pushValue(state, id)
       unpin(state, id)
-      i = (i +% 1i64)
+    } else {
+      val pos: U64 = (((initialB.need).truncU64() -% 1u64) -% i)
+      val id: U64 = newValue(state, DIRTY, 256u64)
+      for (limb in 0u64 until 4u64) {
+        val r: U64 = carryReg(pos, limb)
+        setValueReg(state, id, limb, r)
+        state[OWNER_S + (r & 31u64)] = id
+        state[USED_S] = (state[USED_S] | (1u64 << (r & 63u64)))
+      }
+      setValueInRegs(state, id, true)
+      state[ENTRY_S + (i & 63u64)] = 128u64
+      pushValue(state, id)
+      unpin(state, id)
     }
   }
   var badGas: U64 = 0u64
@@ -2066,6 +2242,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
   }
   compareImm(words, state, T0, ((((1024i64 -% initialB.need) -% initialB.growth)).truncU64() *% 32u64))
   val badStack: U64 = emitWord(words, state, (A_BCOND | A_HI))
+  val bodyWord: U64 = state[WORDCOUNT_S]
   if ((initialB.gas != 0u64)) {
     val tmp3 = fitsImmediate(initialB.gas)
     if (tmp3) {
@@ -2102,7 +2279,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
       val cost: U64 = (tmp5 & 65535u64)
       val n: U64 = immediateSize(op)
       remaining = (remaining -% cost)
-      val fusedRes = fusedBranch(words, state, code, table, entries, bitmap, patches, stubMeta, stubPool, stubCount, stubPoolUsed, maxCheckedGrowth, curB, pc, op)
+      val fusedRes = fusedBranch(words, state, code, table, entries, jumps, bitmap, patches, stubMeta, stubPool, stubCount, stubPoolUsed, maxCheckedGrowth, curB, pc, op)
       if ((fusedRes != 0u64)) {
         if ((fusedRes == 2u64)) {
           contFallthrough = true
@@ -2138,7 +2315,7 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
               unpin(state, tmp8)
             } else {
               if (((op == OP_JUMP) || (op == OP_JUMPI))) {
-                val fellThrough = jump(words, state, code, table, entries, bitmap, patches, stubMeta, stubPool, stubCount, stubPoolUsed, maxCheckedGrowth, op, pc, (remaining +% cost))
+                val fellThrough = jump(words, state, code, table, entries, jumps, bitmap, patches, stubMeta, stubPool, stubCount, stubPoolUsed, maxCheckedGrowth, op, pc, (remaining +% cost))
                 if (fellThrough) {
                   contFallthrough = true
                 } else {
@@ -2241,16 +2418,41 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
     curOps = b1.ops
   }
   if (!terminal) {
-    flushStack(words, state, state[HEIGHT_S])
-    linkAt(words, state, entries, patches, curLast)
+    jumpToStatic(words, state, entries, jumps, patches, curLast, state[HEIGHT_S])
   }
-  emitStubs(words, state, entries, patches, stubMeta, stubPool, stubCount)
+  emitStubs(words, state, entries, jumps, patches, stubMeta, stubPool, stubCount)
   if ((badGas != 0u64)) {
     patchBranch(words, state, badGas, state[WORDCOUNT_S])
     addImm(words, state, GAS, GAS, initialB.gas)
   }
   patchBranch(words, state, badStack, state[WORDCOUNT_S])
+  if ((entryCarry != 0u64)) {
+    for (pos in 0u64 until entryCarry) {
+      val off: I64 = (0i64 -% (((pos +% 1u64)).truncI64() *% 32i64))
+      emitPair(words, state, A_STP, carryReg(pos, 0u64), carryReg(pos, 1u64), STACK, off, ADDR)
+      emitPair(words, state, A_STP, carryReg(pos, 2u64), carryReg(pos, 3u64), STACK, (off +% 16i64), ADDR)
+    }
+  }
   exitAt(words, state, initialB.begin)
+  if ((entryCarry != 0u64)) {
+    writeU32(entries, initialB.begin, (state[WORDCOUNT_S] *% 4u64))
+    emitWord(words, state, A_BTI_J)
+    emitReg(words, state, A_SUB, T0, STACK, STACK_BASE)
+    if ((initialB.need != 0i64)) {
+      emitImm(words, state, A_SUB, T0, T0, ((initialB.need).truncU64() *% 32u64))
+    }
+    compareImm(words, state, T0, ((((1024i64 -% initialB.need) -% initialB.growth)).truncU64() *% 32u64))
+    val extBadStack: U64 = emitWord(words, state, (A_BCOND | A_HI))
+    for (pos in 0u64 until entryCarry) {
+      val off: I64 = (0i64 -% (((pos +% 1u64)).truncI64() *% 32i64))
+      emitPair(words, state, A_LDP, carryReg(pos, 0u64), carryReg(pos, 1u64), STACK, off, ADDR)
+      emitPair(words, state, A_LDP, carryReg(pos, 2u64), carryReg(pos, 3u64), STACK, (off +% 16i64), ADDR)
+    }
+    val toBody: U64 = emitWord(words, state, A_B)
+    patchBranch(words, state, toBody, bodyWord)
+    patchBranch(words, state, extBadStack, state[WORDCOUNT_S])
+    exitAt(words, state, initialB.begin)
+  }
   curLast
 }
 
@@ -2372,7 +2574,7 @@ private fun exitAt(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, pc: U64
 }
 
 private fun linkAt(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
-           entries: &mut Slice<U32>, patches: &mut Slice<U32>, pc: U64) {
+           entries: &mut Slice<U32>, patches: &mut Slice<U32>, pc: U64, useCarry: Bool) {
   if (pc >= state[CODELENGTH_S] || readU32(entries, pc) == 0u64) {
     exitAt(words, state, pc)
     return
@@ -2384,7 +2586,7 @@ private fun linkAt(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   }
   val branch = emitWord(words, state, A_B)
   writeU32(patches, at, branch)
-  writeU32(patches, at +% 1u64, pc)
+  writeU32(patches, at +% 1u64, (pc << 1) | (if (useCarry) { 1u64 } else { 0u64 }))
   state[PATCHCOUNT_S] = state[PATCHCOUNT_S] +% 1u64
 }
 
@@ -2457,6 +2659,37 @@ export fun evmJitCompile(code: &Slice<U8>, table: &Slice<U64>,
     }
   }
   if (blocks == 0u64) { return 0u64 }
+  // Pass 1.5: mark loop headers and static JUMP targets for top-3 register carry.
+  var prevPush = false
+  var prevTarget = 0u64
+  pc = 0u64
+  for (scan in 0u64 until len) {
+    if (pc >= len) { break }
+    val op = readByte(code, pc)
+    val n = immediateSize(op)
+    if ((op == OP_JUMP || op == OP_JUMPI) && prevPush && prevTarget < len && isTarget(state, bitmap, prevTarget)) {
+      if ((prevTarget <= pc || op == OP_JUMP) && readU32(entries, prevTarget) != 0u64) {
+        val tb = analyzeBlock(code, table, prevTarget, len)
+        val c = if (tb.need > 3i64) { 3u64 } else if (tb.need > 0i64) { tb.need.truncU64() } else { 0u64 }
+        if (c > 0u64) {
+          writeU32(jumps, prevTarget, c)
+        }
+      }
+    }
+    if (op >= OP_PUSH0 && op <= OP_PUSH32) {
+      var t = 0u64
+      var ok = true
+      for (i in 0u64 until n) {
+        t = (t *% 256u64) +% readByte(code, (pc +% 1u64) +% i)
+        if (t >= len) { ok = false; break }
+      }
+      prevPush = ok
+      prevTarget = t
+    } else {
+      prevPush = false
+    }
+    pc = pc +% 1u64 +% n
+  }
   emitAbi(words, state)
   pc = 0u64
   for (scan in 0u64 until len) {
@@ -2466,16 +2699,25 @@ export fun evmJitCompile(code: &Slice<U8>, table: &Slice<U64>,
     } else {
       val b = analyzeBlock(code, table, pc, len)
       if (b.last <= pc) { return 0u64 }
-      val nextPc = emitBlock(words, state, code, table, entries, bitmap, patches, b)
-      if (isTarget(state, bitmap, pc)) { writeU32(jumps, pc, readU32(entries, pc)) }
+      val nextPc = emitBlock(words, state, code, table, entries, jumps, bitmap, patches, b)
       pc = nextPc
     }
   }
   for (i in 0u64 until state[PATCHCOUNT_S]) {
     val at = i *% 2u64
     val sourceWord = readU32(patches, at)
-    val dest = readU32(patches, at +% 1u64)
-    patchBranch(words, state, sourceWord, readU32(entries, dest) >> 2)
+    val encodedDest = readU32(patches, at +% 1u64)
+    val dest = encodedDest >> 1
+    val useCarry = (encodedDest & 1u64) != 0u64
+    val targetWord = if (useCarry) { readU32(jumps, dest) >> 2 } else { readU32(entries, dest) >> 2 }
+    patchBranch(words, state, sourceWord, targetWord)
+  }
+  for (i in 0u64 until len) {
+    if (isTarget(state, bitmap, i)) {
+      writeU32(jumps, i, readU32(entries, i))
+    } else {
+      writeU32(jumps, i, 0u64)
+    }
   }
   if (state[FAILED_S] != 0u64) { return 0u64 }
   (blocks << 32) | state[WORDCOUNT_S]
