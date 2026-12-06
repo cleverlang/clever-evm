@@ -27,6 +27,8 @@ def integrate(source):
         for name in HELPERS
     )
     aliases += f"#define jit_keccakP1600 {unique(r'^.*\b(clv_f\d+_keccakP1600)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
+    aliases += f"#define jit_keccak256_32 {unique(r'^.*\b(clv_f\d+_keccak256_32)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
+    aliases += f"#define jit_keccak256_64 {unique(r'^.*\b(clv_f\d+_keccak256_64)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
     resume = unique(r"^/\* Flow function evm__evmResume \*/\n", source)
     start = resume.end()
     end = source.index("\n/* Flow function ", start)
@@ -96,6 +98,18 @@ def integrate(source):
         + f"#ifdef CLEVER_JIT_PROFILE\n"
           f"      clever_jit_profile({loop[3]}, {sp}, v8_stk);\n#endif\n"
         + body[loop.end():] + source[end:]
+    )
+    rm_call = unique(
+        r"( +)(v\d+_call = clv_f\d+_evm__evmResume\(.*\n"
+        r"(?:.+\n){1,6}"
+        r" +v\d+_call = clv_f\d+_evm__tierCompile\((v\d+_ct, v\d+_ct_len, v\d+_ca, v\d+_ca_len, v\d+_ja, v\d+_ja_len, v\d+_call)\);)",
+        out_src,
+    )
+    out_src = (
+        out_src[:rm_call.start()]
+        + f"#ifdef CLEVER_EVM_JIT\n{rm_call[1]}clever_jit_hint_code({rm_call[3]});\n#endif\n"
+        + rm_call[1] + rm_call[2]
+        + out_src[rm_call.end():]
     )
     out_src = re.sub(
         r"^(uint64_t clv_f\d+_evm__tierCompile\(.*\) \{\n)",

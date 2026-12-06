@@ -53,37 +53,34 @@ inline fun kAbsorbFinalInBounds(s: &mut Array<U64, 25>, src: &Slice<U8>, pos: U6
 
 // Keccak-256 of src[off .. off + len); bytes beyond src.len read as zero
 fun keccak256Of(src: &Slice<U8>, off: U64, len: U64): U256 {
-  var s: Array<U64, 25> = [0u64; 25]
-  // Ultra-fast single-block paths (no division by 136, no 136B scratch array)
+  // Ultra-fast single-block paths (no 200B state array allocated for 32B/64B inputs)
   if (len < KECCAK_RATE && off <= src.len && src.len - off >= len) {
     if (len == 64u64) {
-      s[0] = src.loadLe64(off)
-      s[1] = src.loadLe64(off + 8u64)
-      s[2] = src.loadLe64(off + 16u64)
-      s[3] = src.loadLe64(off + 24u64)
-      s[4] = src.loadLe64(off + 32u64)
-      s[5] = src.loadLe64(off + 40u64)
-      s[6] = src.loadLe64(off + 48u64)
-      s[7] = src.loadLe64(off + 56u64)
-      s[8] = 0x01u64
-      s[16] = 0x8000_0000_0000_0000u64
-      keccakP1600(s)
-      return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+      val inp: Array<U64, 8> = [
+        src.loadLe64(off), src.loadLe64(off + 8u64),
+        src.loadLe64(off + 16u64), src.loadLe64(off + 24u64),
+        src.loadLe64(off + 32u64), src.loadLe64(off + 40u64),
+        src.loadLe64(off + 48u64), src.loadLe64(off + 56u64)
+      ]
+      var out: Array<U64, 4> = [0u64; 4]
+      keccak256_64(inp, out)
+      return U256(byteSwap(out[3]), byteSwap(out[2]), byteSwap(out[1]), byteSwap(out[0]))
     }
     if (len == 32u64) {
-      s[0] = src.loadLe64(off)
-      s[1] = src.loadLe64(off + 8u64)
-      s[2] = src.loadLe64(off + 16u64)
-      s[3] = src.loadLe64(off + 24u64)
-      s[4] = 0x01u64
-      s[16] = 0x8000_0000_0000_0000u64
-      keccakP1600(s)
-      return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
+      val inp: Array<U64, 4> = [
+        src.loadLe64(off), src.loadLe64(off + 8u64),
+        src.loadLe64(off + 16u64), src.loadLe64(off + 24u64)
+      ]
+      var out: Array<U64, 4> = [0u64; 4]
+      keccak256_32(inp, out)
+      return U256(byteSwap(out[3]), byteSwap(out[2]), byteSwap(out[1]), byteSwap(out[0]))
     }
+    var s: Array<U64, 25> = [0u64; 25]
     kAbsorbFinalInBounds(s, src, off, len)
     keccakP1600(s)
     return U256(byteSwap(s[3]), byteSwap(s[2]), byteSwap(s[1]), byteSwap(s[0]))
   }
+  var s: Array<U64, 25> = [0u64; 25]
   var pos = off
   var left = len
   // Fast in-bounds multi-block loop (avoids 64-bit hardware division by 136)

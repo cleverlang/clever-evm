@@ -52,6 +52,9 @@ typedef struct {
     uintptr_t keccak_fast;
 } CleverJitFrame;
 
+void clever_jit_hint_code(const uint8_t *ct, uint64_t ct_len,
+                          const uint8_t *ca, uint64_t ca_len,
+                          const uint8_t *ja, uint64_t ja_len, uint64_t id);
 const CleverJitProgram *clever_jit_prepare(const uint8_t *code, uint64_t padded_len,
                                           const uint8_t *jd, uint64_t jd_len,
                                           const uint8_t *optable);

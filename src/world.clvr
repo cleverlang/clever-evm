@@ -301,6 +301,7 @@ const CX_SSTOP: U64 = 2u64
 const CX_INTOP: U64 = 3u64
 const CX_NPRE: U64 = 4u64
 const CX_HOST: U64 = 5u64
+const CX_CLEANUP: U64 = 6u64
 const FORK_CANCUN: U64 = 0u64
 const FORK_PRAGUE: U64 = 1u64
 
@@ -354,11 +355,12 @@ fun initFrame(fs: &mut Slice<U64>, f: U64, kind: U64, code: U64, self: U64, addr
 // create, the new account exists, is marked created and gets nonce 1; the target is
 // touched; the value moves from the caller's account (callerB) to self. False when the
 // journal is full (the balance was checked by the caller).
-fun enterEffects(at: &mut Slice<U64>, kind: U64, callerB: U64, self: U64, value: U256, jr: &mut Slice<U64>): Bool {
+fun enterEffects(at: &mut Slice<U64>, ct: &Slice<U64>, cx: &mut Array<U64, 8>, kind: U64, callerB: U64, self: U64, value: U256, jr: &mut Slice<U64>): Bool {
   if (kind == FK_CREATE || kind == FK_CREATE2) {
     if (!aCreate(at, self, jr) || !aSetFlag(at, self, A_CREATED, jr) || !aSetNonce(at, self, 1u64, jr)) { return false }
   }
   if (!aSetFlag(at, self, A_TOUCHED, jr)) { return false }
+  if (aNonce(at, self) == 0u64 && codeLen(ct, aCode(at, self)) == 0u64) { cx[CX_CLEANUP] = 1u64 }
   if (kind == FK_DELEGATE || kind == FK_STATIC) { return true }
   transfer(at, callerB, self, value, jr)
 }
@@ -527,6 +529,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 8>, env: &Slice<U64>, bh: &Slic
       }
       if ((aFlags(at, self) & A_CREATED) != 0u64) {
         if (!aSetBalance(at, self, z256(), jr) || !aSetFlag(at, self, A_DESTRUCT, jr)) { return ST_HOST_WS }
+        cx[CX_CLEANUP] = 1u64
       }
       wrw(res, R_SP, top)
       return ST_STOP
@@ -611,7 +614,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 8>, env: &Slice<U64>, bh: &Slic
       val pre = !noPre && isPrecompile(to, npre)
       if (pre || codeLen(ct, codeId) == 0u64) {
         val mark = jCount(jr)
-        if (!enterEffects(at, kind, self, cSelf, cValue, jr)) { return ST_HOST_WS }
+        if (!enterEffects(at, ct, cx, kind, self, cSelf, cValue, jr)) { return ST_HOST_WS }
         var good = true
         var outN = 0u64
         if (pre) {
@@ -652,7 +655,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 8>, env: &Slice<U64>, bh: &Slic
                 memBase +% rdw(res, R_MSIZE), oo, ol, mark, res, childGas)
       cx[CX_FRAMES] = c +% 1u64
       cx[CX_INTOP] = io + il
-      if (!enterEffects(at, kind, self, cSelf, cValue, jr)) { return ST_HOST_WS }
+      if (!enterEffects(at, ct, cx, kind, self, cSelf, cValue, jr)) { return ST_HOST_WS }
       return W_ENTER
     }
     OP_CREATE, OP_CREATE2 -> {
@@ -712,7 +715,7 @@ fun worldOp(op: U32, f: U64, cx: &mut Array<U64, 8>, env: &Slice<U64>, bh: &Slic
       initFrame(fs, c, kind, initId, nb, newAddr, selfAddr, value, false, depth +% 1u64, cx[CX_INTOP], 0u64,
                 memBase +% rdw(res, R_MSIZE), 0u64, 0u64, mark, res, cgas)
       cx[CX_FRAMES] = c +% 1u64
-      if (!enterEffects(at, kind, self, nb, value, jr)) { return ST_HOST_WS }
+      if (!enterEffects(at, ct, cx, kind, self, nb, value, jr)) { return ST_HOST_WS }
       return W_ENTER
     }
     else -> { return ST_UNSUPPORTED }
@@ -1157,7 +1160,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
                 0u64, jCount(jr), res, gas)
       fset(fs, 0u64, FR_INLEN, 0u64)
       cx[CX_FRAMES] = 1u64
-      if (!enterEffects(at, FK_CREATE, sb, nb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
+      if (!enterEffects(at, ct, cx, FK_CREATE, sb, nb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
       status = runMessage(cx, env, bh, at, st, tt, ct, ca, ja, jr, fs, ss, stk, mem, inb, rd, logs, ldata, kc, res)
     }
   } else {
@@ -1179,7 +1182,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
     initFrame(fs, 0u64, FK_CALL, codeId, tb, to, sender, value, false, 0u64, 0u64, cdata.len, 0u64, 0u64,
               0u64, jCount(jr), res, gas)
     cx[CX_FRAMES] = 1u64
-    if (!enterEffects(at, FK_CALL, sb, tb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
+    if (!enterEffects(at, ct, cx, FK_CALL, sb, tb, value, jr)) { out[0] = TX_HOST; out[1] = ST_HOST_WS; return TX_HOST }
     if (!noPre && isPrecompile(to, cx[CX_NPRE])) {
       // a precompile at the top level
       val (pst, pcost, pout) = runPrecompile(to.w0, fork, cdata, cdata.len, gas, rd, ss)
@@ -1217,22 +1220,24 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
     destroyAccount(at, st, cb, jr)
   }
   // ---- deletions: self-destructed (EIP-6780) and touched empty accounts (EIP-161) ----
-  // every account whose flags changed is in the journal (flag writes are journaled)
-  val nj = jCount(jr)
-  for (k in 0u64 until nj) {
-    val e = 1u64 +% k *% 3u64
-    if (e > jr.len || jr.len - e < 3u64) { break }
-    if (jr[e] == J_AT) {
-      val i = jr[e + 1u64]
-      if (i >= T_HDR) {
-        val b = T_HDR +% (((i - T_HDR) >> 4) << 4)
-        if (b <= at.len && at.len - b >= T_ENT) {
-          val fl = at[b]
-          if ((fl & T_USED) != 0u64) {
-            if ((fl & A_DESTRUCT) != 0u64) {
-              destroyAccount(at, st, b, jr)
-            } else if ((fl & A_TOUCHED) != 0u64 && (fl & A_EXISTS) != 0u64 && aEmpty(at, ct, b)) {
-              destroyAccount(at, st, b, jr)
+  // Skipped when neither SELFDESTRUCT nor any zero-nonce/zero-code account was touched.
+  if (cx[CX_CLEANUP] != 0u64) {
+    val nj = jCount(jr)
+    for (k in 0u64 until nj) {
+      val e = 1u64 +% k *% 3u64
+      if (e > jr.len || jr.len - e < 3u64) { break }
+      if (jr[e] == J_AT) {
+        val i = jr[e + 1u64]
+        if (i >= T_HDR) {
+          val b = T_HDR +% (((i - T_HDR) >> 4) << 4)
+          if (b <= at.len && at.len - b >= T_ENT) {
+            val fl = at[b]
+            if ((fl & T_USED) != 0u64) {
+              if ((fl & A_DESTRUCT) != 0u64) {
+                destroyAccount(at, st, b, jr)
+              } else if ((fl & A_TOUCHED) != 0u64 && (fl & A_EXISTS) != 0u64 && aEmpty(at, ct, b)) {
+                destroyAccount(at, st, b, jr)
+              }
             }
           }
         }

@@ -41,9 +41,11 @@ struct CleverJitProgram {
     uint64_t *bitmap;
     uint64_t hash;
     uint64_t last_use;
+    uint64_t code_hash[4];
     size_t image_size;
     unsigned len;
     unsigned hits;
+    unsigned has_code_hash;
 };
 
 uint64_t clever_jit_image_build(CleverJitProgram *program, const uint8_t *table,

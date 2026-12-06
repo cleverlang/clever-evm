@@ -26,27 +26,35 @@ static void jit_hash(uint8_t *out, const uint8_t *mem, uint64_t size,
     jit_keccak256Of(out, mem, size, off, len);
 }
 
-/* Direct single-block Keccak-256 fast path (len < 136, caller guarantees in-bounds). */
-static void jit_keccak_short(uint8_t *out, const uint8_t *src, uint64_t len) {
+/* Cold fallback for single-block Keccak-256 with len != 32 and len != 64. */
+static __attribute__((noinline)) void jit_keccak_short_other(uint8_t *out, const uint8_t *src, uint64_t len) {
     uint64_t s[25] = {0};
-    if (len == 64) {
-        __builtin_memcpy(s, src, 64);
-        s[8] = 0x01;
-        s[16] = UINT64_C(0x8000000000000000);
-    } else if (len == 32) {
-        __builtin_memcpy(s, src, 32);
-        s[4] = 0x01;
-        s[16] = UINT64_C(0x8000000000000000);
-    } else {
-        if (len) __builtin_memcpy(s, src, len);
-        ((uint8_t *)s)[len] ^= 0x01;
-        ((uint8_t *)s)[135] ^= 0x80;
-    }
+    if (len) __builtin_memcpy(s, src, len);
+    ((uint8_t *)s)[len] ^= 0x01;
+    ((uint8_t *)s)[135] ^= 0x80;
     jit_keccakP1600((uint8_t *)s);
     clv_st64(out, __builtin_bswap64(s[3]));
     clv_st64(out + 8, __builtin_bswap64(s[2]));
     clv_st64(out + 16, __builtin_bswap64(s[1]));
     clv_st64(out + 24, __builtin_bswap64(s[0]));
+}
+
+/* Direct single-block Keccak-256 fast path (len < 136, caller guarantees in-bounds).
+ * 32-byte and 64-byte inputs use the zero-stack, zero-spill ARMv8.2 SHA3 intrinsics. */
+static void jit_keccak_short(uint8_t *out, const uint8_t *src, uint64_t len) {
+    uint64_t d[4];
+    if (len == 32) {
+        jit_keccak256_32(src, (uint8_t *)d);
+    } else if (len == 64) {
+        jit_keccak256_64(src, (uint8_t *)d);
+    } else {
+        jit_keccak_short_other(out, src, len);
+        return;
+    }
+    clv_st64(out, __builtin_bswap64(d[3]));
+    clv_st64(out + 8, __builtin_bswap64(d[2]));
+    clv_st64(out + 16, __builtin_bswap64(d[1]));
+    clv_st64(out + 24, __builtin_bswap64(d[0]));
 }
 
 static uintptr_t jit_keccak_fast_address(void) {
