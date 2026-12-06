@@ -31,7 +31,7 @@ def integrate(source):
     end = source.index("\n/* Flow function ", start)
     body = source[start:end]
     unique(r"^uint64_t clv_f\d+_evm__evmResume\(.*\) \{$", body)
-    unique(r"^.*\bv8_stk, .*\bv9_mem, .*\bv10_mem_len, .*\bv23_res, .*\bv24_res_len\)", body)
+    unique(r"^.*\bv8_stk, .*\bv9_mem, .*\bv10_mem_len, .*\bv\d+_res, .*\bv\d+_res_len\)", body)
     table = unique(r"^  v\d+_evm__OPTAB = \(uint8_t \*\)(clv_d\d+_evm__OPTAB);$", body)[1]
     loop = unique(
         r"^      (v\d+_t) = (v\d+_pc) >= v\d+_t;\n"
@@ -74,7 +74,8 @@ def integrate(source):
       }}
 #endif
 """
-    return (
+    # When CLEVER_EVM_JIT is enabled, bypass Tier-1 schedule diversion in tierEnter/tierCold so hot frames enter evmResume -> ARM64 JIT.
+    out_src = (
         '#ifdef CLEVER_EVM_JIT\n#include "arm64_jit.h"\n#endif\n'
         + source[:resume.start()]
         + '#ifdef CLEVER_EVM_JIT\n' + aliases + '#include "runtime.inc"\n#endif\n'
@@ -84,6 +85,21 @@ def integrate(source):
           f"      clever_jit_profile({loop[3]}, {sp}, v8_stk);\n#endif\n"
         + body[loop.end():] + source[end:]
     )
+    out_src = re.sub(
+        r"^(uint64_t clv_f\d+_evm__tierEnter\(.*\) \{\n)",
+        r"\1#ifdef CLEVER_EVM_JIT\n  return 0;\n#endif\n",
+        out_src,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    out_src = re.sub(
+        r"^(bool clv_f\d+_evm__tierCold\(.*\) \{\n)",
+        r"\1#ifdef CLEVER_EVM_JIT\n  return false;\n#endif\n",
+        out_src,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    return out_src
 
 
 if __name__ == "__main__":

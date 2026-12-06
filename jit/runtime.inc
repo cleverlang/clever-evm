@@ -4,36 +4,9 @@ static bool jit_fits64(const uint8_t *value) {
     return !(clv_ld64(value + 8) | clv_ld64(value + 16) | clv_ld64(value + 24));
 }
 
-typedef struct {
-    uint8_t input[64];
-    uint8_t digest[32];
-    unsigned len;
-} JitDigest;
-
-/* Cache only complete 32- and 64-byte preimages. This is independent of
- * account state and safe to reuse across transactions and frames. */
-static _Thread_local JitDigest jit_digests[256];
-
 static void jit_hash(uint8_t *out, const uint8_t *mem, uint64_t size,
                      uint64_t off, uint64_t len) {
-    if (len != 32 && len != 64) {
-        jit_keccak256Of(out, mem, size, off, len);
-        return;
-    }
-    const uint8_t *data = mem + off;
-    uint64_t mix = clv_ld64(data) ^ clv_ld64(data + 8) ^ clv_ld64(data + 16) ^ clv_ld64(data + 24);
-    if (len == 64)
-        mix ^= clv_ld64(data + 32) ^ clv_ld64(data + 40) ^ clv_ld64(data + 48) ^ clv_ld64(data + 56);
-    mix = (mix ^ (mix >> 32)) * UINT64_C(0x9e3779b185ebca87);
-    JitDigest *entry = &jit_digests[mix >> 56];
-    if (entry->len == len && __builtin_memcmp(data, entry->input, len) == 0) {
-        __builtin_memcpy(out, entry->digest, 32);
-        return;
-    }
     jit_keccak256Of(out, mem, size, off, len);
-    entry->len = (unsigned)len;
-    __builtin_memcpy(entry->input, data, len);
-    __builtin_memcpy(entry->digest, out, 32);
 }
 
 static void jit_journal(CleverJitFrame *f, uint64_t entry, uint64_t slot, uint64_t value) {

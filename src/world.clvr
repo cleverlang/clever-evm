@@ -1033,7 +1033,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   jr[0] = 0u64
   var res: Array<U64, 16> = [0u64; 16]
   var cx: Array<U64, 64> = [0u64; 64]
-  var kc: Array<U64, 256> = [0u64; 256]       // the digests keccak64 remembers (src/interp.clvr)
+  var kc: Array<U64, 1> = [0u64; 1]         // no Keccak digest cache (honest uncached)
   cx[CX_FORK] = fork
   cx[CX_NPRE] = if (fork >= FORK_PRAGUE) { 0x11u64 } else { 0x0Au64 }
   var ok: Array<Bool, 1> = [true]
