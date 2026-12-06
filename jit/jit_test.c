@@ -133,6 +133,56 @@ int main(void) {
     assert(run(&f, sizeof(compared), 100) == 0);
     outcome(&f, 8, 0, 78, 0);
 
+    /* The top nine slots cross a backedge with one wide and eight narrow values. */
+    enum { LOOP_HEADER = 21 };
+    const uint8_t deep_loop[] = {
+        0x60, 1, 0x60, 2, 0x60, 3, 0x60, 4, 0x60, 5, 0x60, 6, 0x60, 7, 0x60, 8, 0x60, 9,
+        0x60, LOOP_HEADER, 0x56,
+        0x5b, 0x88, 0x50, 0x60, 1, 0x90, 0x03, 0x80, 0x60, LOOP_HEADER, 0x57,
+        0x88, 0
+    };
+    load(&f, deep_loop, sizeof(deep_loop));
+    assert(run(&f, sizeof(deep_loop), 1000) == 0);
+    outcome(&f, sizeof(deep_loop) - 1, 10, 680, 0);
+    for (size_t i = 0; i < 10; ++i) {
+        uint64_t expected = i < 8 ? i + 1 : i - 8;
+        assert(f.stack[i * 4] == expected);
+        assert(!(f.stack[i * 4 + 1] | f.stack[i * 4 + 2] | f.stack[i * 4 + 3]));
+    }
+
+    /* A computed jump can enter a block with a wider value than its static predecessor. */
+    enum { NARROW_ENTRY = 20, WIDTH_JOIN = 26 };
+    const uint8_t guarded_join[] = {
+        0x5f, 0x35, 0x15, 0x60, NARROW_ENTRY, 0x57,
+        0x68, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x5f, 0x35, 0x56, 0xfe,
+        0x5b, 0x60, 3, 0x60, WIDTH_JOIN, 0x56,
+        0x5b, 0x80, 0
+    };
+    load(&f, guarded_join, sizeof(guarded_join));
+    memset(f.input, 0, sizeof(f.input));
+    assert(run(&f, sizeof(guarded_join), 100) == 0);
+    outcome(&f, WIDTH_JOIN + 2, 2, 60, 0);
+    assert(f.stack[0] == 3 && f.stack[4] == 3);
+    f.input[31] = WIDTH_JOIN;
+    assert(run(&f, sizeof(guarded_join), 100) == 0);
+    outcome(&f, WIDTH_JOIN + 2, 2, 59, 0);
+    assert(f.stack[0] == 0 && f.stack[1] == 1 && f.stack[4] == 0 && f.stack[5] == 1);
+
+    /* A cloned loop path must preserve both the early exit and the second iteration's gas. */
+    enum { TRACE_HEADER = 8, TRACE_BODY = 16 };
+    const uint8_t loop_trace[] = {
+        0x60, 3, 0x5f, 0x5f, 0x5f, 0x60, TRACE_HEADER, 0x56,
+        0x5b, 0x83, 0x15, 0x15, 0x60, TRACE_BODY, 0x57, 0,
+        0x5b, 0x92, 0x60, 1, 0x90, 0x03, 0x92, 0x83, 0x01, 0x60, TRACE_HEADER, 0x56
+    };
+    load(&f, loop_trace, sizeof(loop_trace));
+    assert(run(&f, sizeof(loop_trace), 1000) == 0);
+    outcome(&f, TRACE_BODY - 1, 4, 789, 0);
+    assert(f.stack[0] == 0 && f.stack[12] == 3);
+    assert(run(&f, sizeof(loop_trace), 131) == 16);
+    outcome(&f, sizeof(loop_trace) - 1, 5, 0, 0);
+    assert(f.stack[0] == 1 && f.stack[12] == 3 && f.stack[16] == TRACE_HEADER);
+
     /* Failed storage lookup restores all prepaid gas after the current op. */
     uint8_t expensive[66];
     memset(expensive, 0x19, sizeof(expensive));
@@ -165,6 +215,28 @@ int main(void) {
     assert(run(&f, sizeof(wide_mul), 100) == 0);
     outcome(&f, 19, 1, 74, 0);
     assert(f.stack[0] == 3 && f.stack[1] == 4 && f.stack[2] == 1 && f.stack[3] == 0);
+
+    /* Multiplication sees the same word after both the narrow and wide load paths. */
+    const uint8_t load_mul[] = {
+        0x60, 1, 0x80, 0x05, 0x50, 0x5f, 0x35, 0x80, 0x5f, 0x52,
+        0x5f, 0x51, 0x02, 0
+    };
+    load(&f, load_mul, sizeof(load_mul));
+    memset(f.input, 0, sizeof(f.input));
+    f.input[31] = 2;
+    assert(run(&f, sizeof(load_mul), 100) == 0);
+    outcome(&f, sizeof(load_mul) - 1, 1, 61, 32);
+    assert(f.stack[0] == 4 && !(f.stack[1] | f.stack[2] | f.stack[3]));
+    memset(f.input, 0xff, sizeof(f.input));
+    assert(run(&f, sizeof(load_mul), 100) == 0);
+    outcome(&f, sizeof(load_mul) - 1, 1, 61, 32);
+    assert(f.stack[0] == 1 && !(f.stack[1] | f.stack[2] | f.stack[3]));
+    memset(f.input, 0, sizeof(f.input));
+    f.input[22] = 1;
+    f.input[31] = 3;
+    assert(run(&f, sizeof(load_mul), 100) == 0);
+    outcome(&f, sizeof(load_mul) - 1, 1, 61, 32);
+    assert(f.stack[0] == 9 && f.stack[1] == 1536 && f.stack[2] == 65536 && f.stack[3] == 0);
 
     puts("jit_test: resume, gas, stack, memory, division, jump bitmap and code identity ok");
     return 0;
