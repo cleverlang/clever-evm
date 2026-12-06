@@ -1290,7 +1290,8 @@ private fun isSpecBodyOp(op: U64): Bool {
 }
 
 private fun analyzeSpecCarry(code: &Slice<U8>, start: U64, last: U64, hdrBegin: U64, carry: U64,
-                             outKind: &mut Array<U64, 4>, outConst: &mut Array<U64, 4>): U64 {
+                             outKind: &mut Array<U64, 4>, outConst: &mut Array<U64, 4>,
+                             reduction: &mut Array<U64, 2>): U64 {
   for (i in 0u64 until 4u64) {
     outKind[i] = 0u64
     outConst[i] = 0u64
@@ -1306,6 +1307,12 @@ private fun analyzeSpecCarry(code: &Slice<U8>, start: U64, last: U64, hdrBegin: 
     step[i & 63u64] = 0u64
     cval[i & 63u64] = 0u64
   }
+  // Track a single update of the form acc * (factor + step) or acc * (factor - step).
+  var acc: U64 = 3u64
+  var factor: U64 = 3u64
+  var factorStep: U64 = 0u64
+  var factorInc: U64 = 0u64
+  var multiplies: U64 = 0u64
   var pc: U64 = start
   var ops: U64 = 0u64
   var sawJump: Bool = false
@@ -1386,6 +1393,15 @@ private fun analyzeSpecCarry(code: &Slice<U8>, start: U64, last: U64, hdrBegin: 
         } else {
           orig[dst] = 3u64; step[dst] = 0u64; cval[dst] = 0u64
         }
+      } else if (op == OP_MUL && ao < carry && bo < carry && ao != bo &&
+                 ((as_ == 0u64 && (bs == 1u64 || bs == 2u64)) ||
+                  (bs == 0u64 && (as_ == 1u64 || as_ == 2u64)))) {
+        multiplies = multiplies +% 1u64
+        acc = if (as_ == 0u64) { ao } else { bo }
+        factor = if (as_ == 0u64) { bo } else { ao }
+        factorStep = if (as_ == 0u64) { bs } else { as_ }
+        factorInc = if (as_ == 0u64) { bc } else { ac }
+        orig[dst] = acc; step[dst] = 4u64; cval[dst] = 0u64
       } else {
         orig[dst] = 3u64; step[dst] = 0u64; cval[dst] = 0u64
       }
@@ -1406,6 +1422,15 @@ private fun analyzeSpecCarry(code: &Slice<U8>, start: U64, last: U64, hdrBegin: 
         outConst[pos & 3u64] = cval[idx]
         mask = mask | (1u64 << (pos & 63u64))
       }
+    }
+  }
+  if (multiplies == 1u64 && acc < carry && factor < carry) {
+    val ai: U64 = (carry -% 1u64 -% acc) & 63u64
+    val expectedMask: U64 = ((1u64 << (carry & 63u64)) -% 1u64) ^ (1u64 << (acc & 63u64))
+    if (orig[ai] == acc && step[ai] == 4u64 && mask == expectedMask &&
+        outKind[factor & 3u64] == factorStep && outConst[factor & 3u64] == factorInc) {
+      reduction[0] = acc
+      reduction[1] = factor
     }
   }
   mask
@@ -1533,7 +1558,7 @@ private fun flushToSpecCarry(words: &mut Slice<U32>, state: &mut Array<U64, 2048
 }
 
 private fun emitHeaderExitBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>,
-                                 hdrBegin: U64, hdrLast: U64): (U64, U64) {
+                                 hdrBegin: U64, hdrLast: U64, ignore: U64): (U64, U64, Bool) {
   var pc: U64 = hdrBegin
   for (fuel in 0u64 until BLOCK_OPS) {
     if (!(pc < hdrLast)) { break }
@@ -1562,14 +1587,14 @@ private fun emitHeaderExitBranch(words: &mut Slice<U32>, state: &mut Array<U64, 
           val nzReg: U64 = nonzero(words, state, x, T0)
           unpin(state, id)
           val br: U64 = emitWord(words, state, (A_CBZ | nzReg))
-          return (br, exitTarget)
+          return (br, exitTarget, id != ignore && other != ignore)
         } else {
           val condition: U64 = predicate(words, state, op, x, y)
           unpin(state, id)
           if ((op != OP_ISZERO)) { unpin(state, other) }
           val exitCond: U64 = (condition ^ invert)
           val br: U64 = emitWord(words, state, (A_BCOND | exitCond))
-          return (br, exitTarget)
+          return (br, exitTarget, id != ignore && other != ignore)
         }
       }
     }
@@ -1593,7 +1618,7 @@ private fun emitHeaderExitBranch(words: &mut Slice<U32>, state: &mut Array<U64, 
     }
     pc = pc +% 1u64 +% n
   }
-  (0u64, 0u64)
+  (0u64, 0u64, false)
 }
 
 private fun tryDeadSwapPop(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>,
@@ -1720,6 +1745,44 @@ private fun emitSpecLoopBodyOnce(words: &mut Slice<U32>, state: &mut Array<U64, 
   }
 }
 
+private fun specHeaderPreservesCarry(state: &Array<U64, 2048>, carry: U64, scalarMask: U64): Bool {
+  if (state[HEIGHT_S] != carry) { return false }
+  for (i in 0u64 until carry) {
+    val pos: U64 = carry -% 1u64 -% i
+    val id: U64 = state[STACK_S + (i & 127u64)]
+    if (id != i || !valueInRegs(state, id)) { return false }
+    val scalar: Bool = ((scalarMask >> (pos & 63u64)) & 1u64) != 0u64
+    val limbs: U64 = if (scalar) { 1u64 } else { 4u64 }
+    for (limb in 0u64 until limbs) {
+      if (valueReg(state, id, limb) != carryReg(pos, limb)) { return false }
+    }
+  }
+  true
+}
+
+private fun stepReductionCarries(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, carry: U64,
+                                 kinds: &Array<U64, 4>, steps: &Array<U64, 4>) {
+  for (i in 0u64 until carry) {
+    val kind: U64 = kinds[i & 3u64]
+    if (kind == 1u64 || kind == 2u64) {
+      val r: U64 = carryReg(i, 0u64)
+      emitImm(words, state, if (kind == 1u64) { A_ADD } else { A_SUB }, r, r, steps[i & 3u64])
+    }
+  }
+}
+
+private fun emitReductionMul(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, acc: U64, factor: U64) {
+  val x0: U64 = carryReg(acc, 0u64)
+  val x1: U64 = carryReg(acc, 1u64)
+  val x2: U64 = carryReg(acc, 2u64)
+  val x3: U64 = carryReg(acc, 3u64)
+  emitMulLimbParallel(words, state, 0u64, 14u64, 15u64, 28u64, 4u64, factor, x0, x1, x2, x3, 4u64, true)
+  emitMove(words, state, x0, 0u64)
+  emitMove(words, state, x1, 14u64)
+  emitMove(words, state, x2, 15u64)
+  emitMove(words, state, x3, 28u64)
+}
+
 private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
                                 entries: &mut Slice<U32>, jumps: &Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
                                 height: U64): Bool {
@@ -1735,7 +1798,8 @@ private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2
     val b1: JitBlock = analyzeBlock(code, table, hdrLast, state[CODELENGTH_S])
     var scalarKind: Array<U64, 4> = [0u64; 4]
     var scalarConst: Array<U64, 4> = [0u64; 4]
-    val scalarMask: U64 = analyzeSpecCarry(code, b1.begin, b1.last, hdrBegin, carry, scalarKind, scalarConst)
+    var reduction: Array<U64, 2> = [3u64; 2]
+    val scalarMask: U64 = analyzeSpecCarry(code, b1.begin, b1.last, hdrBegin, carry, scalarKind, scalarConst, reduction)
     if ((scalarMask != 0u64)) {
       var wideEntryBr: U64 = 0u64
       var firstCheck: Bool = true
@@ -1778,23 +1842,48 @@ private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2
         }
       }
       initSpecCarryState(state, carry, scalarMask)
-      val (exitBr0, exitTarget) = emitHeaderExitBranch(words, state, code, hdrBegin, hdrLast)
-      emitSpecLoopBodyOnce(words, state, code, b1.begin, b1.last, carry, scalarKind, scalarConst)
+      val acc: U64 = reduction[0]
+      val factor: U64 = reduction[1]
+      val (exitBr0, exitTarget, independent) = emitHeaderExitBranch(words, state, code, hdrBegin, hdrLast, carry -% 1u64 -% acc)
+      val fuse: Bool = acc < carry && factor < carry && independent && specHeaderPreservesCarry(state, carry, scalarMask)
+      var exitBr1: U64 = 0u64
       var exit1Regs: Array<U64, 16> = [A_ZR; 16]
       var exit1Bits: Array<U64, 4> = [256u64; 4]
-      for (pos in 0u64 until carry) {
-        val id: U64 = state[STACK_S + (((state[HEIGHT_S] -% 1u64) -% pos) & 127u64)]
-        if (!valueInRegs(state, id)) {
-          materialize(words, state, id)
+      if (fuse) {
+        val factorReg: U64 = carryReg(factor, 0u64)
+        val step: U64 = scalarConst[factor & 3u64]
+        val decreasing: Bool = scalarKind[factor & 3u64] == 2u64
+        // Both factors fit in 32 bits, so their product fits one limb.
+        val bound: U64 = if (decreasing) { 0xffffffffu64 } else { 0xffffffffu64 -% (step *% 2u64) }
+        compareImm(words, state, factorReg, bound)
+        guardBrs[guardCount & 3u64] = emitWord(words, state, A_BCOND | A_HI)
+        guardCount = guardCount +% 1u64
+        // The header is independent of the accumulator, so defer its update.
+        stepReductionCarries(words, state, carry, scalarKind, scalarConst)
+        initSpecCarryState(state, carry, scalarMask)
+        val (reductionExit, _, _) = emitHeaderExitBranch(words, state, code, hdrBegin, hdrLast, 128u64)
+        exitBr1 = reductionExit
+        emitImm(words, state, if (decreasing) { A_SUB } else { A_ADD }, T0, factorReg, step)
+        emitReg(words, state, A_MUL, TARGET, factorReg, T0)
+        stepReductionCarries(words, state, carry, scalarKind, scalarConst)
+        emitReductionMul(words, state, acc, TARGET)
+      } else {
+        emitSpecLoopBodyOnce(words, state, code, b1.begin, b1.last, carry, scalarKind, scalarConst)
+        for (pos in 0u64 until carry) {
+          val id: U64 = state[STACK_S + (((state[HEIGHT_S] -% 1u64) -% pos) & 127u64)]
+          if (!valueInRegs(state, id)) {
+            materialize(words, state, id)
+          }
+          exit1Bits[pos & 3u64] = valueBits(state, id)
+          for (limb in 0u64 until 4u64) {
+            exit1Regs[((pos *% 4u64) +% limb) & 15u64] = valueReg(state, id, limb)
+          }
         }
-        exit1Bits[pos & 3u64] = valueBits(state, id)
-        for (limb in 0u64 until 4u64) {
-          exit1Regs[((pos *% 4u64) +% limb) & 15u64] = valueReg(state, id, limb)
-        }
+        val (normalExit, _, _) = emitHeaderExitBranch(words, state, code, hdrBegin, hdrLast, 128u64)
+        exitBr1 = normalExit
+        emitSpecLoopBodyOnce(words, state, code, b1.begin, b1.last, carry, scalarKind, scalarConst)
+        flushToSpecCarry(words, state, carry, scalarMask)
       }
-      val (exitBr1, _) = emitHeaderExitBranch(words, state, code, hdrBegin, hdrLast)
-      emitSpecLoopBodyOnce(words, state, code, b1.begin, b1.last, carry, scalarKind, scalarConst)
-      flushToSpecCarry(words, state, carry, scalarMask)
       val loopBack: U64 = emitWord(words, state, A_B)
       patchBranch(words, state, loopBack, specLoopTop)
       // Cold exit 0: Header #1 exited (paid hdrGas; refund hdrGas + 2*bodyGas)
@@ -1805,7 +1894,12 @@ private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2
       // Cold exit 1: Header #2 exited (paid 2*hdrGas + bodyGas; refund bodyGas)
       patchBranch(words, state, exitBr1, state[WORDCOUNT_S])
       addImm(words, state, GAS, GAS, bodyGas)
-      restoreSpecSnapshotState(state, carry, exit1Regs, exit1Bits)
+      if (fuse) {
+        emitReductionMul(words, state, acc, carryReg(factor, 0u64))
+        initSpecCarryState(state, carry, scalarMask)
+      } else {
+        restoreSpecSnapshotState(state, carry, exit1Regs, exit1Bits)
+      }
       jumpToStatic(words, state, code, table, entries, jumps, patches, exitTarget, carry, false)
       // Cold tail 1x: low gas or pre-guard failed -> refund twoIterGas, zero scalar high limbs, fall into 1x rotated loop!
       patchBranch(words, state, lowGasBr, state[WORDCOUNT_S])

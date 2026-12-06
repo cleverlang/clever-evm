@@ -1134,3 +1134,113 @@ law jit_mullimb_carry_bound(lo: U64, hi: U64, cin: U64):
     hi64(s) <= 1u64
   }
   proof by bv
+
+// A pair of narrow factors can be multiplied before applying them to the EVM word.
+law jit_mul_reassociate(a: U256, f: U64, g: U64):
+  if (f > 0xffffffffu64 || g > 0xffffffffu64) { true } else {
+    eq256(mul256(mul256(a, u256(f)), u256(g)), mul256(a, u256(f *% g)))
+  }
+  proof by lean:
+    intro a f g
+    let pack (v : «evm::U256») : Nat :=
+      v.w0.toNat + 2^64 * v.w1.toNat + 2^128 * v.w2.toNat + 2^192 * v.w3.toNat
+    have lo (x : BitVec 128) : («evm::lo64» x).toNat = x.toNat % 2^64 := by
+      delta «evm::lo64»
+      simp [BitVec.toNat_setWidth]
+    have hi (x : BitVec 128) : («evm::hi64» x).toNat = x.toNat / 2^64 := by
+      have hx := x.isLt
+      delta «evm::hi64»
+      simp [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      omega
+    have wide (x y : UInt64) : (U64.mulWide x y).toNat = x.toNat * y.toNat := by
+      have hx := x.toBitVec.isLt
+      have hy := y.toBitVec.isLt
+      have h := Nat.mul_lt_mul'' hx hy
+      delta U64.mulWide
+      simpa [BitVec.toNat_mul, BitVec.toNat_setWidth, Nat.mod_eq_of_lt hx,
+        Nat.mod_eq_of_lt hy, Nat.mod_eq_of_lt h]
+    have widen (x : UInt64) : (x.toBitVec.setWidth 128).toNat = x.toNat := by
+      have hx := x.toBitVec.isLt
+      rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]
+      rfl
+    have add128 (x y : BitVec 128) (h : x.toNat + y.toNat < 2^128) :
+        (x + y).toNat = x.toNat + y.toNat := by
+      rw [BitVec.toNat_add, Nat.mod_eq_of_lt h]
+    have bound (x : UInt64) : x.toNat < 2^64 := x.toBitVec.isLt
+    have narrowAdd (x y : UInt64) : ((x.toBitVec.setWidth 128) + (y.toBitVec.setWidth 128)).toNat =
+        x.toNat + y.toNat := by
+      rw [add128] <;> rw [widen, widen]
+      have hx := bound x
+      have hy := bound y
+      omega
+    have narrowAdd3 (x y z : UInt64) : ((x.toBitVec.setWidth 128) + (y.toBitVec.setWidth 128)
+        + (z.toBitVec.setWidth 128)).toNat = x.toNat + y.toNat + z.toNat := by
+      rw [add128] <;> rw [narrowAdd, widen]
+      have hx := bound x
+      have hy := bound y
+      have hz := bound z
+      omega
+    have mw0 (x : UInt64) : U64.mulWide x 0 = 0 := by
+      delta U64.mulWide
+      simp
+    have single (v : «evm::U256») (b : UInt64) :
+        pack («evm::mul256» v («evm::u256» b)) = (pack v * b.toNat) % 2^256 := by
+      cases v with
+      | mk x0 x1 x2 x3 =>
+        delta «evm::mul256» «evm::u256»
+        simp only [pack, mw0, «evm::U256».w0, «evm::U256».w1,
+          «evm::U256».w2, «evm::U256».w3, show «evm::lo64» 0 = 0 from rfl,
+          show «evm::hi64» 0 = 0 from rfl, show (UInt64.toBitVec 0).setWidth 128 = 0 from rfl,
+          BitVec.add_zero, show (0 : BitVec 128) + 0 = 0 from rfl,
+          BitVec.zero_add, UInt64.add_zero, UInt64.mul_zero]
+        simp only [show ∀ x : BitVec 128, x + 0 = x from fun x => BitVec.add_zero x]
+        simp only [UInt64.toNat_add, UInt64.toNat_mul, lo, hi, narrowAdd, narrowAdd3, wide, Nat.add_mul,
+           Nat.mul_assoc, Nat.mod_add_mod, Nat.add_mod_mod]
+        generalize x0.toNat * b.toNat = p0
+        generalize x1.toNat * b.toNat = p1
+        generalize x2.toNat * b.toNat = p2
+        generalize x3.toNat * b.toNat = p3
+        let s1 := p0 / 2^64 + p1 % 2^64
+        let s2 := s1 / 2^64 + p1 / 2^64 + p2 % 2^64
+        let s3 := s2 / 2^64 + p2 / 2^64 + p3
+        let result := p0 % 2^64 + 2^64 * (s1 % 2^64) + 2^128 * (s2 % 2^64) + 2^192 * (s3 % 2^64)
+        have sum : p0 + 2^64 * p1 + 2^128 * p2 + 2^192 * p3 = result + 2^256 * (s3 / 2^64) := by
+          dsimp [result, s3, s2, s1]
+          omega
+        have resultEq : result = (p0 + 2^64 * p1 + 2^128 * p2 + 2^192 * p3) % 2^256 := by
+          rw [sum, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt]
+          dsimp [result]
+          omega
+        simpa only [result, s3, s2, s1, Nat.add_mod_mod] using resultEq
+    have inject (x y : «evm::U256») (h : pack x = pack y) : x = y := by
+      cases x with
+      | mk x0 x1 x2 x3 =>
+        cases y with
+        | mk y0 y1 y2 y3 =>
+          have hx0 := bound x0
+          have hx1 := bound x1
+          have hx2 := bound x2
+          have hx3 := bound x3
+          have hy0 := bound y0
+          have hy1 := bound y1
+          have hy2 := bound y2
+          have hy3 := bound y3
+          dsimp [pack] at h
+          congr 1 <;> apply UInt64.toNat_inj.mp <;> omega
+    by_cases hf : f > (4294967295 : UInt64)
+    · simp [hf]
+    by_cases hg : g > (4294967295 : UInt64)
+    · simp [hf, hg]
+    simp only [hf, hg, decide_false, Bool.false_eq_true, ite_false]
+    have hf' := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp hf)
+    have hg' := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp hg)
+    have hfg : (f * g).toNat = f.toNat * g.toNat := by
+      have h := Nat.mul_le_mul hf' hg'
+      rw [UInt64.toNat_mul, Nat.mod_eq_of_lt]
+      exact Nat.lt_of_le_of_lt h (by decide)
+    have eq : «evm::mul256» («evm::mul256» a («evm::u256» f)) («evm::u256» g) =
+        «evm::mul256» a («evm::u256» (f * g)) := by
+      apply inject
+      rw [single, single, single, hfg, ← Nat.mul_assoc, Nat.mod_mul_mod]
+    delta «evm::eq256»
+    simp [eq, UInt64.xor_self, UInt64.zero_or]
