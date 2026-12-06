@@ -1254,3 +1254,17 @@ law jit_keccak_pi_permutation(x: U8, y: U8, u: U8, v: U8):
       ((p < 5u8) == (x == y)) && (if (x == y) { p == x } else { true })
   }
   proof by bv
+
+law jit_encode_fmov_d_roundtrip(d: U64, n: U64):
+  if (d >= 32u64 || n >= 32u64) { true } else {
+    val w = jitEncodeFmovD(d, n)
+    (w & 0xfffffc00u64) == 0x9e670000u64 && (w & 31u64) == d && ((w >> 5u64) & 31u64) == n
+  }
+  proof by bv
+
+// A big-endian stored limb has the same input bytes when forwarded as a little-endian lane.
+law jit_keccak_forwarded_byte(x: U64, i: U64):
+  if (i >= 8u64) { true } else {
+    ((byteSwap(x) >> (i << 3u64)) & 255u64) == ((x >> ((7u64 -% i) << 3u64)) & 255u64)
+  }
+  proof by bv

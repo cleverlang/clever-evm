@@ -121,3 +121,7 @@ fun jitEncodeBcax(d: U64, n: U64, m: U64, a: U64): U64 =
 // Row-major lane position after Keccak's Pi permutation.
 fun jitKeccakPi(x: U8, y: U8): U8 =
   y +% (5u8 *% (((2u8 *% x) +% (3u8 *% y)) % 5u8))
+
+// Move a 64-bit integer into the low lane of a vector register.
+fun jitEncodeFmovD(d: U64, n: U64): U64 =
+  0x9e670000u64 | ((n & 31u64) << 5u64) | (d & 31u64)
