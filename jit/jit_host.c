@@ -11,7 +11,7 @@
 #endif
 
 uint64_t clever_jit_image_build(CleverJitProgram *p, const uint8_t *table, uint32_t *patches) {
-    size_t image_size = p->len * 1024u + 8192;
+    size_t image_size = p->len * 1024u + 16384;
     void *map = mmap(NULL, image_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (map == MAP_FAILED) return 0;

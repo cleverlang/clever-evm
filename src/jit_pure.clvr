@@ -100,3 +100,16 @@ fun jitRecip64(dn: U64): U64 {
   }
   q
 }
+
+// ARMv8.2 SHA-3 vector instruction encoders (Apple Silicon FEAT_SHA3).
+fun jitEncodeEor3(d: U64, n: U64, m: U64, a: U64): U64 =
+  (((0xce000000u64 | ((m & 31u64) << 16u64)) | ((a & 31u64) << 10u64)) | ((n & 31u64) << 5u64)) | (d & 31u64)
+
+fun jitEncodeRax1(d: U64, n: U64, m: U64): U64 =
+  ((0xce608c00u64 | ((m & 31u64) << 16u64)) | ((n & 31u64) << 5u64)) | (d & 31u64)
+
+fun jitEncodeXar(d: U64, n: U64, m: U64, imm6: U64): U64 =
+  (((0xce800000u64 | ((m & 31u64) << 16u64)) | ((imm6 & 63u64) << 10u64)) | ((n & 31u64) << 5u64)) | (d & 31u64)
+
+fun jitEncodeBcax(d: U64, n: U64, m: U64, a: U64): U64 =
+  (((0xce200000u64 | ((m & 31u64) << 16u64)) | ((a & 31u64) << 10u64)) | ((n & 31u64) << 5u64)) | (d & 31u64)
