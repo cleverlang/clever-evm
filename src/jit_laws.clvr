@@ -1501,3 +1501,10 @@ law jit_rev_preserves_sign_word(upper: U64, negative: Bool): {
   (jitReverseWordBytes(upper) == ext) == (upper == ext)
 }
   proof by bv
+
+// A zero-test exit already establishes the width of the surviving word.
+law jit_rotated_zero_exit_fits_carry(lo: U64, hi1: U64, hi2: U64, hi3: U64):
+  if ((lo | hi1 | hi2 | hi3) == 0u64) {
+    lo < 2u64 && jitFitsCarryWidth(hi1, hi2, hi3, 1u64)
+  } else { true }
+  proof by bv

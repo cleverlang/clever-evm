@@ -2010,6 +2010,8 @@ private fun emitRotatedBackedge(words: &mut Slice<U32>, state: &mut Array<U64, 2
           unpin(state, id)
           val back: U64 = emitWord(words, state, (A_CBNZ | nzReg))
           patchBranch(words, state, back, bodyWord)
+          // The exit edge proves the tested word is zero, including surviving aliases.
+          setValueBits(state, id, 1u64)
         } else if ((isInvRot && (op == OP_ISZERO) && (invert == 0u64))) {
           val nzReg: U64 = nonzero(words, state, x, T0)
           unpin(state, id)
