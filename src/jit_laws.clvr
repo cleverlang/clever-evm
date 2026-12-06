@@ -1056,3 +1056,64 @@ law jit_encode_csel_roundtrip(d: U64, n: U64, m: U64, cond: U64):
     (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 12u64) & 15u64) == cond && ((w >> 16u64) & 31u64) == m
   }
   proof by bv
+
+// ==== 10. Tier-3 ARMv8.2 SHA-3 Encoders & Loop-Narrowing Soundness Laws ====
+
+law jit_encode_eor3_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeEor3(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_rax1_roundtrip(d: U64, n: U64, m: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64) { true } else {
+    val w = jitEncodeRax1(d, n, m)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_xar_roundtrip(d: U64, n: U64, m: U64, imm6: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || imm6 >= 64u64) { true } else {
+    val w = jitEncodeXar(d, n, m, imm6)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 63u64) == imm6 && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_bcax_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeBcax(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+// 2x unrolled narrow-64 ADD pre-guard: x + 2c < 2^64 guarantees both x + c and (x + c) + c never overflow 64 bits
+law jit_narrow64_add2_sound(x: U64, c: U64):
+  if (c > 2047u64) { true } else {
+    val c2 = c *% 2u64
+    val s2 = x +% c2
+    if (s2 < x) { true } else {
+      val s1 = x +% c
+      (s1 >= x) && ((s1 +% c) >= s1) && ((s1 +% c) == s2)
+    }
+  }
+  proof by bv
+
+// 2x unrolled narrow-64 SUB pre-guard: x >= 2c guarantees both x - c and (x - c) - c never borrow
+law jit_narrow64_sub2_sound(x: U64, c: U64):
+  if (c > 2047u64) { true } else {
+    val c2 = c *% 2u64
+    if (x < c2) { true } else {
+      val d1 = x -% c
+      (x >= c) && (d1 >= c) && ((d1 -% c) == (x -% c2))
+    }
+  }
+  proof by bv
+
+// Parallel 6-cycle mulLimb single-carry-chain bound: lo(a*b) + hi(a*c) + carry_in < 2 * 2^64 (carry_out <= 1)
+law jit_mullimb_carry_bound(lo: U64, hi: U64, cin: U64):
+  if (hi == 0xFFFF_FFFF_FFFF_FFFFu64 || cin > 1u64) { true } else {
+    val s: U128 = lo.toU128() +% hi.toU128() +% cin.toU128()
+    hi64(s) <= 1u64
+  }
+  proof by bv
