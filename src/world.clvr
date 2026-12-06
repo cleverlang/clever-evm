@@ -1312,7 +1312,6 @@ fun txEnd(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mu
 // unreferenced. For simulation (execute, read the results, discard) and benchmarks.
 fun evmRollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, jr: &mut Slice<U64>) {
   val n = jCount(jr)
-  var hasSt = false
   for (t in 0u64 until n) {
     val k = n - 1u64 - t
     val e = 1u64 +% k *% 3u64
@@ -1321,8 +1320,17 @@ fun evmRollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, j
     val i = jr[e + 1u64]
     val old = jr[e + 2u64]
     if (tid == J_ST) {
-      hasSt = true
+      // Persistent storage journals record only the flags and the current value.
+      // Unchanged limbs already equal their pretransaction originals.
       wrw(st, i, old)
+      if (i >= T_HDR) {
+        val lane = (i - T_HDR) & (T_ENT - 1u64)
+        if (lane == 0u64) {
+          wrw(st, i, old & T_USED)
+        } else if (lane >= 6u64 && lane < 10u64 && i < st.len && st.len - i > 4u64) {
+          st[i + 4u64] = old
+        }
+      }
     } else if (tid == J_TT) {
       wrw(tt, i, old)
     } else {
@@ -1330,20 +1338,4 @@ fun evmRollback(at: &mut Slice<U64>, st: &mut Slice<U64>, tt: &mut Slice<U64>, j
     }
   }
   wrw(jr, 0u64, 0u64)
-  if (!hasSt) { return }
-  // the journal's entries are still in jr (only the count was reset): originals = current
-  for (k in 0u64 until n) {
-    val e = 1u64 +% k *% 3u64
-    if (e > jr.len || jr.len - e < 3u64) { break }
-    if (jr[e] == J_ST) {
-      val i = jr[e + 1u64]
-      if (i >= T_HDR) {
-        val b = T_HDR +% (((i - T_HDR) >> 4) << 4)
-        if (b <= st.len && st.len - b >= T_ENT) {
-          st[b] = st[b] & T_USED
-          for (j in 0u64 until 4u64) { st[b + 10u64 + j] = st[b + 6u64 + j] }
-        }
-      }
-    }
-  }
 }
