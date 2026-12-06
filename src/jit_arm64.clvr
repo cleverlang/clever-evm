@@ -55,7 +55,7 @@ private const MSIZE: U64 = 24u64
 private const MEMORY: U64 = 25u64
 private const INPUT: U64 = 26u64
 private const INPUT_LEN: U64 = 27u64
-private const FRAME_BYTES: U64 = 3072u64
+private const FRAME_BYTES: U64 = 4096u64
 private const LINK_SAVE: U64 = 80u64
 private const CALL_SAVE: U64 = 96u64
 private const CALL_ARGS: U64 = 224u64
@@ -155,8 +155,14 @@ private const HEIGHT_S: U64 = 5u64
 private const NEED_S: U64 = 6u64
 private const USED_S: U64 = 7u64
 private const CODELENGTH_S: U64 = 8u64
+private const SEG_S: U64 = 9u64
 private const STACK_S: U64 = 16u64
 private const OWNER_S: U64 = 144u64
+private const ENTRY_S: U64 = 1968u64
+private const STUB_KIND_JUMP: U64 = 0u64
+private const STUB_KIND_FALLBACK: U64 = 1u64
+private const MAX_STUBS: U64 = 8u64
+private const STUB_POOL_CAP: U64 = 8192u64
 
 // Instruction encoding and PC-relative branches. Indices are in machine words.
 private fun emitWord(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, word: U64): U64 {
@@ -611,26 +617,28 @@ private fun writePair(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: 
 // Publish the stack in parallel-copy order, preserving any entry slot overwritten before its last use.
 private fun flushStack(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, height: U64) {
   var saved: Array<Bool, 128> = [false; 128]
+  val need: U64 = state[NEED_S]
   if (true) {
     var i: U64 = 0u64
     for (fuel1 in 0u64 until 128u64) {
       if (!(i < height)) { break }
       val id: U64 = state[STACK_S + (i & 127u64)]
-      if (!((id == i) && (i < ((state[NEED_S]).truncI64()).truncU64()))) {
-        if (((((i < ((state[NEED_S]).truncI64()).truncU64()) && (valueBacking(state, i) == STACK_SLOT)) && !valueInRegs(state, i)) && (valueRefs(state, i) != 0u64))) {
+      val entryId: U64 = (if ((i < need)) { state[ENTRY_S + (i & 63u64)] } else { 128u64 })
+      if (!((i < need) && (id == entryId))) {
+        if (((((i < need) && (valueBacking(state, entryId) == STACK_SLOT)) && !valueInRegs(state, entryId)) && (valueRefs(state, entryId) != 0u64))) {
           if (true) {
             var limb: U64 = 0u64
             for (fuel2 in 0u64 until 128u64) {
               if (!(limb < 4u64)) { break }
-              readPair(words, state, i, limb, false)
-              val tmp1 = spillOffset(i)
+              readPair(words, state, entryId, limb, false)
+              val tmp1 = spillOffset(entryId)
               emitPair(words, state, A_STP, T0, T1, A_SP, (tmp1 +% ((limb).truncI64() *% 8i64)), ADDR)
               limb = (limb +% 2u64)
             }
           }
-          saved[i & 127u64] = true
+          saved[entryId & 127u64] = true
         }
-        val offset: I64 = (((i).truncI64() -% (state[NEED_S]).truncI64()) *% 32i64)
+        val offset: I64 = (((i).truncI64() -% (need).truncI64()) *% 32i64)
         if (true) {
           var limb: U64 = 0u64
           for (fuel3 in 0u64 until 128u64) {
@@ -643,7 +651,85 @@ private fun flushStack(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, hei
       i = (i +% 1u64)
     }
   }
-  cursorDelta(words, state, ((height).truncI64() -% (state[NEED_S]).truncI64()))
+  cursorDelta(words, state, ((height).truncI64() -% (need).truncI64()))
+}
+
+private fun snapNeedWords(state: &Array<U64, 2048>, flushHeight: U64): U64 {
+  ((flushHeight +% state[NEED_S]) +% (state[VALUECOUNT_S] *% 14u64))
+}
+
+private fun recordStub(state: &Array<U64, 2048>, stubMeta: &mut Array<U64, 64>, stubPool: &mut Array<U64, 8192>,
+                       stubCount: U64, stubPoolUsed: U64, branchWord: U64, kind: U64,
+                       targetPc: U64, gasCredit: U64, flushHeight: U64): U64 {
+  val need: U64 = state[NEED_S]
+  val valCount: U64 = state[VALUECOUNT_S]
+  val wordsNeeded: U64 = snapNeedWords(state, flushHeight)
+  if (((stubCount >= MAX_STUBS) || ((stubPoolUsed +% wordsNeeded) > STUB_POOL_CAP))) {
+    return STUB_POOL_CAP +% 1u64
+  }
+  val m: U64 = (stubCount *% 8u64) & 63u64
+  stubMeta[m] = branchWord
+  stubMeta[(m +% 1u64) & 63u64] = kind
+  stubMeta[(m +% 2u64) & 63u64] = targetPc
+  stubMeta[(m +% 3u64) & 63u64] = gasCredit
+  stubMeta[(m +% 4u64) & 63u64] = stubPoolUsed
+  stubMeta[(m +% 5u64) & 63u64] = flushHeight
+  stubMeta[(m +% 6u64) & 63u64] = need
+  stubMeta[(m +% 7u64) & 63u64] = valCount
+  var p: U64 = stubPoolUsed
+  for (i in 0u64 until flushHeight) {
+    stubPool[p & 8191u64] = state[STACK_S + (i & 127u64)]
+    p = p +% 1u64
+  }
+  for (i in 0u64 until need) {
+    stubPool[p & 8191u64] = state[ENTRY_S + (i & 63u64)]
+    p = p +% 1u64
+  }
+  val valWords: U64 = valCount *% 14u64
+  for (i in 0u64 until valWords) {
+    stubPool[p & 8191u64] = state[(176u64 +% i) & 2047u64]
+    p = p +% 1u64
+  }
+  p
+}
+
+private fun emitStubs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                      entries: &mut Slice<U32>, patches: &mut Slice<U32>,
+                      stubMeta: &Array<U64, 64>, stubPool: &Array<U64, 8192>, stubCount: U64) {
+  for (s in 0u64 until stubCount) {
+    val m: U64 = (s *% 8u64) & 63u64
+    val branchWord: U64 = stubMeta[m]
+    val kind: U64 = stubMeta[(m +% 1u64) & 63u64]
+    val targetPc: U64 = stubMeta[(m +% 2u64) & 63u64]
+    val gasCredit: U64 = stubMeta[(m +% 3u64) & 63u64]
+    var p: U64 = stubMeta[(m +% 4u64) & 63u64]
+    val flushHeight: U64 = stubMeta[(m +% 5u64) & 63u64]
+    val need: U64 = stubMeta[(m +% 6u64) & 63u64]
+    val valCount: U64 = stubMeta[(m +% 7u64) & 63u64]
+    patchBranch(words, state, branchWord, state[WORDCOUNT_S])
+    state[HEIGHT_S] = flushHeight
+    state[NEED_S] = need
+    state[VALUECOUNT_S] = valCount
+    for (i in 0u64 until flushHeight) {
+      state[STACK_S + (i & 127u64)] = stubPool[p & 8191u64]
+      p = p +% 1u64
+    }
+    for (i in 0u64 until need) {
+      state[ENTRY_S + (i & 63u64)] = stubPool[p & 8191u64]
+      p = p +% 1u64
+    }
+    val valWords: U64 = valCount *% 14u64
+    for (i in 0u64 until valWords) {
+      state[(176u64 +% i) & 2047u64] = stubPool[p & 8191u64]
+      p = p +% 1u64
+    }
+    if ((kind == STUB_KIND_JUMP)) {
+      flushStack(words, state, flushHeight)
+      linkAt(words, state, entries, patches, targetPc)
+    } else {
+      fallback(words, state, targetPc, gasCredit)
+    }
+  }
 }
 
 private fun fallback(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, pc: U64, gasCredit: U64) {
@@ -1699,12 +1785,92 @@ private fun memoryOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U
   }
 }
 
-private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>, op: U64, pc: U64, availableGas: U64) {
+private fun canContinueFallthrough(state: &Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
+                                   entries: &Slice<U32>, bitmap: &Slice<U64>, nextPc: U64,
+                                   postHeight: U64, stubCount: U64, stubPoolUsed: U64, maxCheckedGrowth: I64): Bool {
+  val len: U64 = state[CODELENGTH_S]
+  if ((((state[SEG_S] +% 1u64) >= MAX_STUBS) || (nextPc >= len) || (readU32(entries, nextPc) == 0u64) || isTarget(state, bitmap, nextPc))) {
+    return false
+  }
+  if (!supported(readByte(code, nextPc))) {
+    return false
+  }
+  val b1: JitBlock = analyzeBlock(code, table, nextPc, len)
+  if ((b1.last <= nextPc)) {
+    return false
+  }
+  val h: I64 = (postHeight).truncI64()
+  val extraNeed: I64 = (if ((b1.need > h)) { (b1.need -% h) } else { 0i64 })
+  val newNeed: U64 = state[NEED_S] +% (extraNeed).truncU64()
+  val newHeight: U64 = postHeight +% (extraNeed).truncU64()
+  if (((newNeed > 32u64) || (newHeight > 64u64))) {
+    return false
+  }
+  val curDelta: I64 = h -% (state[NEED_S]).truncI64()
+  val reqGrowth: I64 = curDelta +% b1.growth
+  val effGrowth: I64 = (if ((reqGrowth > maxCheckedGrowth)) { reqGrowth } else { maxCheckedGrowth })
+  if ((((newNeed).truncI64() +% effGrowth) > 1024i64)) {
+    return false
+  }
+  if ((((state[VALUECOUNT_S] +% (extraNeed).truncU64()) +% (b1.ops *% 2u64)) > 110u64)) {
+    return false
+  }
+  val snapWords: U64 = snapNeedWords(state, state[HEIGHT_S])
+  if ((((stubCount +% 3u64) > MAX_STUBS) || ((stubPoolUsed +% (snapWords *% 3u64)) > STUB_POOL_CAP))) {
+    return false
+  }
+  true
+}
+
+private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
+                 entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
+                 stubMeta: &mut Array<U64, 64>, stubPool: &mut Array<U64, 8192>,
+                 stubCount: &mut U64, stubPoolUsed: &mut U64, maxCheckedGrowth: I64,
+                 op: U64, pc: U64, availableGas: U64): Bool {
   val arity: U64 = ((if ((op == OP_JUMPI)) { 2i64 } else { 1i64 })).truncU64()
   val id: U64 = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
   val dest: U64 = id
   val nextHeight: U64 = (state[HEIGHT_S] -% arity)
   val dynamic: Bool = (valueBacking(state, dest) != CONSTANT)
+  if (((op == OP_JUMPI) && !dynamic && canContinueFallthrough(state, code, table, entries, bitmap, (pc +% 1u64), nextHeight, stubCount, stubPoolUsed, maxCheckedGrowth))) {
+    val destOk: Bool = (((valueBits(state, dest) <= 64u64) && (valueLiteral(state, dest, 0u64) < state[CODELENGTH_S])) && isTarget(state, bitmap, valueLiteral(state, dest, 0u64)))
+    val targetPc: U64 = valueLiteral(state, dest, 0u64)
+    val ci: U64 = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
+    setValuePins(state, ci, (valuePins(state, ci) +% 1u64))
+    val condVal: U64 = materialize(words, state, ci)
+    val condReg: U64 = nonzero(words, state, condVal, T0)
+    if ((condReg != A_ZR)) {
+      val takenBranch: U64 = emitWord(words, state, (A_CBNZ | condReg))
+      if (destOk) {
+        unpin(state, ci)
+        val p1 = popValue(state)
+        unpin(state, p1)
+        val p2 = popValue(state)
+        unpin(state, p2)
+        val nextUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, takenBranch, STUB_KIND_JUMP, targetPc, 0u64, state[HEIGHT_S])
+        stubPoolUsed = nextUsed
+        stubCount = stubCount +% 1u64
+        return true
+      } else {
+        val nextUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, takenBranch, STUB_KIND_FALLBACK, pc, availableGas, state[HEIGHT_S])
+        stubPoolUsed = nextUsed
+        stubCount = stubCount +% 1u64
+        unpin(state, ci)
+        val p1 = popValue(state)
+        unpin(state, p1)
+        val p2 = popValue(state)
+        unpin(state, p2)
+        return true
+      }
+    } else {
+      unpin(state, ci)
+      val p1 = popValue(state)
+      unpin(state, p1)
+      val p2 = popValue(state)
+      unpin(state, p2)
+      return true
+    }
+  }
   if (dynamic) {
     setValuePins(state, dest, (valuePins(state, dest) +% 1u64))
     materialize(words, state, id)
@@ -1763,6 +1929,7 @@ private fun jump(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, entries: 
     patchBranch(words, state, badDest, state[WORDCOUNT_S])
     fallback(words, state, pc, availableGas)
   }
+  false
 }
 
 private fun supported(op: U64): Bool {
@@ -1776,9 +1943,14 @@ private fun immediateSize(op: U64): U64 {
 }
 
 // A predicate consumed by JUMPI can branch directly on the condition flags.
-private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>, b: &JitBlock, pc: U64, op: U64): Bool {
+// Returns: 0 = not fused, 1 = fused & terminated, 2 = fused & continue fallthrough.
+private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>,
+                        entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>,
+                        stubMeta: &mut Array<U64, 64>, stubPool: &mut Array<U64, 8192>,
+                        stubCount: &mut U64, stubPoolUsed: &mut U64, maxCheckedGrowth: I64,
+                        b: &JitBlock, pc: U64, op: U64): U64 {
   if ((((op < OP_LT) || (op > OP_ISZERO)) || ((pc +% 2u64) >= b.last))) {
-    return false
+    return 0u64
   }
   var nextPos: U64 = (pc +% 1u64)
   var invert: U64 = 0u64
@@ -1788,15 +1960,15 @@ private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, co
     nextPos = (nextPos +% 1u64)
   }
   if ((nextPos >= b.last)) {
-    return false
+    return 0u64
   }
   val pushOp: U64 = readByte(code, nextPos)
   if (((pushOp < OP_PUSH0) || (pushOp > OP_PUSH32))) {
-    return false
+    return 0u64
   }
   val n: U64 = immediateSize(pushOp)
   if (((((nextPos +% n) +% 2u64) != b.last) || (readByte(code, (b.last -% 1u64)) != OP_JUMPI))) {
-    return false
+    return 0u64
   }
   var target: U64 = 0u64
   if (true) {
@@ -1805,14 +1977,14 @@ private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, co
       if (!(i < n)) { break }
       target = ((target *% 256u64) +% readByte(code, ((nextPos +% 1u64) +% i)))
       if ((target >= state[CODELENGTH_S])) {
-        return false
+        return 0u64
       }
       i = (i +% 1u64)
     }
   }
   val tmp2 = isTarget(state, bitmap, target)
   if (!tmp2) {
-    return false
+    return 0u64
   }
   val id: U64 = popValue(state)
   val other: U64 = (if ((op == OP_ISZERO)) { id } else { val tmp4 = popValue(state); tmp4 })
@@ -1823,28 +1995,65 @@ private fun fusedBranch(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, co
   if ((op != OP_ISZERO)) {
     unpin(state, other)
   }
+  if (canContinueFallthrough(state, code, table, entries, bitmap, b.last, state[HEIGHT_S], stubCount, stubPoolUsed, maxCheckedGrowth)) {
+    val takenBranch: U64 = emitWord(words, state, (A_BCOND | (condition ^ invert)))
+    val nextUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, takenBranch, STUB_KIND_JUMP, target, 0u64, state[HEIGHT_S])
+    stubPoolUsed = nextUsed
+    stubCount = stubCount +% 1u64
+    return 2u64
+  }
   flushStack(words, state, state[HEIGHT_S])
   val notTaken: U64 = emitWord(words, state, (A_BCOND | ((condition ^ invert) ^ 1u64)))
   linkAt(words, state, entries, patches, target)
   patchBranch(words, state, notTaken, state[WORDCOUNT_S])
   linkAt(words, state, entries, patches, b.last)
-  true
+  1u64
+}
+
+private fun prependEntrySlots(state: &mut Array<U64, 2048>, extraNeed: U64) {
+  val oldNeed: U64 = state[NEED_S]
+  val oldHeight: U64 = state[HEIGHT_S]
+  val newNeed: U64 = oldNeed +% extraNeed
+  var j: U64 = oldHeight
+  for (fuel1 in 0u64 until 128u64) {
+    if ((j == 0u64)) { break }
+    j = j -% 1u64
+    state[STACK_S + ((j +% extraNeed) & 127u64)] = state[STACK_S + (j & 127u64)]
+  }
+  var k: U64 = oldNeed
+  for (fuel2 in 0u64 until 64u64) {
+    if ((k == 0u64)) { break }
+    k = k -% 1u64
+    state[ENTRY_S + ((k +% extraNeed) & 63u64)] = state[ENTRY_S + (k & 63u64)]
+  }
+  for (i in 0u64 until extraNeed) {
+    val vid: U64 = newValue(state, STACK_SLOT, 256u64)
+    setValueSlot(state, vid, (((i).truncI64() -% (newNeed).truncI64()) *% 32i64))
+    setValueRefs(state, vid, 1u64)
+    setValuePins(state, vid, 0u64)
+    state[STACK_S + (i & 127u64)] = vid
+    state[ENTRY_S + (i & 63u64)] = vid
+  }
+  state[NEED_S] = newNeed
+  state[HEIGHT_S] = oldHeight +% extraNeed
 }
 
 // Each native block checks the stack and prepays its static gas before executing.
-private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>, entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>, b: &JitBlock) {
-  writeU32(entries, b.begin, (state[WORDCOUNT_S] *% 4u64))
+// Continues straight through non-JUMPDEST JUMPI fallthroughs without flushing registers.
+private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code: &Slice<U8>, table: &Slice<U64>, entries: &mut Slice<U32>, bitmap: &Slice<U64>, patches: &mut Slice<U32>, initialB: &JitBlock): U64 {
+  writeU32(entries, initialB.begin, (state[WORDCOUNT_S] *% 4u64))
   emitWord(words, state, A_BTI_J)
   state[HEIGHT_S] = 0u64
   state[VALUECOUNT_S] = 0u64
-  state[NEED_S] = (b.need).truncU64()
+  state[NEED_S] = (initialB.need).truncU64()
   state[USED_S] = 0u64
   if (true) {
     var i: I64 = 0i64
     for (fuel1 in 0u64 until 128u64) {
-      if (!(i < b.need)) { break }
+      if (!(i < initialB.need)) { break }
       val id: U64 = newValue(state, STACK_SLOT, 256u64)
-      setValueSlot(state, id, ((i -% b.need) *% 32i64))
+      setValueSlot(state, id, ((i -% initialB.need) *% 32i64))
+      state[ENTRY_S + ((i).truncU64() & 63u64)] = id
       pushValue(state, id)
       unpin(state, id)
       i = (i +% 1i64)
@@ -1852,36 +2061,54 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
   }
   var badGas: U64 = 0u64
   emitReg(words, state, A_SUB, T0, STACK, STACK_BASE)
-  if ((b.need != 0i64)) {
-    emitImm(words, state, A_SUB, T0, T0, ((b.need).truncU64() *% 32u64))
+  if ((initialB.need != 0i64)) {
+    emitImm(words, state, A_SUB, T0, T0, ((initialB.need).truncU64() *% 32u64))
   }
-  compareImm(words, state, T0, ((((1024i64 -% b.need) -% b.growth)).truncU64() *% 32u64))
+  compareImm(words, state, T0, ((((1024i64 -% initialB.need) -% initialB.growth)).truncU64() *% 32u64))
   val badStack: U64 = emitWord(words, state, (A_BCOND | A_HI))
-  if ((b.gas != 0u64)) {
-    val tmp3 = fitsImmediate(b.gas)
+  if ((initialB.gas != 0u64)) {
+    val tmp3 = fitsImmediate(initialB.gas)
     if (tmp3) {
-      emitImm(words, state, A_SUBS, GAS, GAS, b.gas)
+      emitImm(words, state, A_SUBS, GAS, GAS, initialB.gas)
     } else {
-      loadImmediate(words, state, T1, b.gas)
+      loadImmediate(words, state, T1, initialB.gas)
       emitReg(words, state, A_SUBS, GAS, GAS, T1)
     }
     val tmp4 = emitWord(words, state, (A_BCOND | A_LO))
     badGas = tmp4
   }
+  var stubMeta: Array<U64, 64> = [0u64; 64]
+  var stubPool: Array<U64, 8192> = [0u64; 8192]
+  var stubCount: U64 = 0u64
+  var stubPoolUsed: U64 = 0u64
+  var maxCheckedGrowth: I64 = initialB.growth
+  var curBegin: U64 = initialB.begin
+  var curLast: U64 = initialB.last
+  var curGas: U64 = initialB.gas
+  var curNeed: I64 = initialB.need
+  var curGrowth: I64 = initialB.growth
+  var curOps: U64 = initialB.ops
   var terminal: Bool = false
-  var remaining: U64 = b.gas
-  if (true) {
-    var pc: U64 = b.begin
+  for (seg in 0u64 until MAX_STUBS) {
+    state[SEG_S] = seg
+    var remaining: U64 = curGas
+    var contFallthrough: Bool = false
+    val curB = JitBlock(curBegin, curLast, curGas, curNeed, curGrowth, curOps)
+    var pc: U64 = curBegin
     for (fuel2 in 0u64 until 128u64) {
-      if (!(pc < b.last)) { break }
+      if (!(pc < curLast)) { break }
       val op: U64 = readByte(code, pc)
       val tmp5 = opInfo(table, op)
       val cost: U64 = (tmp5 & 65535u64)
       val n: U64 = immediateSize(op)
       remaining = (remaining -% cost)
-      val tmp7 = fusedBranch(words, state, code, entries, bitmap, patches, b, pc, op)
-      if (tmp7) {
-        terminal = true
+      val fusedRes = fusedBranch(words, state, code, table, entries, bitmap, patches, stubMeta, stubPool, stubCount, stubPoolUsed, maxCheckedGrowth, curB, pc, op)
+      if ((fusedRes != 0u64)) {
+        if ((fusedRes == 2u64)) {
+          contFallthrough = true
+        } else {
+          terminal = true
+        }
         break
       }
       if (((op >= OP_PUSH0) && (op <= OP_PUSH32))) {
@@ -1911,8 +2138,13 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
               unpin(state, tmp8)
             } else {
               if (((op == OP_JUMP) || (op == OP_JUMPI))) {
-                jump(words, state, entries, bitmap, patches, op, pc, (remaining +% cost))
-                terminal = true
+                val fellThrough = jump(words, state, code, table, entries, bitmap, patches, stubMeta, stubPool, stubCount, stubPoolUsed, maxCheckedGrowth, op, pc, (remaining +% cost))
+                if (fellThrough) {
+                  contFallthrough = true
+                } else {
+                  terminal = true
+                }
+                break
               } else {
                 if (((op == OP_PC) || (op == OP_CODESIZE))) {
                   pushSmall(state, (if ((op == OP_PC)) { pc } else { state[CODELENGTH_S] }))
@@ -1964,17 +2196,62 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
       }
       pc = (pc +% (1u64 +% n))
     }
+    if (!contFallthrough) { break }
+    val nextPc: U64 = curLast
+    val b1: JitBlock = analyzeBlock(code, table, nextPc, state[CODELENGTH_S])
+    writeU32(entries, nextPc, 0u64)
+    val h: I64 = (state[HEIGHT_S]).truncI64()
+    val extraNeed: I64 = (if ((b1.need > h)) { (b1.need -% h) } else { 0i64 })
+    val newNeed: U64 = state[NEED_S] +% (extraNeed).truncU64()
+    val curDelta: I64 = h -% (state[NEED_S]).truncI64()
+    val reqGrowth: I64 = curDelta +% b1.growth
+    if (((extraNeed > 0i64) || (reqGrowth > maxCheckedGrowth))) {
+      val effGrowth: I64 = (if ((reqGrowth > maxCheckedGrowth)) { reqGrowth } else { maxCheckedGrowth })
+      emitReg(words, state, A_SUB, T0, STACK, STACK_BASE)
+      if ((newNeed != 0u64)) {
+        emitImm(words, state, A_SUB, T0, T0, (newNeed *% 32u64))
+      }
+      compareImm(words, state, T0, ((((1024i64 -% (newNeed).truncI64()) -% effGrowth)).truncU64() *% 32u64))
+      val segBadStack: U64 = emitWord(words, state, (A_BCOND | A_HI))
+      val nextUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, segBadStack, STUB_KIND_FALLBACK, nextPc, 0u64, state[HEIGHT_S])
+      stubPoolUsed = nextUsed
+      stubCount = stubCount +% 1u64
+      maxCheckedGrowth = effGrowth
+    }
+    if ((b1.gas != 0u64)) {
+      if (fitsImmediate(b1.gas)) {
+        emitImm(words, state, A_SUBS, GAS, GAS, b1.gas)
+      } else {
+        loadImmediate(words, state, T1, b1.gas)
+        emitReg(words, state, A_SUBS, GAS, GAS, T1)
+      }
+      val segBadGas: U64 = emitWord(words, state, (A_BCOND | A_LO))
+      val nextUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, segBadGas, STUB_KIND_FALLBACK, nextPc, b1.gas, state[HEIGHT_S])
+      stubPoolUsed = nextUsed
+      stubCount = stubCount +% 1u64
+    }
+    if ((extraNeed > 0i64)) {
+      prependEntrySlots(state, (extraNeed).truncU64())
+    }
+    curBegin = b1.begin
+    curLast = b1.last
+    curGas = b1.gas
+    curNeed = b1.need
+    curGrowth = b1.growth
+    curOps = b1.ops
   }
   if (!terminal) {
     flushStack(words, state, state[HEIGHT_S])
-    linkAt(words, state, entries, patches, b.last)
+    linkAt(words, state, entries, patches, curLast)
   }
+  emitStubs(words, state, entries, patches, stubMeta, stubPool, stubCount)
   if ((badGas != 0u64)) {
     patchBranch(words, state, badGas, state[WORDCOUNT_S])
-    addImm(words, state, GAS, GAS, b.gas)
+    addImm(words, state, GAS, GAS, initialB.gas)
   }
   patchBranch(words, state, badStack, state[WORDCOUNT_S])
-  exitAt(words, state, b.begin)
+  exitAt(words, state, initialB.begin)
+  curLast
 }
 
 
@@ -2045,7 +2322,7 @@ private inline fun setValueInRegs(state: &mut Array<U64, 2048>, id: U64, value: 
 // Mutable metadata stays in a bounded, invocation-local workspace.
 // Stack and owner indices address fixed regions. Each value has four literal
 // limbs, four register IDs, a backing kind, slot, width, references and pins.
-private data JitBlock(val begin: U64, val last: U64, val gas: U64, val need: I64, val growth: I64)
+private data JitBlock(val begin: U64, val last: U64, val gas: U64, val need: I64, val growth: I64, val ops: U64)
 
 private inline fun readByte(code: &Slice<U8>, pc: U64): U64 {
   if (pc >= code.len) { return 0u64 }
@@ -2118,6 +2395,7 @@ private fun analyzeBlock(code: &Slice<U8>, table: &Slice<U64>, start: U64, len: 
   var need = 0i64
   var growth = 0i64
   var delta = 0i64
+  var ops = 0u64
   for (n in 0u64 until BLOCK_OPS) {
     if (pc >= len) { break }
     val op = readByte(code, pc)
@@ -2131,10 +2409,11 @@ private fun analyzeBlock(code: &Slice<U8>, table: &Slice<U64>, start: U64, len: 
     delta = delta +% pushes -% pops
     if (delta > growth) { growth = delta }
     gas = gas +% (info & 65535u64)
+    ops = ops +% 1u64
     pc = pc +% 1u64 +% immediateSize(op)
     if (op == OP_JUMP || op == OP_JUMPI) { break }
   }
-  JitBlock(start, pc, gas, need, growth)
+  JitBlock(start, pc, gas, need, growth, ops)
 }
 
 // Return zero if the caller's workspaces are insufficient. On success the high
@@ -2187,9 +2466,9 @@ export fun evmJitCompile(code: &Slice<U8>, table: &Slice<U64>,
     } else {
       val b = analyzeBlock(code, table, pc, len)
       if (b.last <= pc) { return 0u64 }
-      emitBlock(words, state, code, table, entries, bitmap, patches, b)
+      val nextPc = emitBlock(words, state, code, table, entries, bitmap, patches, b)
       if (isTarget(state, bitmap, pc)) { writeU32(jumps, pc, readU32(entries, pc)) }
-      pc = b.last
+      pc = nextPc
     }
   }
   for (i in 0u64 until state[PATCHCOUNT_S]) {
