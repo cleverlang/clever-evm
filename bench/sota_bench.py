@@ -37,6 +37,65 @@ def parse_bench_line(line):
     return float(toks[0]), int(toks[1]), toks[2]
 
 
+def write_kf_workload(name, line, out_json):
+    fork = "CANCUN"
+    s = line.strip()
+    if s.startswith("P!"):
+        fork = "PRAGUE"
+        s = s[2:]
+    accs_str, tx_str = s.split("|", 1)
+    accounts = []
+    for part in accs_str.split(";"):
+        if not part:
+            continue
+        addr, bal, nonce, code, stg = part.split(",")
+        storage = []
+        if stg != "-":
+            for kv in stg.split("."):
+                k, v = kv.split(":")
+                storage.append(["0x" + k, "0x" + v])
+        accounts.append({
+            "address": "0x" + addr,
+            "balance": "0x" + bal,
+            "nonce": int(nonce),
+            "code": "0x" if code == "-" else "0x" + code,
+            "storage": storage,
+        })
+    sender, to, val, gas_limit, data = tx_str.split(",")
+    doc = {
+        "name": name,
+        "hardfork": fork,
+        "block": {
+            "number": hex(19000000),
+            "timestamp": hex(1710000000),
+            "coinbase": "0x" + "30" * 20,
+            "basefee": hex(7),
+            "prevrandao": "0x" + "55" * 32,
+            "gas_limit": hex(1 << 40),
+            "chain_id": hex(1),
+        },
+        "accounts": accounts,
+        "tx": {
+            "caller": "0x" + sender,
+            "to": "0x" if to == "-" else "0x" + to,
+            "value": "0x" + val,
+            "input": "0x" if data == "-" else "0x" + data,
+            "gas_limit": hex(int(gas_limit)),
+            "gas_price": hex(10),
+            "nonce": 0,
+        },
+    }
+    with open(out_json, "w") as f:
+        json.dump(doc, f)
+
+
+def parse_kf_json(out_str):
+    d = json.loads(out_str)
+    st = "ok" if d.get("success") else "fail"
+    ns = float(d["stats"]["median_ns"]) if "stats" in d else float(d["median_ns"])
+    return ns, int(d["gas_used"]), st
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=3)
@@ -47,6 +106,7 @@ def main():
     ap.add_argument("--evm2", default=os.path.join(ROOT, "ref", "evm2-nocache", "target", "release", "evm2ref-nocache"))
     ap.add_argument("--revm", default=os.path.join(ROOT, "ref", "revm", "target", "release", "revmref"))
     ap.add_argument("--guillotine", default=os.path.join(ROOT, "out", "bench", "guillotineref"))
+    ap.add_argument("--kingfisher", default="/Users/betterclever/projects/clever/clever-evm/deps/needlefish/zig-out/bin/evm-compare")
     ap.add_argument("--json", help="write JSON results")
     a = ap.parse_args()
 
@@ -55,21 +115,26 @@ def main():
 
     engines = []
     if os.path.exists(a.revm):
-        engines.append(("revm", lambda p, n: [a.revm, "txbench", p, str(n)], {}))
+        engines.append(("revm", lambda p, n, jp: [a.revm, "txbench", p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.evm2):
-        engines.append(("evm2", lambda p, n: [a.evm2, "txbench", p, str(n)], {}))
+        engines.append(("evm2", lambda p, n, jp: [a.evm2, "txbench", p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.guillotine):
         g_env = {"GUILLOTINE_NO_KECCAK_CACHE": "1"}
-        engines.append(("guill-int", lambda p, n: [a.guillotine, "interp", p, str(n)], g_env))
-        engines.append(("guill-jit", lambda p, n: [a.guillotine, "jit", p, str(n)], g_env))
+        engines.append(("guill-int", lambda p, n, jp: [a.guillotine, "interp", p, str(n)], g_env, parse_bench_line))
+        engines.append(("guill-jit", lambda p, n, jp: [a.guillotine, "jit", p, str(n)], g_env, parse_bench_line))
+    if os.path.exists(a.kingfisher):
+        engines.append(("kf-int", lambda p, n, jp: [a.kingfisher, "--workload", jp, "--engine", "kingfisher", "--mode", "warm", "--warmup", "10", "--min-samples", "5", "--max-samples", "200", "--target-ms", "250"], {}, parse_kf_json))
+        engines.append(("kf-jit", lambda p, n, jp: [a.kingfisher, "--workload", jp, "--engine", "kingfisher-jit", "--mode", "jit", "--warmup", "10", "--min-samples", "5", "--max-samples", "200", "--target-ms", "250"], {}, parse_kf_json))
     if os.path.exists(a.clever_interp):
-        engines.append(("clvr-int", lambda p, n: [a.clever_interp, p, str(n)], {}))
+        engines.append(("clvr-int", lambda p, n, jp: [a.clever_interp, p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.clever_jit):
-        engines.append(("clvr-jit", lambda p, n: [a.clever_jit, p, str(n)], {"CLEVER_JIT_ADMIT": "1"}))
+        engines.append(("clvr-jit", lambda p, n, jp: [a.clever_jit, p, str(n)], {"CLEVER_JIT_THRESHOLD": "1"}, parse_bench_line))
 
     names = [e[0] for e in engines]
     print("Engines (ALL Keccak Cache OFF):", ", ".join(names), flush=True)
     hdr = f"{'fixture':24s} " + " ".join(f"{n:>10s}" for n in names)
+    if "clvr-jit" in names and "kf-jit" in names:
+        hdr += f" {'vs_kfJ':>8s}"
     if "clvr-jit" in names and "guill-jit" in names:
         hdr += f" {'vs_guillJ':>9s}"
     if "clvr-jit" in names and "evm2" in names:
@@ -84,13 +149,17 @@ def main():
         base = name.split("/")[0]
         if (only and name not in only and base not in only) or (a.chart and base not in evm2run.CHART):
             continue
-        path = os.path.join(ROOT, "out", "bench", "sota_" + "".join(c if c.isalnum() else "_" for c in name) + ".txt")
+        slug = "".join(c if c.isalnum() else "_" for c in name)
+        path = os.path.join(ROOT, "out", "bench", "sota_" + slug + ".txt")
+        jpath = os.path.join(ROOT, "out", "bench", "sota_" + slug + ".json")
         open(path, "w").write(line + "\n")
+        if os.path.exists(a.kingfisher):
+            write_kf_workload(name, line, jpath)
 
         # Calibrate iterations using evm2 (or first engine) to ~0.25s per run
         cal_eng = next((e for e in engines if e[0] == "evm2"), engines[0])
         try:
-            cal_ns, cal_gas, cal_st = parse_bench_line(run_one(cal_eng[1](path, 3), cal_eng[2]))
+            cal_ns, cal_gas, cal_st = cal_eng[3](run_one(cal_eng[1](path, 3, jpath), cal_eng[2]))
         except subprocess.CalledProcessError as e:
             print(f"{name:24s} SKIP calibration failed: {e.stderr.strip()[:80]}", flush=True)
             continue
@@ -101,9 +170,9 @@ def main():
         for rnd in range(a.rounds):
             order = engines if rnd % 2 == 0 else engines[::-1]
             metas = set()
-            for k, fn, env in order:
+            for k, fn, env, parser in order:
                 try:
-                    ns, gas, st = parse_bench_line(run_one(fn(path, iters), env))
+                    ns, gas, st = parser(run_one(fn(path, iters, jpath), env))
                 except subprocess.CalledProcessError as e:
                     print(f"{name:24s} SKIP {k} failed: {e.stderr.strip()[:80]}", flush=True)
                     ok = False
@@ -125,6 +194,8 @@ def main():
 
         cells = [f"{med[k]/1e3:9.2f}u" if med[k] < 1e6 else f"{med[k]/1e6:9.2f}m" for k in names]
         line_out = f"{name:24s} " + " ".join(f"{c:>10s}" for c in cells)
+        if "clvr-jit" in med and "kf-jit" in med:
+            line_out += f" {med['kf-jit']/med['clvr-jit']:7.2f}x"
         if "clvr-jit" in med and "guill-jit" in med:
             line_out += f" {med['guill-jit']/med['clvr-jit']:8.2f}x"
         if "clvr-jit" in med and "evm2" in med:
@@ -135,12 +206,12 @@ def main():
 
     if rows and "clvr-jit" in names:
         print("-" * len(hdr), flush=True)
-        for ref in ["revm", "evm2", "guill-int", "guill-jit", "clvr-int"]:
+        for ref in ["revm", "evm2", "guill-int", "kf-int", "guill-jit", "kf-jit", "clvr-int"]:
             if ref in names:
                 g = math.exp(sum(math.log(r["ns"][ref] / r["ns"]["clvr-jit"]) for r in rows) / len(rows))
                 print(f"GEOMEAN clvr-jit vs {ref:10s}: {g:.3f}x  (wins: {sum(r['ns'][ref] > r['ns']['clvr-jit']*1.03 for r in rows)}/{len(rows)})", flush=True)
     if rows and "clvr-int" in names:
-        for ref in ["revm", "evm2", "guill-int"]:
+        for ref in ["revm", "evm2", "guill-int", "kf-int"]:
             if ref in names:
                 g = math.exp(sum(math.log(r["ns"][ref] / r["ns"]["clvr-int"]) for r in rows) / len(rows))
                 print(f"GEOMEAN clvr-int vs {ref:10s}: {g:.3f}x  (wins: {sum(r['ns'][ref] > r['ns']['clvr-int']*1.03 for r in rows)}/{len(rows)})", flush=True)
