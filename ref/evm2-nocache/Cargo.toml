@@ -7,6 +7,11 @@ edition = "2024"
 evm2 = { path = "../../deps/evm2/crates/evm2", default-features = true }
 alloy-consensus = { version = "2.0.4", default-features = false, features = ["std"] }
 alloy-primitives = { version = "1.5.7", default-features = false, features = ["std"] }
+evm2-jit-context = { path = "../../deps/evm2/crates/jit/context", optional = true }
+evm2-jit-runtime = { path = "../../deps/evm2/crates/jit/runtime", optional = true }
+
+[features]
+llvm = ["dep:evm2-jit-context", "dep:evm2-jit-runtime", "evm2-jit-runtime/llvm"]
 
 [profile.release]
 lto = "fat"

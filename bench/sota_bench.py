@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""100% Honest, Zero-Keccak-Cache Head-to-Head Benchmark Harness on Apple Silicon:
-  revm 27.1 | evm2 1.0 (nocache) | Guillotine Tier-1 Interp | Guillotine Tier-2 JIT
-  | clever-evm Verified Interp | clever-evm Pure-CleverLang ARM64 JIT
+"""Compare EVM interpreters and JITs on the same transaction fixtures.
+
+evm2 TCO and the optional LLVM JIT use the cache-free reference driver. Build
+the LLVM variant with `cargo build --release --features llvm` in ref/evm2-nocache.
 
 Invariants:
   1. KECCAK CACHE IS 100% OFF ON EVERY ENGINE:
      - evm2ref-nocache is built WITHOUT alloy-primitives/keccak-cache-global
      - Guillotine runs with GUILLOTINE_NO_KECCAK_CACHE=1
+     - Kingfisher runs without --keccak-memo
      - revm has no Keccak cache
      - clever-evm (interp & JIT) has NO Keccak cache
   2. ZERO-TOLERANCE PARITY: every engine must agree on gas_used & status before timing.

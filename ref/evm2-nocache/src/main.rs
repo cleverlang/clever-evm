@@ -3,6 +3,8 @@
 //!   evm2ref tx < lines           one `class gas_used output logs` line per `ACCOUNTS|TX` line
 //!   evm2ref txbench FILE ITERS   times ITERS transactions of the case in FILE; prints
 //!                                `ns_per_tx gas_used status`
+//!   evm2ref txbench-llvm FILE ITERS uses the same protocol with the LLVM runner.
+//!                                   Available with the `llvm` Cargo feature.
 //!
 //! Lines are tests/txtest.py's format: ACCOUNTS `;`-separated `addr,balance,nonce,code,storage`
 //! (storage `k:v.k:v` or `-`), TX `sender,to|-,value,gas,data` (hex; gas decimal); `P!` in
@@ -30,6 +32,56 @@ use evm2::{
 };
 use std::io::{BufRead, Write};
 use std::time::Instant;
+
+#[cfg(feature = "llvm")]
+mod llvm {
+    use super::*;
+    use alloy_primitives::map::B256Map;
+    use evm2::{InterpreterRunner, interpreter::{InstrStop, Interpreter}};
+    use evm2_jit_context::{EvmCompilerFn, can_run_compiled};
+    use evm2_jit_runtime::EvmCompiler;
+
+    #[derive(Debug)]
+    struct Runner(B256Map<EvmCompilerFn>);
+
+    impl InterpreterRunner<BaseEvmTypes> for Runner {
+        fn run<'frame, 'host>(
+            &self,
+            interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+            host: &mut Evm<'host, BaseEvmTypes>,
+        ) -> Option<InstrStop> {
+            if !can_run_compiled(interpreter) {
+                return None;
+            }
+            let func = self.0.get(&interpreter.original_bytecode_hash())?;
+            interpreter.prepare_run(host);
+            Some(unsafe { func.call_with_interpreter(interpreter) })
+        }
+    }
+
+    pub(super) fn txbench(path: &str, iters: u64) {
+        let line = std::fs::read_to_string(path).unwrap();
+        let (spec, accs, txs) = split(line.trim());
+        let mut compiler = EvmCompiler::new_llvm(false).unwrap();
+        let mut functions = B256Map::default();
+        for account in accs.split(';').filter(|s| !s.is_empty()) {
+            let bytes = hexd(account.split(',').nth(3).unwrap());
+            if bytes.is_empty() {
+                continue;
+            }
+            let hash = alloy_primitives::keccak256(&bytes);
+            if let alloy_primitives::map::Entry::Vacant(entry) = functions.entry(hash) {
+                let name = format!("contract_{hash:x}");
+                let func = unsafe { compiler.jit(&name, &bytes, spec) }.unwrap();
+                entry.insert(func);
+                compiler.clear_ir().unwrap();
+            }
+        }
+        let mut evm = new_evm(spec, db_of(accs));
+        evm.set_interpreter_runner(Runner(functions));
+        time_transactions(&mut evm, &tx_of(txs), iters);
+    }
+}
 
 const COINBASE: Address = Address::new([0x30; 20]);
 
@@ -172,15 +224,19 @@ fn txbench(path: &str, iters: u64) {
     let (spec, accs, txs) = split(line.trim());
     let tx = tx_of(txs);
     let mut evm = new_evm(spec, db_of(accs));
+    time_transactions(&mut evm, &tx, iters);
+}
+
+fn time_transactions(evm: &mut E, tx: &RecoveredTxEnvelope, iters: u64) {
     let (mut used, mut status) = (0u64, "");
     for _ in 0..(iters / 10).max(1) {
-        let r = evm.transact(&tx).unwrap().discard();
+        let r = evm.transact(tx).unwrap().discard();
         std::hint::black_box(&r);
     }
     let c0 = counters();
     let t0 = Instant::now();
     for _ in 0..iters {
-        let r = evm.transact(&tx).unwrap().discard();
+        let r = evm.transact(tx).unwrap().discard();
         used = r.tx_gas_used();
         status = if r.stop.is_success() { "ok" } else if r.stop.is_revert() { "revert" } else { "halt" };
         std::hint::black_box(&r);
@@ -212,6 +268,12 @@ fn main() {
             }
         }
         Some("txbench") => txbench(&args[2], args[3].parse().unwrap()),
-        _ => eprintln!("usage: evm2ref tx < lines | txbench FILE ITERS"),
+        #[cfg(feature = "llvm")]
+        Some("txbench-llvm") => llvm::txbench(&args[2], args[3].parse().unwrap()),
+        _ => {
+            eprintln!("usage: evm2ref tx < lines | txbench FILE ITERS");
+            #[cfg(feature = "llvm")]
+            eprintln!("       evm2ref txbench-llvm FILE ITERS");
+        }
     }
 }
