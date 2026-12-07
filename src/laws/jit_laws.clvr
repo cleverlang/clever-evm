@@ -1,0 +1,1616 @@
+package evm
+
+import self.core.*
+import self.jit.*
+
+// Machine-checked Lean 4 / LRAT kernel laws for the pure-CleverLang ARM64 Tier-2 JIT
+// (`src/jit_pure.clvr` + `src/jit_arm64.clvr`), verifying:
+//   1. Inline ARM64 warm dirty SSTORE fast-path EIP-2200/2929/3529 gas & refund soundness
+//   2. Inline 1-word and 2-word quadratic memory expansion gas deltas (jitGrow1Gas, jitGrow2Gas)
+//   3. Inline signed 64x64 MUL+SMULH equivalence to 256-bit EVM mul256
+//   4. LastMul unsigned (64x192, 128x128) and signed (128x128) overflow-elision soundness
+//   5. Branchless 4-instruction ARM64 128-bit 2's complement negation (jitNeg128)
+//   6. Inline 4-chunk 32-bit UDIV 128-by-32 division soundness (jitDiv128By32)
+//   7. Hacker's Delight signedMagic64 exactness over all 2^64 I64 inputs for hot constants
+//   8. Division-free Moller-Granlund recip64 exactness
+//   9. ARM64 carry-register disjointness, spill-frame bounds, and instruction encoders
+
+inline fun jw(a: U64, b: U64, c: U64, d: U64): U256 = U256(a, b, c, d)
+
+inline fun sext64(x: U64): U256 {
+  val ext: U64 = 0u64 -% (x >> 63u64)
+  U256(x, ext, ext, ext)
+}
+
+// Exact ARM64 SMULH semantics on unsigned bit patterns x, y
+inline fun smulh64(x: U64, y: U64): U64 {
+  val p = mulWide(x, y)
+  val sx: U64 = if ((x >> 63u64) != 0u64) { y } else { 0u64 }
+  val sy: U64 = if ((y >> 63u64) != 0u64) { x } else { 0u64 }
+  hi64(p) -% sx -% sy
+}
+
+// Our inline ARM64 signed 64x64 MUL + SMULH + ASR #63 fast path
+inline fun jitSext64Mul(x0: U64, y0: U64): U256 {
+  val lo = x0 *% y0
+  val hi = smulh64(x0, y0)
+  val ext = 0u64 -% (hi >> 63u64)
+  U256(lo, hi, ext, ext)
+}
+
+inline fun jitSext64MulEq(x0: U64, y0: U64): Bool {
+  val a = jitSext64Mul(x0, y0)
+  val b = mul256(sext64(x0), sext64(y0))
+  a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3
+}
+
+// Exact 4-instruction ARM64 branchless 128-bit negation/abs: EOR/EOR/SUBS/SBC
+inline fun jitNeg128(x1: U64, x0: U64, mask: U64): (U64, U64) {
+  val a0 = x0 ^ mask
+  val a1 = x1 ^ mask
+  val o0 = a0 -% mask
+  val borrow: U64 = if (a0 < mask) { 1u64 } else { 0u64 }
+  val o1 = a1 -% mask -% borrow
+  (o1, o0)
+}
+
+inline fun jitNeg128Ok(x1: U64, x0: U64): Bool {
+  val (p1, p0) = jitNeg128(x1, x0, 0u64)
+  val (n1, n0) = jitNeg128(x1, x0, 0xFFFF_FFFF_FFFF_FFFFu64)
+  val (dn1, dn0) = jitNeg128(n1, n0, 0xFFFF_FFFF_FFFF_FFFFu64)
+  val (sum0, c0) = addCarry(x0, n0, false)
+  val (sum1, _) = addCarry(x1, n1, c0)
+  p1 == x1 && p0 == x0 && dn1 == x1 && dn0 == x0 && sum0 == 0u64 && sum1 == 0u64
+}
+
+// Inline SSTORE fast-path check: cold=false, c0!=0, n0!=0, c0!=o0, n0!=o0 => cost=100, refund=0
+inline fun jitInlineSstoreOk(
+  o0: U64, o1: U64, o2: U64, o3: U64,
+  c0: U64, c1: U64, c2: U64, c3: U64,
+  n0: U64, n1: U64, n2: U64, n3: U64
+): Bool {
+  if (c0 == 0u64 || n0 == 0u64 || c0 == o0 || n0 == o0) { return true }
+  val orig = jw(o0, o1, o2, o3)
+  val cur = jw(c0, c1, c2, c3)
+  val nv = jw(n0, n1, n2, n3)
+  val cEqN = eq256(cur, nv)
+  val oEqC = eq256(orig, cur)
+  val oZero = isZero(orig)
+  val cZero = isZero(cur)
+  val nZero = isZero(nv)
+  val oEqN = eq256(orig, nv)
+  sstoreGasCost(false, cEqN, oEqC, oZero, cZero, nZero, oEqN) == 100u64 &&
+    sstoreGasRefund(false, cEqN, oEqC, oZero, cZero, nZero, oEqN) == 0i64
+}
+
+inline fun jitInlineSstoreNoopOk(
+  o0: U64, o1: U64, o2: U64, o3: U64,
+  c0: U64, c1: U64, c2: U64, c3: U64
+): Bool {
+  val orig = jw(o0, o1, o2, o3)
+  val cur = jw(c0, c1, c2, c3)
+  val oEqC = eq256(orig, cur)
+  val oZero = isZero(orig)
+  val cZero = isZero(cur)
+  sstoreGasCost(false, true, oEqC, oZero, cZero, cZero, oEqC) == 100u64 &&
+    sstoreGasRefund(false, true, oEqC, oZero, cZero, cZero, oEqC) == 0i64
+}
+
+// LastMul unsigned 64x192 & 128x128 no-overflow checks (upper 256 bits of 512-bit product == 0)
+inline fun jitLastMul64x192NoCarry(a0: U64, b0: U64, b1: U64, b2: U64): Bool {
+  val p0 = mulWide(a0, b0)
+  val p1 = mulWide(a0, b1)
+  val p2 = mulWide(a0, b2)
+  val s1 = hi64(p0).toU128() +% lo64(p1).toU128()
+  val s2 = hi64(s1).toU128() +% hi64(p1).toU128() +% lo64(p2).toU128()
+  val s3 = hi64(s2).toU128() +% hi64(p2).toU128()
+  hi64(s3) == 0u64
+}
+
+inline fun jitLastMul128x128NoCarry(a0: U64, a1: U64, b0: U64, b1: U64): Bool {
+  val p00 = mulWide(a0, b0)
+  val p01 = mulWide(a0, b1)
+  val p10 = mulWide(a1, b0)
+  val p11 = mulWide(a1, b1)
+  val s1 = hi64(p00).toU128() +% lo64(p01).toU128() +% lo64(p10).toU128()
+  val s2 = hi64(s1).toU128() +% hi64(p01).toU128() +% hi64(p10).toU128() +% lo64(p11).toU128()
+  val s3 = hi64(s2).toU128() +% hi64(p11).toU128()
+  hi64(s3) == 0u64
+}
+
+// Signed 128x128 magnitude fits in signed 256-bit (<= 2^254 < 2^255)
+inline fun jitLastMulSigned128Fits(a0: U64, a1: U64, b0: U64, b1: U64): Bool {
+  val sa: U64 = 0u64 -% (a1 >> 63u64)
+  val sb: U64 = 0u64 -% (b1 >> 63u64)
+  val (ua1, ua0) = jitNeg128(a1, a0, sa)
+  val (ub1, ub0) = jitNeg128(b1, b0, sb)
+  val p = mul256(U256(ua0, ua1, 0u64, 0u64), U256(ub0, ub1, 0u64, 0u64))
+  (p.w3 >> 63u64) == 0u64
+}
+
+// Exact 4-step 32-bit chunk UDIV sequence emitted by emitDiv128By32Dyn
+inline fun jitDiv128By32(x1: U64, x0: U64, d: U64): (U64, U64, U64) {
+  val w3 = x1 >> 32u64
+  val q3 = if (d == 0u64) { 0u64 } else { w3 / d }
+  val r3 = w3 -% q3 *% d
+  val t2 = (r3 << 32u64) | (x1 & 0xFFFF_FFFFu64)
+  val q2 = if (d == 0u64) { 0u64 } else { t2 / d }
+  val r2 = t2 -% q2 *% d
+  val t1 = (r2 << 32u64) | (x0 >> 32u64)
+  val q1 = if (d == 0u64) { 0u64 } else { t1 / d }
+  val r1 = t1 -% q1 *% d
+  val t0 = (r1 << 32u64) | (x0 & 0xFFFF_FFFFu64)
+  val q0 = if (d == 0u64) { 0u64 } else { t0 / d }
+  val r0 = t0 -% q0 *% d
+  (((q3 << 32u64) | q2), ((q1 << 32u64) | q0), r0)
+}
+
+inline fun jitDiv128By32ZeroOk(x1: U64, x0: U64): Bool {
+  val (q1, q0, _) = jitDiv128By32(x1, x0, 0u64)
+  q1 == 0u64 && q0 == 0u64
+}
+
+inline fun jitDiv128By32Sound(x1: U64, x0: U64, d: U64): Bool {
+  if (d == 0u64 || d >= 0x1_0000_0000u64) { return true }
+  val (q1, q0, r) = jitDiv128By32(x1, x0, d)
+  val p0 = mulWide(q0, d)
+  val p1 = mulWide(q1, d)
+  val s0 = lo64(p0).toU128() +% r.toU128()
+  val s1 = hi64(p0).toU128() +% hi64(s0).toU128() +% lo64(p1).toU128()
+  r < d && lo64(s0) == x0 && lo64(s1) == x1 && hi64(p1) == 0u64 && hi64(s1) == 0u64
+}
+
+// Exact ARM64 sequence emitted by emitSdivConst64 for magic M, shift sh (d >= 3, non-pow2)
+inline fun jitApplySignedMagic(x: U64, magic: U64, sh: U64): U64 {
+  var q = smulh64(x, magic)
+  if ((magic >> 63u64) != 0u64) {
+    q = q +% x
+  }
+  val qSign: U64 = 0u64 -% (q >> 63u64)
+  val shifted: U64 = if (sh == 0u64) { q } else { (q >> (sh & 63u64)) | (qSign << ((64u64 -% sh) & 63u64)) }
+  shifted +% (x >> 63u64)
+}
+
+inline fun refSdiv64Pos(x: U64, d: U64): U64 {
+  if (d == 0u64) { return 0u64 }
+  val neg = (x >> 63u64) != 0u64
+  val ax = if (neg) { 0u64 -% x } else { x }
+  val q = ax / d
+  if (neg) { 0u64 -% q } else { q }
+}
+
+// Check signedMagic64 constants computed by the shipped jitSignedMagic64
+fun signedMagicTableCheck(): Bool {
+  val (m3, s3) = jitSignedMagic64(3u64)
+  val (m10, s10) = jitSignedMagic64(10u64)
+  val (m100, s100) = jitSignedMagic64(100u64)
+  val (m1000, s1000) = jitSignedMagic64(1000u64)
+  val (m1e6, s1e6) = jitSignedMagic64(1000000u64)
+  val (m1e9, s1e9) = jitSignedMagic64(1000000000u64)
+  m3 == 0x5555_5555_5555_5556u64 && s3 == 0u64 &&
+  m10 == 0x6666_6666_6666_6667u64 && s10 == 2u64 &&
+  m100 == 0xa3d7_0a3d_70a3_d70bu64 && s100 == 6u64 &&
+  m1000 == 0x20c4_9ba5_e353_f7cfu64 && s1000 == 7u64 &&
+  m1e6 == 0x431b_de82_d7b6_34dbu64 && s1e6 == 18u64 &&
+  m1e9 == 0x112e_0be8_26d6_94b3u64 && s1e9 == 26u64
+}
+
+// Check jitApplySignedMagic(x, M, sh) == refSdiv64Pos(x, d) on boundary & extreme 64-bit signed inputs
+fun signedMagicEdgeCheck(d: U64): Bool {
+  val (m, sh) = jitSignedMagic64(d)
+  var pts: Array<U64, 16> = [
+    0u64, 1u64, 2u64, d -% 1u64, d, d +% 1u64,
+    0x7FFF_FFFF_FFFF_FFFFu64, 0x8000_0000_0000_0000u64, 0x8000_0000_0000_0001u64,
+    0xFFFF_FFFF_FFFF_FFFFu64, 0u64 -% d, 0u64 -% d -% 1u64, 0u64 -% d +% 1u64,
+    0x1234_5678_9abc_def0u64, 0xedcb_a987_6543_2110u64, d *% 1234567u64
+  ]
+  for (i in 0u64 until 16u64) {
+    val x = pts[i]
+    if (jitApplySignedMagic(x, m, sh) != refSdiv64Pos(x, d)) { return false }
+  }
+  true
+}
+
+fun allSignedMagicEdgesOk(): Bool {
+  signedMagicEdgeCheck(3u64) && signedMagicEdgeCheck(5u64) && signedMagicEdgeCheck(7u64) &&
+  signedMagicEdgeCheck(10u64) && signedMagicEdgeCheck(100u64) && signedMagicEdgeCheck(1000u64) &&
+  signedMagicEdgeCheck(1000000u64) && signedMagicEdgeCheck(1000000000u64) &&
+  signedMagicEdgeCheck(1000000000000000000u64)
+}
+
+// Check that jitRecip64(dn) satisfies dn * (2^64 + v) < 2^128 <= dn * (2^64 + v + 1)
+fun checkRecip64(d: U64): Bool {
+  if (d == 0u64) { return true }
+  val dn = d << (clz(d) & 63u64)
+  val v = jitRecip64(dn)
+  val prod = mulWide(dn, v)
+  val hi = dn +% hi64(prod)
+  val noOverflow = hi >= dn
+  val (lo2, c0) = addCarry(lo64(prod), dn, false)
+  val carryOut = if (c0) { hi == 0xFFFF_FFFF_FFFF_FFFFu64 } else { false }
+  val _ = lo2
+  noOverflow && carryOut
+}
+
+fun allHotRecipsExact(): Bool {
+  checkRecip64(3u64) && checkRecip64(10u64) && checkRecip64(100u64) &&
+  checkRecip64(1000u64) && checkRecip64(1000000u64) && checkRecip64(1000000000u64) &&
+  checkRecip64(1000000000000000000u64) && checkRecip64(0x8000_0000_0000_0000u64) &&
+  checkRecip64(0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+fun carryRegsDisjoint(): Bool {
+  var mask = 0u64
+  for (pos in 0u64 until 3u64) {
+    for (limb in 0u64 until 4u64) {
+      val r = jitCarryReg(pos, limb)
+      if (r >= 31u64) { return false }
+      if (r == 1u64 || (r >= 16u64 && r <= 27u64) || r >= 29u64) { return false }
+      val bit = 1u64 << (r & 63u64)
+      if ((mask & bit) != 0u64) { return false }
+      mask = mask | bit
+    }
+  }
+  mask == 0x3FFCu64
+}
+
+fun spillFrameLayoutOk(): Bool {
+  if (JIT_LINK_SAVE + 8u64 > JIT_CALL_LINK_SAVE || JIT_CALL_LINK_SAVE + 8u64 > JIT_CALL_SAVE) { return false }
+  if (JIT_CALL_SAVE + 128u64 > JIT_CALL_ARGS) { return false }
+  if (JIT_CALL_ARGS + 192u64 > JIT_CALL_RESULT) { return false }
+  if (JIT_CALL_RESULT + 32u64 > JIT_SPILLS) { return false }
+  for (id in 0u64 until 114u64) {
+    val off = (jitSpillOffset(id)).truncU64()
+    if (off < JIT_SPILLS || (off & 31u64) != 0u64 || off + 32u64 > JIT_FRAME_BYTES) {
+      return false
+    }
+  }
+  true
+}
+
+// ==== 1. Inline ARM64 Warm Dirty SSTORE Fast-Path Soundness (ALL 2^768 states!) ====
+
+private fun jitReverseWordBytes(a: U64): U64 {
+  val b = ((a & 0x00ff00ff00ff00ffu64) << 8u64) | ((a >> 8u64) & 0x00ff00ff00ff00ffu64)
+  val c = ((b & 0x0000ffff0000ffffu64) << 16u64) | ((b >> 16u64) & 0x0000ffff0000ffffu64)
+  (c << 32u64) | (c >> 32u64)
+}
+
+law jit_inline_sstore_exact(
+  o0: U64, o1: U64, o2: U64, o3: U64,
+  c0: U64, c1: U64, c2: U64, c3: U64,
+  n0: U64, n1: U64, n2: U64, n3: U64
+):
+  jitInlineSstoreOk(o0, o1, o2, o3, c0, c1, c2, c3, n0, n1, n2, n3)
+  proof by simp
+
+law jit_inline_sstore_noop_exact(
+  o0: U64, o1: U64, o2: U64, o3: U64,
+  c0: U64, c1: U64, c2: U64, c3: U64
+):
+  jitInlineSstoreNoopOk(o0, o1, o2, o3, c0, c1, c2, c3)
+  proof by simp
+
+// ==== 2. Inline 1-Word and 2-Word Quadratic Memory Growth Gas Deltas (ALL w < 2^27!) ====
+
+law jit_grow1_gas_exact(w: U64):
+  if (w >= 0x0800_0000u64) { true } else {
+    jitGrow1Gas(w) == memGas(w +% 1u64) -% memGas(w)
+  }
+  proof by lean:
+    intro w
+    unfold «evm::jitGrow1Gas» «evm::memGas»
+    by_cases hw : (134217728 : UInt64) ≤ w
+    · simp [hw]
+    · simp only [hw, decide_false, Bool.false_eq_true, ↓reduceIte, beq_iff_eq]
+      have hwn : w.toNat < 134217728 := by
+        have hlt : ¬ (134217728 : UInt64).toNat ≤ w.toNat := fun h => hw (UInt64.le_iff_toNat_le.mpr h)
+        simp only [UInt64.reduceToNat] at hlt
+        omega
+      rw [← UInt64.toNat_inj]
+      have hww : w.toNat * w.toNat < 2 ^ 64 := by
+        have := Nat.mul_lt_mul'' hwn hwn
+        omega
+      have hww1 : (w.toNat + 1) * (w.toNat + 1) < 2 ^ 64 := by
+        have h1 : w.toNat + 1 < 134217729 := by omega
+        have := Nat.mul_lt_mul'' h1 h1
+        omega
+      have h512 : w.toNat * w.toNat % 512 + w.toNat * 2 + 1 < 2 ^ 64 := by omega
+      simp only [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_mul, UInt64.toNat_and,
+                 UInt64.toNat_shiftLeft, UInt64.toNat_shiftRight, UInt64.reduceToNat,
+                 Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
+      have hand : w.toNat * w.toNat % 2 ^ 64 &&& 511 = w.toNat * w.toNat % 512 := by
+        rw [Nat.mod_eq_of_lt hww, Nat.and_two_pow_sub_one_eq_mod _ 9]
+      rw [hand, Nat.mod_eq_of_lt hww]
+      have h1m : (w.toNat + 1) % 2 ^ 64 = w.toNat + 1 := Nat.mod_eq_of_lt (by omega)
+      rw [h1m, Nat.mod_eq_of_lt hww1]
+      have h2w : (w.toNat * 2 ^ 1) % 2 ^ 64 = w.toNat * 2 := Nat.mod_eq_of_lt (by omega)
+      rw [h2w]
+      have hsum1 : (w.toNat * w.toNat % 512 + w.toNat * 2) % 2 ^ 64 = w.toNat * w.toNat % 512 + w.toNat * 2 := Nat.mod_eq_of_lt (by omega)
+      rw [hsum1, Nat.mod_eq_of_lt h512]
+      have hm1 : (w.toNat + 1) * 3 < 2 ^ 64 := by omega
+      have hm0 : w.toNat * 3 < 2 ^ 64 := by omega
+      rw [Nat.mod_eq_of_lt hm1, Nat.mod_eq_of_lt hm0]
+      have hg1 : (w.toNat + 1) * 3 + (w.toNat + 1) * (w.toNat + 1) / 512 < 2 ^ 64 := by omega
+      have hg0 : w.toNat * 3 + w.toNat * w.toNat / 512 < 2 ^ 64 := by omega
+      have hlhs : (w.toNat * w.toNat % 512 + w.toNat * 2 + 1) / 512 + 3 < 2 ^ 64 := by omega
+      rw [Nat.mod_eq_of_lt hg1, Nat.mod_eq_of_lt hg0, Nat.mod_eq_of_lt hlhs]
+      have hsq : (w.toNat + 1) * (w.toNat + 1) = w.toNat * w.toNat + 2 * w.toNat + 1 := by
+        rw [Nat.add_mul, Nat.mul_add, Nat.mul_one, Nat.one_mul]; omega
+      have hdiv : (w.toNat * w.toNat + 2 * w.toNat + 1) / 512 = w.toNat * w.toNat / 512 + (w.toNat * w.toNat % 512 + w.toNat * 2 + 1) / 512 := by omega
+      rw [hsq, hdiv]
+      omega
+
+law jit_grow2_gas_exact(w: U64):
+  if (w >= 0x0800_0000u64) { true } else {
+    jitGrow2Gas(w) == memGas(w +% 2u64) -% memGas(w)
+  }
+  proof by lean:
+    intro w
+    unfold «evm::jitGrow2Gas» «evm::memGas»
+    by_cases hw : (134217728 : UInt64) ≤ w
+    · simp [hw]
+    · simp only [hw, decide_false, Bool.false_eq_true, ↓reduceIte, beq_iff_eq]
+      have hwn : w.toNat < 134217728 := by
+        have hlt : ¬ (134217728 : UInt64).toNat ≤ w.toNat := fun h => hw (UInt64.le_iff_toNat_le.mpr h)
+        simp only [UInt64.reduceToNat] at hlt
+        omega
+      rw [← UInt64.toNat_inj]
+      have hww : w.toNat * w.toNat < 2 ^ 64 := by
+        have := Nat.mul_lt_mul'' hwn hwn
+        omega
+      have hww2 : (w.toNat + 2) * (w.toNat + 2) < 2 ^ 64 := by
+        have h2 : w.toNat + 2 < 134217730 := by omega
+        have := Nat.mul_lt_mul'' h2 h2
+        omega
+      have h512 : w.toNat * w.toNat % 512 + w.toNat * 4 + 4 < 2 ^ 64 := by omega
+      simp only [UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_mul, UInt64.toNat_and,
+                 UInt64.toNat_shiftLeft, UInt64.toNat_shiftRight, UInt64.reduceToNat,
+                 Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
+      have hand : w.toNat * w.toNat % 2 ^ 64 &&& 511 = w.toNat * w.toNat % 512 := by
+        rw [Nat.mod_eq_of_lt hww, Nat.and_two_pow_sub_one_eq_mod _ 9]
+      rw [hand, Nat.mod_eq_of_lt hww]
+      have h2m : (w.toNat + 2) % 2 ^ 64 = w.toNat + 2 := Nat.mod_eq_of_lt (by omega)
+      rw [h2m, Nat.mod_eq_of_lt hww2]
+      have h4w : (w.toNat * 2 ^ 2) % 2 ^ 64 = w.toNat * 4 := Nat.mod_eq_of_lt (by omega)
+      rw [h4w]
+      have hsum1 : (w.toNat * w.toNat % 512 + w.toNat * 4) % 2 ^ 64 = w.toNat * w.toNat % 512 + w.toNat * 4 := Nat.mod_eq_of_lt (by omega)
+      rw [hsum1, Nat.mod_eq_of_lt h512]
+      have hm2 : (w.toNat + 2) * 3 < 2 ^ 64 := by omega
+      have hm0 : w.toNat * 3 < 2 ^ 64 := by omega
+      rw [Nat.mod_eq_of_lt hm2, Nat.mod_eq_of_lt hm0]
+      have hg2 : (w.toNat + 2) * 3 + (w.toNat + 2) * (w.toNat + 2) / 512 < 2 ^ 64 := by omega
+      have hg0 : w.toNat * 3 + w.toNat * w.toNat / 512 < 2 ^ 64 := by omega
+      have hlhs : (w.toNat * w.toNat % 512 + w.toNat * 4 + 4) / 512 + 6 < 2 ^ 64 := by omega
+      rw [Nat.mod_eq_of_lt hg2, Nat.mod_eq_of_lt hg0, Nat.mod_eq_of_lt hlhs]
+      have hsq : (w.toNat + 2) * (w.toNat + 2) = w.toNat * w.toNat + 4 * w.toNat + 4 := by
+        rw [Nat.add_mul, Nat.mul_add]; omega
+      have hdiv : (w.toNat * w.toNat + 4 * w.toNat + 4) / 512 = w.toNat * w.toNat / 512 + (w.toNat * w.toNat % 512 + w.toNat * 4 + 4) / 512 := by omega
+      rw [hsq, hdiv]
+      omega
+
+// ==== 3. Inline Signed 64x64 MUL + SMULH == EVM 256-bit mul256 (ALL 4 sign quadrants = 2^128 pairs!) ====
+
+law jit_sext64_mul_pp(x0: U64, y0: U64):
+  if ((x0 >> 63u64) != 0u64 || (y0 >> 63u64) != 0u64) { true } else { jitSext64MulEq(x0, y0) }
+  proof by lean:
+    intro x0 y0
+    unfold jitSext64MulEq jitSext64Mul smulh64 sext64 «evm::mul256» «evm::lo64» «evm::hi64» U64.mulWide
+    have hif : ∀ (p q : Bool), (if p = true then q else false) = true ↔ p = true ∧ q = true := by
+      intro p q; cases p <;> simp
+    have hx : x0.toNat < 2 ^ 64 := x0.toBitVec.isLt
+    have hy : y0.toNat < 2 ^ 64 := y0.toBitVec.isLt
+    have hbx : (x0 >>> 63 = 0) ↔ x0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    have hby : (y0 >>> 63 = 0) ↔ y0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    by_cases sx : x0 >>> 63 = 0
+    · by_cases sy : y0 >>> 63 = 0
+      · have hsx : x0.toNat < 2 ^ 63 := hbx.mp sx
+        have hsy : y0.toNat < 2 ^ 63 := hby.mp sy
+        have hhi_lt : x0.toNat * y0.toNat < 2 ^ 126 := by have := Nat.mul_lt_mul'' hsx hsy; omega
+        simp [hif, sx, sy, ← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_mul,
+              UInt64.toNat_shiftRight, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_setWidth,
+              BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, UInt64.size]
+        repeat (first | constructor | omega)
+      · simp [sx, sy]
+    · simp [sx]
+
+law jit_sext64_mul_pn(x0: U64, y0: U64):
+  if ((x0 >> 63u64) != 0u64 || (y0 >> 63u64) == 0u64) { true } else { jitSext64MulEq(x0, y0) }
+  proof by lean:
+    intro x0 y0
+    unfold jitSext64MulEq jitSext64Mul smulh64 sext64 «evm::mul256»
+    have hhi_nat : ∀ v : BitVec 128, («evm::hi64» v).toNat = v.toNat / 2 ^ 64 := by
+      intro v; unfold «evm::hi64»
+      have hv : v.toNat < 2 ^ 128 := v.isLt
+      simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      omega
+    have hlo_nat : ∀ v : BitVec 128, («evm::lo64» v).toNat = v.toNat % 2 ^ 64 := by
+      intro v; unfold «evm::lo64»
+      simp [BitVec.toNat_setWidth]
+    have hlo_xy : «evm::lo64» (U64.mulWide x0 y0) = x0 * y0 := by
+      unfold «evm::lo64» U64.mulWide
+      apply UInt64.toNat_inj.mp
+      simp [BitVec.toNat_mul, BitVec.toNat_setWidth, UInt64.toNat_mul]
+    have hmul_ff_r : ∀ a : UInt64, a * 18446744073709551615 = 0 - a := by
+      intro a; apply UInt64.toNat_inj.mp
+      have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
+      simp only [UInt64.toNat_mul, UInt64.toNat_sub, UInt64.reduceToNat]
+      rw [show (18446744073709551615 : Nat) = 2 ^ 64 - 1 by omega, Nat.mul_sub, Nat.mul_one]
+      omega
+    have hmw_ff_r : ∀ a : UInt64, «evm::lo64» (U64.mulWide a 18446744073709551615) = 0 - a ∧
+        «evm::hi64» (U64.mulWide a 18446744073709551615) = if a = 0 then 0 else a - 1 := by
+      intro a
+      have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
+      have hff : (18446744073709551615 : UInt64).toNat = 2 ^ 64 - 1 := by simp [UInt64.reduceToNat]
+      have hmul : a.toNat * (2 ^ 64 - 1) = a.toNat * 2 ^ 64 - a.toNat := by rw [Nat.mul_sub, Nat.mul_one]
+      have hlt : a.toNat * 2 ^ 64 - a.toNat < 2 ^ 128 := by omega
+      have hmw_nat : (U64.mulWide a 18446744073709551615).toNat = a.toNat * 2 ^ 64 - a.toNat := by
+        unfold U64.mulWide
+        rw [BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+        rw [show a.toBitVec.toNat = a.toNat from rfl, show (18446744073709551615 : UInt64).toBitVec.toNat = (18446744073709551615 : UInt64).toNat from rfl, hff]
+        rw [Nat.mod_eq_of_lt (by omega : a.toNat < 2 ^ 128), Nat.mod_eq_of_lt (by omega : 2 ^ 64 - 1 < 2 ^ 128), hmul, Nat.mod_eq_of_lt hlt]
+      constructor
+      · apply UInt64.toNat_inj.mp
+        rw [hlo_nat, hmw_nat]
+        simp only [UInt64.toNat_sub, UInt64.reduceToNat]
+        omega
+      · apply UInt64.toNat_inj.mp
+        rw [hhi_nat, hmw_nat]
+        by_cases ha0 : a = 0
+        · subst ha0; simp [UInt64.reduceToNat]
+        · have hapos : 0 < a.toNat := by
+            have : a.toNat ≠ 0 := fun h => ha0 (UInt64.toNat_inj.mp h)
+            omega
+          simp only [ha0, ↓reduceIte]
+          rw [UInt64.toNat_sub_of_le a 1 (UInt64.le_iff_toNat_le.mpr (by simp [UInt64.reduceToNat]; omega))]
+          simp only [UInt64.reduceToNat]
+          omega
+    have hmw_0l : ∀ a : UInt64, «evm::lo64» (U64.mulWide 0 a) = 0 ∧ «evm::hi64» (U64.mulWide 0 a) = 0 := by
+      intro a; unfold «evm::lo64» «evm::hi64» U64.mulWide; simp
+    have hmul_0l : ∀ a : UInt64, (0 : UInt64) * a = 0 := by intro a; simp
+    have hx : x0.toNat < 2 ^ 64 := x0.toBitVec.isLt
+    have hy : y0.toNat < 2 ^ 64 := y0.toBitVec.isLt
+    have hbx : (x0 >>> 63 = 0) ↔ x0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    have hby : (y0 >>> 63 = 0) ↔ y0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    by_cases sx : x0 >>> 63 = 0
+    · by_cases sy : y0 >>> 63 = 0
+      · simp [sx, sy]
+      · have hsx : x0.toNat < 2 ^ 63 := hbx.mp sx
+        have hsy : 2 ^ 63 ≤ y0.toNat := by have := mt hby.mpr sy; omega
+        have hsy1 : y0 >>> 63 = 1 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; omega)
+        have h0sub0 : (0 : UInt64) - 0 = 0 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_sub, UInt64.reduceToNat])
+        have h0sub1 : (0 : UInt64) - 1 = 18446744073709551615 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_sub, UInt64.reduceToNat])
+        by_cases hx0 : x0 = 0
+        · subst hx0
+          dsimp only
+          simp only [sx, sy, hsy1, h0sub0, h0sub1, hlo_xy, (hmw_0l y0).1, (hmw_0l y0).2,
+                     (hmw_0l 18446744073709551615).1, (hmw_0l 18446744073709551615).2, hmul_0l]
+          have hs0 : (((0 : UInt64).toBitVec.setWidth 128 + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) = 0 := by simp
+          have hs0_6 : ((((((0 : UInt64).toBitVec.setWidth 128 + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) = 0 := by simp
+          have hlo0 : «evm::lo64» 0#128 = 0 := UInt64.toNat_inj.mp (by rw [hlo_nat]; simp [UInt64.reduceToNat])
+          have hhi0 : «evm::hi64» 0#128 = 0 := UInt64.toNat_inj.mp (by rw [hhi_nat]; simp [UInt64.reduceToNat])
+          have h0sw : BitVec.setWidth 128 (0 : UInt64).toBitVec = 0#128 := by simp
+          simp [hs0, hs0_6, hlo0, hhi0, h0sw]
+        · have hxpos : 0 < x0.toNat := by
+            have : x0.toNat ≠ 0 := fun h => hx0 (UInt64.toNat_inj.mp h)
+            omega
+          have hH_lt : («evm::hi64» (U64.mulWide x0 y0)).toNat < x0.toNat := by
+            rw [hhi_nat]; unfold U64.mulWide
+            have hprod : x0.toNat * y0.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' hx hy; omega
+            rw [BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+            rw [show x0.toBitVec.toNat = x0.toNat from rfl, show y0.toBitVec.toNat = y0.toNat from rfl]
+            rw [Nat.mod_eq_of_lt (by omega : x0.toNat < 2 ^ 128), Nat.mod_eq_of_lt (by omega : y0.toNat < 2 ^ 128), Nat.mod_eq_of_lt hprod]
+            have h1 : x0.toNat * y0.toNat < 2 ^ 64 * x0.toNat := by
+              rw [Nat.mul_comm (2 ^ 64)]; exact Nat.mul_lt_mul_of_pos_left hy hxpos
+            exact Nat.div_lt_of_lt_mul h1
+          dsimp only
+          simp only [sx, sy, hsy1, h0sub0, h0sub1, hlo_xy, (hmw_ff_r x0).1, (hmw_ff_r x0).2,
+                     (hmw_0l y0).1, (hmw_0l y0).2, (hmw_0l 18446744073709551615).1, (hmw_0l 18446744073709551615).2,
+                     hx0, ↓reduceIte, hmul_ff_r, hmul_0l]
+          generalize hHeq : «evm::hi64» (U64.mulWide x0 y0) = H
+          rw [hHeq] at hH_lt
+          have hHlt : H.toNat < 2 ^ 64 := H.toBitVec.isLt
+          have hsm_nat : (H - 0 - x0).toNat = 2 ^ 64 + H.toNat - x0.toNat := by
+            simp only [UInt64.toNat_sub, UInt64.reduceToNat]; omega
+          have hsm_sh : (H - 0 - x0) >>> 63 = 1 := by
+            apply UInt64.toNat_inj.mp
+            simp only [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow, UInt64.reduceToNat, hsm_nat]
+            rw [show (63 : Nat) % 64 = 63 from rfl]; omega
+          have hs1_nat : ((H.toBitVec.setWidth 128 + (0 - x0).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128).toNat =
+              2 ^ 64 + H.toNat - x0.toNat := by
+            simp only [BitVec.toNat_add, BitVec.toNat_setWidth, show ∀ u : UInt64, u.toBitVec.toNat = u.toNat from fun _ => rfl,
+                       UInt64.toNat_sub, UInt64.reduceToNat]
+            omega
+          have hs1_lo : «evm::lo64» ((H.toBitVec.setWidth 128 + (0 - x0).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) = H - 0 - x0 := by
+            apply UInt64.toNat_inj.mp; rw [hlo_nat, hs1_nat, hsm_nat]; omega
+          have hs1_hi : «evm::hi64» ((H.toBitVec.setWidth 128 + (0 - x0).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) = 0 := by
+            apply UInt64.toNat_inj.mp; rw [hhi_nat, hs1_nat]; simp only [UInt64.reduceToNat]; omega
+          have h0ne0 : ((0 : UInt64) != 0) = false := rfl
+          have h1ne0 : ((1 : UInt64) != 0) = true := rfl
+          have h1eq0 : ((1 : UInt64) == 0) = false := rfl
+          simp only [h0ne0, h1ne0, h1eq0, ↓reduceIte, Bool.false_eq_true, hsm_sh, hs1_lo, hs1_hi, h0sub1]
+          have hs2_nat : ((((((0 : UInt64).toBitVec.setWidth 128 + (x0 - 1).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 - x0).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128).toNat = 2 ^ 64 - 1 := by
+            simp only [BitVec.toNat_add, BitVec.toNat_setWidth, show ∀ u : UInt64, u.toBitVec.toNat = u.toNat from fun _ => rfl,
+                       UInt64.toNat_sub, UInt64.reduceToNat]
+            omega
+          have hs2_lo : «evm::lo64» ((((((0 : UInt64).toBitVec.setWidth 128 + (x0 - 1).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 - x0).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) = 18446744073709551615 := by
+            apply UInt64.toNat_inj.mp; rw [hlo_nat, hs2_nat]; simp only [UInt64.reduceToNat]
+          have hs2_hi : «evm::hi64» ((((((0 : UInt64).toBitVec.setWidth 128 + (x0 - 1).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 - x0).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) + (0 : UInt64).toBitVec.setWidth 128) = 0 := by
+            apply UInt64.toNat_inj.mp; rw [hhi_nat, hs2_nat]; simp only [UInt64.reduceToNat]
+          rw [hs2_lo, hs2_hi]
+          have hw3 : (((((((0 : UInt64) + (x0 - 1)) + 0) + 0) + (0 - x0)) + 0) + 0) + 0 = 18446744073709551615 := by
+            have hx1 : (x0 - 1).toNat = x0.toNat - 1 := by rw [UInt64.toNat_sub_of_le x0 1 (UInt64.le_iff_toNat_le.mpr (by simp [UInt64.reduceToNat]; omega))]; simp [UInt64.reduceToNat]
+            have hnx : (0 - x0).toNat = 2 ^ 64 - x0.toNat := by simp only [UInt64.toNat_sub, UInt64.reduceToNat]; omega
+            have hmod : ∀ a b : Nat, (a % 2 ^ 64 + b) % 2 ^ 64 = (a + b) % 2 ^ 64 := by intro a b; rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+            apply UInt64.toNat_inj.mp
+            simp only [UInt64.toNat_add, hx1, hnx, UInt64.reduceToNat, hmod]
+            omega
+          rw [hw3]
+          simp
+    · simp [sx]
+
+law jit_sext64_mul_np(x0: U64, y0: U64):
+  if ((x0 >> 63u64) == 0u64 || (y0 >> 63u64) != 0u64) { true } else { jitSext64MulEq(x0, y0) }
+  proof by lean:
+    intro x0 y0
+    unfold jitSext64MulEq jitSext64Mul smulh64 sext64 «evm::mul256» «evm::lo64» «evm::hi64» U64.mulWide
+    have hif : ∀ (p q : Bool), (if p = true then q else false) = true ↔ p = true ∧ q = true := by
+      intro p q; cases p <;> simp
+    have hx : x0.toNat < 2 ^ 64 := x0.toBitVec.isLt
+    have hy : y0.toNat < 2 ^ 64 := y0.toBitVec.isLt
+    have hprod : x0.toNat * y0.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' hx hy; omega
+    have hbx : (x0 >>> 63 = 0) ↔ x0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    have hby : (y0 >>> 63 = 0) ↔ y0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    by_cases sx : x0 >>> 63 = 0
+    · simp [sx]
+    · by_cases sy : y0 >>> 63 = 0
+      · have hsx : 2 ^ 63 ≤ x0.toNat := by have := mt hbx.mpr sx; omega
+        have hsy : y0.toNat < 2 ^ 63 := hby.mp sy
+        have hsx1 : x0 >>> 63 = 1 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; omega)
+        have hyprod : 18446744073709551615 * y0.toNat = y0.toNat * 2 ^ 64 - y0.toNat := by
+          rw [Nat.mul_comm, show (18446744073709551615 : Nat) = 2 ^ 64 - 1 by omega, Nat.mul_sub, Nat.mul_one]
+        have hysub : y0.toNat * 2 ^ 64 - y0.toNat < 2 ^ 128 := by omega
+        simp [hif, sx, hsx1, sy, ← UInt64.toNat_inj, UInt64.toNat_add, UInt64.toNat_sub, UInt64.toNat_mul,
+              UInt64.toNat_shiftRight, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_setWidth,
+              BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, UInt64.size, hyprod]
+        rw [Nat.mod_eq_of_lt hprod, Nat.mod_eq_of_lt hysub]
+        by_cases hy0 : y0.toNat = 0
+        · simp [hy0]
+        · have hdivy : (y0.toNat * 2 ^ 64 - y0.toNat) / 2 ^ 64 = y0.toNat - 1 := by omega
+          have hmody : (y0.toNat * 2 ^ 64 - y0.toNat) % 2 ^ 64 = 2 ^ 64 - y0.toNat := by omega
+          have h63x : 2 ^ 64 - x0.toNat ≤ 2 ^ 63 := by omega
+          have h63y : y0.toNat ≤ 2 ^ 63 := by omega
+          have hneg_lo := Nat.mul_le_mul h63x h63y
+          have hrel : x0.toNat * y0.toNat + (2 ^ 64 - x0.toNat) * y0.toNat = 2 ^ 64 * y0.toNat := by
+            rw [← Nat.add_mul, Nat.add_sub_cancel' (by omega)]
+          have hhi : x0.toNat * y0.toNat / 2 ^ 64 < y0.toNat :=
+            Nat.div_lt_of_lt_mul (Nat.mul_lt_mul_of_pos_right hx (by omega))
+          simp only [show (18446744073709551616 : Nat) = 2 ^ 64 by omega, hdivy, hmody]
+          refine ⟨⟨by omega, by omega⟩, ?_⟩
+          rw [Nat.add_mod _ (y0.toNat * 2 ^ 64 - y0.toNat), hmody]
+          omega
+      · simp [sx, sy]
+
+law jit_sext64_mul_nn(x0: U64, y0: U64):
+  if ((x0 >> 63u64) == 0u64 || (y0 >> 63u64) == 0u64) { true } else { jitSext64MulEq(x0, y0) }
+  proof by lean:
+    intro x0 y0
+    unfold jitSext64MulEq jitSext64Mul smulh64 sext64 «evm::mul256»
+    have hhi_nat : ∀ v : BitVec 128, («evm::hi64» v).toNat = v.toNat / 2 ^ 64 := by
+      intro v; unfold «evm::hi64»
+      have hv : v.toNat < 2 ^ 128 := v.isLt
+      simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      omega
+    have hlo_nat : ∀ v : BitVec 128, («evm::lo64» v).toNat = v.toNat % 2 ^ 64 := by
+      intro v; unfold «evm::lo64»
+      simp [BitVec.toNat_setWidth]
+    have hlo_xy : «evm::lo64» (U64.mulWide x0 y0) = x0 * y0 := by
+      unfold «evm::lo64» U64.mulWide
+      apply UInt64.toNat_inj.mp
+      simp [BitVec.toNat_mul, BitVec.toNat_setWidth, UInt64.toNat_mul]
+    have hmul_ff_r : ∀ a : UInt64, a * 18446744073709551615 = 0 - a := by
+      intro a; apply UInt64.toNat_inj.mp
+      have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
+      simp only [UInt64.toNat_mul, UInt64.toNat_sub, UInt64.reduceToNat]
+      rw [show (18446744073709551615 : Nat) = 2 ^ 64 - 1 by omega, Nat.mul_sub, Nat.mul_one]
+      omega
+    have hmul_ff_l : ∀ a : UInt64, 18446744073709551615 * a = 0 - a := by
+      intro a; rw [UInt64.mul_comm]; exact hmul_ff_r a
+    have hmw_ff_r : ∀ a : UInt64, «evm::lo64» (U64.mulWide a 18446744073709551615) = 0 - a ∧
+        «evm::hi64» (U64.mulWide a 18446744073709551615) = if a = 0 then 0 else a - 1 := by
+      intro a
+      have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
+      have hff : (18446744073709551615 : UInt64).toNat = 2 ^ 64 - 1 := by simp [UInt64.reduceToNat]
+      have hmul : a.toNat * (2 ^ 64 - 1) = a.toNat * 2 ^ 64 - a.toNat := by rw [Nat.mul_sub, Nat.mul_one]
+      have hlt : a.toNat * 2 ^ 64 - a.toNat < 2 ^ 128 := by omega
+      have hmw_nat : (U64.mulWide a 18446744073709551615).toNat = a.toNat * 2 ^ 64 - a.toNat := by
+        unfold U64.mulWide
+        rw [BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+        rw [show a.toBitVec.toNat = a.toNat from rfl, show (18446744073709551615 : UInt64).toBitVec.toNat = (18446744073709551615 : UInt64).toNat from rfl, hff]
+        rw [Nat.mod_eq_of_lt (by omega : a.toNat < 2 ^ 128), Nat.mod_eq_of_lt (by omega : 2 ^ 64 - 1 < 2 ^ 128), hmul, Nat.mod_eq_of_lt hlt]
+      constructor
+      · apply UInt64.toNat_inj.mp
+        rw [hlo_nat, hmw_nat]
+        simp only [UInt64.toNat_sub, UInt64.reduceToNat]
+        omega
+      · apply UInt64.toNat_inj.mp
+        rw [hhi_nat, hmw_nat]
+        by_cases ha0 : a = 0
+        · subst ha0; simp [UInt64.reduceToNat]
+        · have hapos : 0 < a.toNat := by
+            have : a.toNat ≠ 0 := fun h => ha0 (UInt64.toNat_inj.mp h)
+            omega
+          simp only [ha0, ↓reduceIte]
+          rw [UInt64.toNat_sub_of_le a 1 (UInt64.le_iff_toNat_le.mpr (by simp [UInt64.reduceToNat]; omega))]
+          simp only [UInt64.reduceToNat]
+          omega
+    have hmw_ff_l : ∀ a : UInt64, «evm::lo64» (U64.mulWide 18446744073709551615 a) = 0 - a ∧
+        «evm::hi64» (U64.mulWide 18446744073709551615 a) = if a = 0 then 0 else a - 1 := by
+      intro a
+      have hcomm : U64.mulWide 18446744073709551615 a = U64.mulWide a 18446744073709551615 := by
+        unfold U64.mulWide; exact BitVec.mul_comm _ _
+      rw [hcomm]; exact hmw_ff_r a
+    have hx : x0.toNat < 2 ^ 64 := x0.toBitVec.isLt
+    have hy : y0.toNat < 2 ^ 64 := y0.toBitVec.isLt
+    have hbx : (x0 >>> 63 = 0) ↔ x0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    have hby : (y0 >>> 63 = 0) ↔ y0.toNat < 2 ^ 63 := by
+      rw [← UInt64.toNat_inj]; simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    by_cases sx : x0 >>> 63 = 0
+    · simp [sx]
+    · by_cases sy : y0 >>> 63 = 0
+      · simp [sx, sy]
+      · have hsx : 2 ^ 63 ≤ x0.toNat := by have := mt hbx.mpr sx; omega
+        have hsy : 2 ^ 63 ≤ y0.toNat := by have := mt hby.mpr sy; omega
+        have hsx1 : x0 >>> 63 = 1 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; omega)
+        have hsy1 : y0 >>> 63 = 1 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; omega)
+        have hx0 : x0 ≠ 0 := fun h => by subst h; simp [UInt64.reduceToNat] at hsx
+        have hy0 : y0 ≠ 0 := fun h => by subst h; simp [UInt64.reduceToNat] at hsy
+        have hff0 : (18446744073709551615 : UInt64) ≠ 0 := fun h => by
+          have := UInt64.toNat_inj.mpr h; simp [UInt64.reduceToNat] at this
+        have hH_nat : («evm::hi64» (U64.mulWide x0 y0)).toNat = x0.toNat * y0.toNat / 2 ^ 64 := by
+          rw [hhi_nat]; unfold U64.mulWide
+          have hprod : x0.toNat * y0.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' hx hy; omega
+          rw [BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+          rw [show x0.toBitVec.toNat = x0.toNat from rfl, show y0.toBitVec.toNat = y0.toNat from rfl]
+          rw [Nat.mod_eq_of_lt (by omega : x0.toNat < 2 ^ 128), Nat.mod_eq_of_lt (by omega : y0.toNat < 2 ^ 128), Nat.mod_eq_of_lt hprod]
+        have hrel : x0.toNat * y0.toNat + 2 ^ 128 = (2 ^ 64 - x0.toNat) * (2 ^ 64 - y0.toNat) + (x0.toNat + y0.toNat) * 2 ^ 64 := by
+          have h1 : (2 ^ 64 - x0.toNat) * (2 ^ 64 - y0.toNat) + x0.toNat * (2 ^ 64 - y0.toNat) = 2 ^ 64 * (2 ^ 64 - y0.toNat) := by
+            rw [← Nat.add_mul, Nat.sub_add_cancel (by omega)]
+          have h2 : 2 ^ 64 * (2 ^ 64 - y0.toNat) + 2 ^ 64 * y0.toNat = 2 ^ 128 := by
+            rw [← Nat.mul_add, Nat.sub_add_cancel (by omega)]
+          have h3 : x0.toNat * (2 ^ 64 - y0.toNat) + x0.toNat * y0.toNat = x0.toNat * 2 ^ 64 := by
+            rw [← Nat.mul_add, Nat.sub_add_cancel (by omega)]
+          have h4 : (x0.toNat + y0.toNat) * 2 ^ 64 = x0.toNat * 2 ^ 64 + 2 ^ 64 * y0.toNat := by
+            rw [Nat.add_mul, Nat.mul_comm y0.toNat (2 ^ 64)]
+          omega
+        have huv : (2 ^ 64 - x0.toNat) * (2 ^ 64 - y0.toNat) ≤ 2 ^ 126 := by
+          have := Nat.mul_le_mul (by omega : 2 ^ 64 - x0.toNat ≤ 2 ^ 63) (by omega : 2 ^ 64 - y0.toNat ≤ 2 ^ 63)
+          omega
+        have hH_bounds : x0.toNat + y0.toNat ≤ 2 ^ 64 + («evm::hi64» (U64.mulWide x0 y0)).toNat ∧
+            («evm::hi64» (U64.mulWide x0 y0)).toNat < x0.toNat + y0.toNat - 2 ^ 64 + 2 ^ 63 := by
+          rw [hH_nat]; omega
+        have h0sub1 : (0 : UInt64) - 1 = 18446744073709551615 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_sub, UInt64.reduceToNat, UInt64.size])
+        have hff_sub0 : (0 : UInt64) - 18446744073709551615 = 1 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_sub, UInt64.reduceToNat, UInt64.size])
+        have hff_sub1 : (18446744073709551615 : UInt64) - 1 = 18446744073709551614 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_sub, UInt64.reduceToNat, UInt64.size])
+        have hff_mul_ff : (18446744073709551615 : UInt64) * 18446744073709551615 = 1 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_mul, UInt64.reduceToNat, UInt64.size])
+        dsimp only
+        simp only [sx, sy, hsx1, hsy1, h0sub1]
+        simp only [hlo_xy, (hmw_ff_r x0).1, (hmw_ff_r x0).2, (hmw_ff_l y0).1, (hmw_ff_l y0).2,
+                   (hmw_ff_r 18446744073709551615).1, (hmw_ff_r 18446744073709551615).2,
+                   hx0, hy0, hff0, ↓reduceIte, hff_sub0, hff_sub1, hmul_ff_r, hmul_ff_l, hff_mul_ff]
+        generalize hHeq : «evm::hi64» (U64.mulWide x0 y0) = H
+        rw [hHeq] at hH_bounds
+        have hHlt : H.toNat < 2 ^ 64 := H.toBitVec.isLt
+        have hsm_nat : (H - x0 - y0).toNat = H.toNat + 2 ^ 64 - x0.toNat - y0.toNat := by
+          simp only [UInt64.toNat_sub]; omega
+        have hsm_sh : (H - x0 - y0) >>> 63 = 0 := by
+          apply UInt64.toNat_inj.mp
+          simp only [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow, UInt64.reduceToNat, hsm_nat]
+          rw [show (63 : Nat) % 64 = 63 from rfl]
+          omega
+        have hsub_comm : H - y0 - x0 = H - x0 - y0 := UInt64.toNat_inj.mp (by simp only [UInt64.toNat_sub]; omega)
+        have h1ne0 : ((1 : UInt64) != 0) = true := rfl
+        have h1eq0 : ((1 : UInt64) == 0) = false := rfl
+        simp only [h1ne0, h1eq0, ↓reduceIte, Bool.false_eq_true, hsub_comm]
+        have hs1_nat : ((H.toBitVec.setWidth 128 + (0 - x0).toBitVec.setWidth 128) + (0 - y0).toBitVec.setWidth 128).toNat =
+            2 ^ 64 + (H.toNat + 2 ^ 64 - x0.toNat - y0.toNat) := by
+          simp only [BitVec.toNat_add, BitVec.toNat_setWidth, show ∀ u : UInt64, u.toBitVec.toNat = u.toNat from fun _ => rfl,
+                     UInt64.toNat_sub, UInt64.reduceToNat]
+          omega
+        have hs1_lo : «evm::lo64» ((H.toBitVec.setWidth 128 + (0 - x0).toBitVec.setWidth 128) + (0 - y0).toBitVec.setWidth 128) = H - x0 - y0 := by
+          apply UInt64.toNat_inj.mp; rw [hlo_nat, hs1_nat, hsm_nat]; omega
+        have hs1_hi : «evm::hi64» ((H.toBitVec.setWidth 128 + (0 - x0).toBitVec.setWidth 128) + (0 - y0).toBitVec.setWidth 128) = 1 := by
+          apply UInt64.toNat_inj.mp; rw [hhi_nat, hs1_nat]; simp only [UInt64.reduceToNat]; omega
+        rw [hsm_sh, hs1_lo, hs1_hi]
+        have hs2_nat : ((((( (1 : UInt64).toBitVec.setWidth 128 + (x0 - 1).toBitVec.setWidth 128) + (y0 - 1).toBitVec.setWidth 128) + (0 - x0).toBitVec.setWidth 128) + (1 : UInt64).toBitVec.setWidth 128) + (0 - y0).toBitVec.setWidth 128).toNat = 2 * 2 ^ 64 := by
+          simp only [BitVec.toNat_add, BitVec.toNat_setWidth, show ∀ u : UInt64, u.toBitVec.toNat = u.toNat from fun _ => rfl,
+                     UInt64.toNat_sub, UInt64.reduceToNat]
+          omega
+        have hs2_lo : «evm::lo64» ((((( (1 : UInt64).toBitVec.setWidth 128 + (x0 - 1).toBitVec.setWidth 128) + (y0 - 1).toBitVec.setWidth 128) + (0 - x0).toBitVec.setWidth 128) + (1 : UInt64).toBitVec.setWidth 128) + (0 - y0).toBitVec.setWidth 128) = 0 := by
+          apply UInt64.toNat_inj.mp; rw [hlo_nat, hs2_nat]; simp only [UInt64.reduceToNat]
+        have hs2_hi : «evm::hi64» ((((( (1 : UInt64).toBitVec.setWidth 128 + (x0 - 1).toBitVec.setWidth 128) + (y0 - 1).toBitVec.setWidth 128) + (0 - x0).toBitVec.setWidth 128) + (1 : UInt64).toBitVec.setWidth 128) + (0 - y0).toBitVec.setWidth 128) = 2 := by
+          apply UInt64.toNat_inj.mp; rw [hhi_nat, hs2_nat]; simp only [UInt64.reduceToNat]
+        rw [hs2_lo, hs2_hi]
+        have hw3 : (((((((2 : UInt64) + (x0 - 1)) + 18446744073709551614) + (y0 - 1)) + (0 - x0)) + 1) + 1) + (0 - y0) = 0 := by
+          have hx1 : (x0 - 1).toNat = x0.toNat - 1 := by rw [UInt64.toNat_sub_of_le x0 1 (UInt64.le_iff_toNat_le.mpr (by simp [UInt64.reduceToNat]; omega))]; simp [UInt64.reduceToNat]
+          have hy1 : (y0 - 1).toNat = y0.toNat - 1 := by rw [UInt64.toNat_sub_of_le y0 1 (UInt64.le_iff_toNat_le.mpr (by simp [UInt64.reduceToNat]; omega))]; simp [UInt64.reduceToNat]
+          have hnx : (0 - x0).toNat = 2 ^ 64 - x0.toNat := by simp only [UInt64.toNat_sub, UInt64.reduceToNat]; omega
+          have hny : (0 - y0).toNat = 2 ^ 64 - y0.toNat := by simp only [UInt64.toNat_sub, UInt64.reduceToNat]; omega
+          have hmod : ∀ a b : Nat, (a % 2 ^ 64 + b) % 2 ^ 64 = (a + b) % 2 ^ 64 := by intro a b; rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+          apply UInt64.toNat_inj.mp
+          simp only [UInt64.toNat_add, hx1, hy1, hnx, hny, UInt64.reduceToNat, hmod]
+          omega
+        have h0sub0 : (0 : UInt64) - 0 = 0 := UInt64.toNat_inj.mp (by simp [UInt64.toNat_sub, UInt64.reduceToNat])
+        rw [h0sub0, hw3]
+        simp
+
+// ==== 4. LastMul Overflow-Elision Soundness (Unsigned & Signed) ====
+
+law jit_lastmul_unsigned_64x192_no_carry(a0: U64, b0: U64, b1: U64, b2: U64):
+  jitLastMul64x192NoCarry(a0, b0, b1, b2)
+  proof by lean:
+    intro a0 b0 b1 b2
+    unfold jitLastMul64x192NoCarry «evm::lo64» «evm::hi64» U64.mulWide
+    have ha : a0.toNat < 2 ^ 64 := a0.toBitVec.isLt
+    have hb0 : b0.toNat < 2 ^ 64 := b0.toBitVec.isLt
+    have hb1 : b1.toNat < 2 ^ 64 := b1.toBitVec.isLt
+    have hb2 : b2.toNat < 2 ^ 64 := b2.toBitVec.isLt
+    have hp0 : a0.toNat * b0.toNat ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+    have hp1 : a0.toNat * b1.toNat ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+    have hp2 : a0.toNat * b2.toNat ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+    simp [← UInt64.toNat_inj, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight]
+    omega
+
+law jit_lastmul_unsigned_128x128_no_carry(a0: U64, a1: U64, b0: U64, b1: U64):
+  jitLastMul128x128NoCarry(a0, a1, b0, b1)
+  proof by lean:
+    intro a0 a1 b0 b1
+    unfold jitLastMul128x128NoCarry «evm::lo64» «evm::hi64» U64.mulWide
+    have ha0 : a0.toNat < 2 ^ 64 := a0.toBitVec.isLt
+    have ha1 : a1.toNat < 2 ^ 64 := a1.toBitVec.isLt
+    have hb0 : b0.toNat < 2 ^ 64 := b0.toBitVec.isLt
+    have hb1 : b1.toNat < 2 ^ 64 := b1.toBitVec.isLt
+    have hp00 : a0.toNat * b0.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' ha0 hb0; omega
+    have hp01 : a0.toNat * b1.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' ha0 hb1; omega
+    have hp10 : a1.toNat * b0.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' ha1 hb0; omega
+    have hp11 : a1.toNat * b1.toNat < 2 ^ 128 := by have := Nat.mul_lt_mul'' ha1 hb1; omega
+    have hsum : a0.toNat * b0.toNat + (a0.toNat * b1.toNat + a1.toNat * b0.toNat) * 2 ^ 64 + a1.toNat * b1.toNat * 2 ^ 128
+        = (a0.toNat + a1.toNat * 2 ^ 64) * (b0.toNat + b1.toNat * 2 ^ 64) := by
+      rw [Nat.add_mul, Nat.mul_add, Nat.add_mul, Nat.add_mul]
+      have h1 : a1.toNat * 2 ^ 64 * b0.toNat = a1.toNat * b0.toNat * 2 ^ 64 := by rw [Nat.mul_right_comm]
+      have h2 : a0.toNat * (b1.toNat * 2 ^ 64) = a0.toNat * b1.toNat * 2 ^ 64 := by rw [Nat.mul_assoc]
+      have h3 : a1.toNat * 2 ^ 64 * (b1.toNat * 2 ^ 64) = a1.toNat * b1.toNat * 2 ^ 128 := by
+        calc a1.toNat * 2 ^ 64 * (b1.toNat * 2 ^ 64)
+          _ = a1.toNat * (2 ^ 64 * (b1.toNat * 2 ^ 64)) := Nat.mul_assoc _ _ _
+          _ = a1.toNat * (b1.toNat * (2 ^ 64 * 2 ^ 64)) := by rw [Nat.mul_left_comm (2 ^ 64)]
+          _ = a1.toNat * b1.toNat * (2 ^ 64 * 2 ^ 64) := (Nat.mul_assoc _ _ _).symm
+          _ = a1.toNat * b1.toNat * 2 ^ 128 := rfl
+      omega
+    have htot : (a0.toNat + a1.toNat * 2 ^ 64) * (b0.toNat + b1.toNat * 2 ^ 64) < 2 ^ 256 := by
+      have := Nat.mul_lt_mul'' (by omega : a0.toNat + a1.toNat * 2 ^ 64 < 2 ^ 128) (by omega : b0.toNat + b1.toNat * 2 ^ 64 < 2 ^ 128)
+      omega
+    simp [← UInt64.toNat_inj, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    rw [Nat.mod_eq_of_lt hp00, Nat.mod_eq_of_lt hp01, Nat.mod_eq_of_lt hp10, Nat.mod_eq_of_lt hp11]
+    have hq00 : a0.toNat * b0.toNat / 2 ^ 64 < 2 ^ 64 := by omega
+    have hq01 : a0.toNat * b1.toNat / 2 ^ 64 < 2 ^ 64 := by omega
+    have hq10 : a1.toNat * b0.toNat / 2 ^ 64 < 2 ^ 64 := by omega
+    have hq11 : a1.toNat * b1.toNat / 2 ^ 64 < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt hq00, Nat.mod_eq_of_lt hq01, Nat.mod_eq_of_lt hq10, Nat.mod_eq_of_lt hq11]
+    have hs1 : a0.toNat * b0.toNat / 2 ^ 64 + a0.toNat * b1.toNat % 2 ^ 64 + a1.toNat * b0.toNat % 2 ^ 64 < 2 ^ 128 := by omega
+    rw [Nat.mod_eq_of_lt hs1]
+    have hr1 : (a0.toNat * b0.toNat / 2 ^ 64 + a0.toNat * b1.toNat % 2 ^ 64 + a1.toNat * b0.toNat % 2 ^ 64) / 2 ^ 64 < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt hr1]
+    have hs2 : (a0.toNat * b0.toNat / 2 ^ 64 + a0.toNat * b1.toNat % 2 ^ 64 + a1.toNat * b0.toNat % 2 ^ 64) / 2 ^ 64 + a0.toNat * b1.toNat / 2 ^ 64 + a1.toNat * b0.toNat / 2 ^ 64 + a1.toNat * b1.toNat % 2 ^ 64 < 2 ^ 128 := by omega
+    rw [Nat.mod_eq_of_lt hs2]
+    have hr2 : ((a0.toNat * b0.toNat / 2 ^ 64 + a0.toNat * b1.toNat % 2 ^ 64 + a1.toNat * b0.toNat % 2 ^ 64) / 2 ^ 64 + a0.toNat * b1.toNat / 2 ^ 64 + a1.toNat * b0.toNat / 2 ^ 64 + a1.toNat * b1.toNat % 2 ^ 64) / 2 ^ 64 < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt hr2]
+    have hs3 : ((a0.toNat * b0.toNat / 2 ^ 64 + a0.toNat * b1.toNat % 2 ^ 64 + a1.toNat * b0.toNat % 2 ^ 64) / 2 ^ 64 + a0.toNat * b1.toNat / 2 ^ 64 + a1.toNat * b0.toNat / 2 ^ 64 + a1.toNat * b1.toNat % 2 ^ 64) / 2 ^ 64 + a1.toNat * b1.toNat / 2 ^ 64 < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt (by omega : ((a0.toNat * b0.toNat / 2 ^ 64 + a0.toNat * b1.toNat % 2 ^ 64 + a1.toNat * b0.toNat % 2 ^ 64) / 2 ^ 64 + a0.toNat * b1.toNat / 2 ^ 64 + a1.toNat * b0.toNat / 2 ^ 64 + a1.toNat * b1.toNat % 2 ^ 64) / 2 ^ 64 + a1.toNat * b1.toNat / 2 ^ 64 < 2 ^ 128)]
+    rw [Nat.div_eq_of_lt hs3]
+
+law jit_lastmul_signed_128x128_fits_i256(a0: U64, a1: U64, b0: U64, b1: U64):
+  jitLastMulSigned128Fits(a0, a1, b0, b1)
+  proof by simp
+
+// ==== 5. Branchless 4-Instruction ARM64 128-bit 2's Complement Negation ====
+
+law jit_neg128_identity_and_inverse(x1: U64, x0: U64):
+  jitNeg128Ok(x1, x0)
+  proof by simp
+
+// ==== 6. Inline 4-Chunk 32-bit UDIV 128-by-32 Soundness ====
+
+law jit_div128_by_32_zero_div(x1: U64, x0: U64):
+  jitDiv128By32ZeroOk(x1, x0)
+  proof by simp
+
+law jit_div128_by_32_sound_any_d(x1: U64, x0: U64, d: U64):
+  jitDiv128By32Sound(x1, x0, d)
+  proof by lean:
+    intro x1 x0 d
+    unfold jitDiv128By32Sound «evm::lo64» «evm::hi64» U64.mulWide
+    by_cases hd0 : d = 0
+    · simp [hd0]
+    · by_cases hdb : (4294967296 : UInt64) ≤ d
+      · simp [hd0, hdb]
+      · have hif : ∀ (p q : Bool), (if p = true then q else false) = true ↔ p = true ∧ q = true := by
+          intro p q; cases p <;> simp
+        have hdn : 0 < d.toNat ∧ d.toNat < 2 ^ 32 := by
+          constructor
+          · have : d.toNat ≠ 0 := fun h => hd0 (UInt64.toNat_inj.mp h)
+            omega
+          · have hlt : ¬ (4294967296 : UInt64).toNat ≤ d.toNat := fun h => hdb (UInt64.le_iff_toNat_le.mpr h)
+            simp only [UInt64.reduceToNat] at hlt
+            omega
+        have hx1 : x1.toNat < 2 ^ 64 := x1.toBitVec.isLt
+        have hx0 : x0.toNat < 2 ^ 64 := x0.toBitVec.isLt
+        have hsubm : ∀ (t dn : Nat), 0 < dn → t < 2 ^ 64 →
+            (t - (t / dn) * dn) = t % dn ∧ (t / dn) * dn ≤ t ∧ (t / dn) * dn < 2 ^ 64 := by
+          intro t dn hdp ht
+          have heq : (t / dn) * dn + t % dn = t := by rw [Nat.mul_comm]; exact Nat.div_add_mod t dn
+          exact ⟨by omega, by omega, by omega⟩
+        have hstep : ∀ (r w dn : Nat), 0 < dn → dn < 2 ^ 32 → r < dn → w < 2 ^ 32 →
+            (r * 2 ^ 32 < 2 ^ 64) ∧
+            ((r * 2 ^ 32) ||| w = r * 2 ^ 32 + w) ∧
+            (r * 2 ^ 32 + w < 2 ^ 64) ∧
+            ((r * 2 ^ 32 + w) / dn < 2 ^ 32) ∧
+            ((r * 2 ^ 32 + w) % dn < dn) ∧
+            (((r * 2 ^ 32 + w) / dn) * dn + (r * 2 ^ 32 + w) % dn = r * 2 ^ 32 + w) := by
+          intro r w dn hdp hdlt hr hw
+          have hr32 : r * 2 ^ 32 ≤ (2 ^ 32 - 1) * 2 ^ 32 := Nat.mul_le_mul_right _ (by omega)
+          have htlt : r * 2 ^ 32 + w < 2 ^ 64 := by omega
+          have hor : (r * 2 ^ 32) ||| w = r * 2 ^ 32 + w := by
+            rw [← Nat.shiftLeft_eq]; exact (Nat.shiftLeft_add_eq_or_of_lt (i := 32) hw r).symm
+          have hdm : r * 2 ^ 32 + w < dn * 2 ^ 32 := by
+            have := Nat.mul_le_mul_right (2 ^ 32) (Nat.le_sub_one_of_lt hr)
+            rw [Nat.sub_mul, Nat.one_mul] at this
+            omega
+          exact ⟨Nat.lt_of_le_of_lt (Nat.le_add_right _ w) htlt, hor, htlt,
+                 Nat.div_lt_of_lt_mul hdm, Nat.mod_lt _ hdp,
+                 by rw [Nat.mul_comm]; exact Nat.div_add_mod _ _⟩
+        have hsub_u64 : ∀ (a : UInt64), (a - (a / d) * d).toNat = a.toNat % d.toNat := by
+          intro a
+          have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
+          have ⟨heq, hle, hlt⟩ := hsubm a.toNat d.toNat hdn.1 ha
+          have hmul : ((a / d) * d).toNat = (a.toNat / d.toNat) * d.toNat := by
+            rw [UInt64.toNat_mul, UInt64.toNat_div, Nat.mod_eq_of_lt hlt]
+          have hle' : (a / d) * d ≤ a := UInt64.le_iff_toNat_le.mpr (by omega)
+          rw [UInt64.toNat_sub_of_le _ _ hle', hmul]
+          exact heq
+        have hjoin_u64 : ∀ (a b : UInt64), a.toNat < 2 ^ 32 → b.toNat < 2 ^ 32 →
+            ((a <<< 32) ||| b).toNat = a.toNat * 2 ^ 32 + b.toNat := by
+          intro a b ha hb
+          have h1 : a.toNat * 2 ^ 32 < 2 ^ 64 := by
+            have := Nat.mul_le_mul_right (2 ^ 32) (Nat.le_sub_one_of_lt ha); omega
+          rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, show (32 : UInt64).toNat % 64 = 32 from rfl,
+              Nat.shiftLeft_eq, Nat.mod_eq_of_lt h1, ← Nat.shiftLeft_eq]
+          exact (Nat.shiftLeft_add_eq_or_of_lt (i := 32) hb a.toNat).symm
+        let w3u : UInt64 := x1 >>> 32
+        let q3u : UInt64 := w3u / d
+        let r3u : UInt64 := w3u - q3u * d
+        let t2u : UInt64 := (r3u <<< 32) ||| (x1 &&& 4294967295)
+        let q2u : UInt64 := t2u / d
+        let r2u : UInt64 := t2u - q2u * d
+        let t1u : UInt64 := (r2u <<< 32) ||| (x0 >>> 32)
+        let q1u : UInt64 := t1u / d
+        let r1u : UInt64 := t1u - q1u * d
+        let t0u : UInt64 := (r1u <<< 32) ||| (x0 &&& 4294967295)
+        let q0u : UInt64 := t0u / d
+        let r0u : UInt64 := t0u - q0u * d
+        let Q1u : UInt64 := (q3u <<< 32) ||| q2u
+        let Q0u : UInt64 := (q1u <<< 32) ||| q0u
+        have hdiv : jitDiv128By32 x1 x0 d = Except.ok (Q1u, Q0u, r0u) := by
+          unfold jitDiv128By32
+          simp [hd0, U64.divC, Q1u, Q0u, q3u, r3u, t2u, q2u, r2u, t1u, q1u, r1u, t0u, q0u, r0u, w3u]
+        have hw3n : w3u.toNat = x1.toNat / 2 ^ 32 := by simp [w3u, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+        have hw2n : (x1 &&& (4294967295 : UInt64)).toNat = x1.toNat % 2 ^ 32 := by
+          simp [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x1.toNat 32
+        have hw1n : (x0 >>> (32 : UInt64)).toNat = x0.toNat / 2 ^ 32 := by simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+        have hw0n : (x0 &&& (4294967295 : UInt64)).toNat = x0.toNat % 2 ^ 32 := by
+          simp [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x0.toNat 32
+        have hq3n : q3u.toNat = w3u.toNat / d.toNat := UInt64.toNat_div w3u d
+        have hr3n : r3u.toNat = w3u.toNat % d.toNat := hsub_u64 w3u
+        have hr3lt : r3u.toNat < d.toNat := by rw [hr3n]; exact Nat.mod_lt _ hdn.1
+        have hq3lt : q3u.toNat < 2 ^ 32 := by rw [hq3n]; exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (by omega)
+        have ht2n : t2u.toNat = r3u.toNat * 2 ^ 32 + x1.toNat % 2 ^ 32 := by
+          rw [hjoin_u64 _ _ (by omega) (by omega), hw2n]
+        have ⟨_, _, _, hq2lt', hr2lt', hq2eq'⟩ := hstep r3u.toNat (x1.toNat % 2 ^ 32) d.toNat hdn.1 hdn.2 hr3lt (by omega)
+        have hq2n : q2u.toNat = t2u.toNat / d.toNat := UInt64.toNat_div t2u d
+        have hr2n : r2u.toNat = t2u.toNat % d.toNat := hsub_u64 t2u
+        have hq2lt : q2u.toNat < 2 ^ 32 := by rw [hq2n, ht2n]; exact hq2lt'
+        have hr2lt : r2u.toNat < d.toNat := by rw [hr2n, ht2n]; exact hr2lt'
+        have hq2eq : q2u.toNat * d.toNat + r2u.toNat = r3u.toNat * 2 ^ 32 + x1.toNat % 2 ^ 32 := by
+          rw [hq2n, hr2n, ht2n]; exact hq2eq'
+        have ht1n : t1u.toNat = r2u.toNat * 2 ^ 32 + x0.toNat / 2 ^ 32 := by
+          rw [hjoin_u64 _ _ (by omega) (by omega), hw1n]
+        have ⟨_, _, _, hq1lt', hr1lt', hq1eq'⟩ := hstep r2u.toNat (x0.toNat / 2 ^ 32) d.toNat hdn.1 hdn.2 hr2lt (by omega)
+        have hq1n : q1u.toNat = t1u.toNat / d.toNat := UInt64.toNat_div t1u d
+        have hr1n : r1u.toNat = t1u.toNat % d.toNat := hsub_u64 t1u
+        have hq1lt : q1u.toNat < 2 ^ 32 := by rw [hq1n, ht1n]; exact hq1lt'
+        have hr1lt : r1u.toNat < d.toNat := by rw [hr1n, ht1n]; exact hr1lt'
+        have hq1eq : q1u.toNat * d.toNat + r1u.toNat = r2u.toNat * 2 ^ 32 + x0.toNat / 2 ^ 32 := by
+          rw [hq1n, hr1n, ht1n]; exact hq1eq'
+        have ht0n : t0u.toNat = r1u.toNat * 2 ^ 32 + x0.toNat % 2 ^ 32 := by
+          rw [hjoin_u64 _ _ (by omega) (by omega), hw0n]
+        have ⟨_, _, _, hq0lt', hr0lt', hq0eq'⟩ := hstep r1u.toNat (x0.toNat % 2 ^ 32) d.toNat hdn.1 hdn.2 hr1lt (by omega)
+        have hq0n : q0u.toNat = t0u.toNat / d.toNat := UInt64.toNat_div t0u d
+        have hr0n : r0u.toNat = t0u.toNat % d.toNat := hsub_u64 t0u
+        have hq0lt : q0u.toNat < 2 ^ 32 := by rw [hq0n, ht0n]; exact hq0lt'
+        have hr0lt : r0u.toNat < d.toNat := by rw [hr0n, ht0n]; exact hr0lt'
+        have hq0eq : q0u.toNat * d.toNat + r0u.toNat = r1u.toNat * 2 ^ 32 + x0.toNat % 2 ^ 32 := by
+          rw [hq0n, hr0n, ht0n]; exact hq0eq'
+        have hQ1n : Q1u.toNat = q3u.toNat * 2 ^ 32 + q2u.toNat := hjoin_u64 q3u q2u hq3lt hq2lt
+        have hQ0n : Q0u.toNat = q1u.toNat * 2 ^ 32 + q0u.toNat := hjoin_u64 q1u q0u hq1lt hq0lt
+        have hq3eq : q3u.toNat * d.toNat + r3u.toNat = x1.toNat / 2 ^ 32 := by
+          rw [hq3n, hr3n, ← hw3n, Nat.mul_comm]; exact Nat.div_add_mod _ _
+        have h1eq : Q1u.toNat * d.toNat + r2u.toNat = x1.toNat := by
+          rw [hQ1n, Nat.add_mul, Nat.mul_right_comm]; omega
+        have h0eq : Q0u.toNat * d.toNat + r0u.toNat = r2u.toNat * 2 ^ 64 + x0.toNat := by
+          rw [hQ0n, Nat.add_mul, Nat.mul_right_comm]; omega
+        have hp0lt : Q0u.toNat * d.toNat + r0u.toNat < 2 ^ 96 := by
+          have := Nat.mul_le_mul_right (2 ^ 64) (Nat.le_sub_one_of_lt (Nat.lt_trans hr2lt hdn.2))
+          omega
+        simp [hd0, hdb, hdiv, UInt64.lt_iff_toNat_lt, hr0lt, hif, ← UInt64.toNat_inj, BitVec.toNat_add,
+              BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight,
+              Nat.shiftRight_eq_div_pow, UInt64.size]
+        have hQ0d : Q0u.toNat * d.toNat < 2 ^ 128 := by omega
+        have hQ1d : Q1u.toNat * d.toNat < 2 ^ 64 := by omega
+        rw [Nat.mod_eq_of_lt hQ0d, Nat.mod_eq_of_lt (by omega : Q1u.toNat * d.toNat < 2 ^ 128)]
+        have hs0 : Q0u.toNat * d.toNat % 2 ^ 64 + r0u.toNat < 2 ^ 128 := by omega
+        rw [Nat.mod_eq_of_lt hs0]
+        have hq0div : Q0u.toNat * d.toNat / 2 ^ 64 < 2 ^ 64 := by omega
+        have hs0div : (Q0u.toNat * d.toNat % 2 ^ 64 + r0u.toNat) / 2 ^ 64 < 2 ^ 64 := by omega
+        rw [Nat.mod_eq_of_lt hq0div, Nat.mod_eq_of_lt hs0div, Nat.mod_eq_of_lt hQ1d]
+        have hs1 : Q0u.toNat * d.toNat / 2 ^ 64 + (Q0u.toNat * d.toNat % 2 ^ 64 + r0u.toNat) / 2 ^ 64 + Q1u.toNat * d.toNat < 2 ^ 128 := by omega
+        rw [Nat.mod_eq_of_lt hs1]
+        refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩ <;> omega
+
+// Branchless ARM64 normalization shift: ((a >> 1) >> (63 - s)) == (s == 0 ? 0 : a >> (64 - s))
+law jit_branchless_shr64_exact(a: U64, s: U64):
+  if (s >= 64u64) { true } else {
+    val branchless = (a >> 1u64) >> ((63u64 -% s) & 63u64)
+    val expected = if (s == 0u64) { 0u64 } else { a >> ((64u64 -% s) & 63u64) }
+    branchless == expected
+  }
+  proof by bv
+
+// ==== 7. Hacker's Delight signedMagic64 Constants & Edge-Case Verification ====
+
+law jit_signed_magic64_table(): signedMagicTableCheck()
+  proof by lean:
+    rfl
+
+law jit_signed_magic64_edges(): allSignedMagicEdgesOk()
+  proof by lean:
+    rfl
+
+// ==== 8. Division-free Moller-Granlund recip64 Exactness ====
+
+law jit_recip64_hot_exact(): allHotRecipsExact()
+  proof by decide
+
+// ==== 9. ARM64 Carry-Register Isolation, Frame Bounds & Instruction Encoders ====
+
+law jit_carry_regs_disjoint(): carryRegsDisjoint()
+  proof by decide
+
+law jit_spill_frame_layout(): spillFrameLayoutOk()
+  proof by decide
+
+law jit_encode_reg_roundtrip(d: U64, n: U64, m: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64) { true } else {
+    val wAdd = jitEncodeReg(0x8b000000u64, d, n, m)
+    val wMul = jitEncodeReg(0x9b007c00u64, d, n, m)
+    val wSmulh = jitEncodeReg(0x9b407c00u64, d, n, m)
+    val wUdiv = jitEncodeReg(0x9ac00800u64, d, n, m)
+    (wAdd & 31u64) == d && ((wAdd >> 5u64) & 31u64) == n && ((wAdd >> 16u64) & 31u64) == m &&
+    (wMul & 31u64) == d && ((wMul >> 5u64) & 31u64) == n && ((wMul >> 16u64) & 31u64) == m &&
+    (wSmulh & 31u64) == d && ((wSmulh >> 5u64) & 31u64) == n && ((wSmulh >> 16u64) & 31u64) == m &&
+    (wUdiv & 31u64) == d && ((wUdiv >> 5u64) & 31u64) == n && ((wUdiv >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_imm_roundtrip(d: U64, n: U64, imm: U64):
+  if (d >= 32u64 || n >= 32u64 || !jitFitsImmediate(imm)) { true } else {
+    val w = jitEncodeImm(0x8b000000u64, d, n, imm)
+    val sh = (w >> 22u64) & 1u64
+    val imm12 = (w >> 10u64) & 0xFFFu64
+    val decoded = imm12 << (if (sh == 1u64) { 12u64 } else { 0u64 })
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && decoded == imm
+  }
+  proof by bv
+
+law jit_encode_bitfield_roundtrip(d: U64, n: U64, lo: U64, hi: U64):
+  if (d >= 32u64 || n >= 32u64 || lo >= 64u64 || hi >= 64u64) { true } else {
+    val wu = jitEncodeBitfield(false, d, n, lo, hi)
+    val ws = jitEncodeBitfield(true, d, n, lo, hi)
+    (wu & 31u64) == d && ((wu >> 5u64) & 31u64) == n && ((wu >> 10u64) & 63u64) == hi && ((wu >> 16u64) & 63u64) == lo &&
+    (ws & 31u64) == d && ((ws >> 5u64) & 31u64) == n && ((ws >> 10u64) & 63u64) == hi && ((ws >> 16u64) & 63u64) == lo
+  }
+  proof by bv
+
+law jit_encode_msub_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeMsub(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_madd_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeMadd(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_tbz_roundtrip(nz: Bool, reg: U64, bit: U64, imm14: U64):
+  if (reg >= 32u64 || bit >= 64u64 || imm14 >= 16384u64) { true } else {
+    val w = jitEncodeTbz(nz, reg, bit, imm14)
+    val decBit = (((w >> 31u64) & 1u64) << 5u64) | ((w >> 19u64) & 31u64)
+    val decNz = ((w >> 24u64) & 1u64) == 1u64
+    (w & 31u64) == reg && ((w >> 5u64) & 0x3fffu64) == imm14 && decBit == bit && decNz == nz
+  }
+  proof by bv
+
+law jit_encode_csel_roundtrip(d: U64, n: U64, m: U64, cond: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || cond >= 16u64) { true } else {
+    val w = jitEncodeCsel(d, n, m, cond)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 12u64) & 15u64) == cond && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_ccmp_eq_roundtrip(n: U64, m: U64):
+  if (n >= 32u64 || m >= 32u64) { true } else {
+    val w = jitEncodeCcmpEq(n, m)
+    (w & 0xffe0fc1fu64) == 0xfa400000u64 &&
+      ((w >> 5u64) & 31u64) == n && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_ccmp_signed_word_guard(previousEqual: Bool, lo: U64, hi1: U64, hi2: U64, hi3: U64): {
+  val sign = 0u64 -% (lo >> 63u64)
+  val z1 = if (previousEqual) { hi1 == sign } else { false }
+  val z2 = if (z1) { hi2 == sign } else { false }
+  val z3 = if (z2) { hi3 == sign } else { false }
+  z3 == (previousEqual && (((hi1 ^ sign) | (hi2 ^ sign) | (hi3 ^ sign)) == 0u64))
+}
+  proof by bv
+
+// ==== 10. Tier-3 ARMv8.2 SHA-3 Encoders & Loop-Narrowing Soundness Laws ====
+
+law jit_encode_eor3_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeEor3(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_rax1_roundtrip(d: U64, n: U64, m: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64) { true } else {
+    val w = jitEncodeRax1(d, n, m)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_xar_roundtrip(d: U64, n: U64, m: U64, imm6: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || imm6 >= 64u64) { true } else {
+    val w = jitEncodeXar(d, n, m, imm6)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 63u64) == imm6 && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+law jit_encode_bcax_roundtrip(d: U64, n: U64, m: U64, a: U64):
+  if (d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64) { true } else {
+    val w = jitEncodeBcax(d, n, m, a)
+    (w & 31u64) == d && ((w >> 5u64) & 31u64) == n && ((w >> 10u64) & 31u64) == a && ((w >> 16u64) & 31u64) == m
+  }
+  proof by bv
+
+// 2x unrolled narrow-64 ADD pre-guard: x + 2c < 2^64 guarantees both x + c and (x + c) + c never overflow 64 bits
+law jit_narrow64_add2_sound(x: U64, c: U64):
+  if (c > 2047u64) { true } else {
+    val c2 = c *% 2u64
+    val s2 = x +% c2
+    if (s2 < x) { true } else {
+      val s1 = x +% c
+      (s1 >= x) && ((s1 +% c) >= s1) && ((s1 +% c) == s2)
+    }
+  }
+  proof by bv
+
+// 2x unrolled narrow-64 SUB pre-guard: x >= 2c guarantees both x - c and (x - c) - c never borrow
+law jit_narrow64_sub2_sound(x: U64, c: U64):
+  if (c > 2047u64) { true } else {
+    val c2 = c *% 2u64
+    if (x < c2) { true } else {
+      val d1 = x -% c
+      (x >= c) && (d1 >= c) && ((d1 -% c) == (x -% c2))
+    }
+  }
+  proof by bv
+
+// Parallel 6-cycle mulLimb single-carry-chain bound: lo(a*b) + hi(a*c) + carry_in < 2 * 2^64 (carry_out <= 1)
+law jit_mullimb_carry_bound(lo: U64, hi: U64, cin: U64):
+  if (hi == 0xFFFF_FFFF_FFFF_FFFFu64 || cin > 1u64) { true } else {
+    val s: U128 = lo.toU128() +% hi.toU128() +% cin.toU128()
+    hi64(s) <= 1u64
+  }
+  proof by bv
+
+// A pair of narrow factors can be multiplied before applying them to the EVM word.
+law jit_mul_reassociate(a: U256, f: U64, g: U64):
+  if (f > 0xffffffffu64 || g > 0xffffffffu64) { true } else {
+    eq256(mul256(mul256(a, u256(f)), u256(g)), mul256(a, u256(f *% g)))
+  }
+  proof by lean:
+    intro a f g
+    let pack (v : «evm::U256») : Nat :=
+      v.w0.toNat + 2^64 * v.w1.toNat + 2^128 * v.w2.toNat + 2^192 * v.w3.toNat
+    have lo (x : BitVec 128) : («evm::lo64» x).toNat = x.toNat % 2^64 := by
+      delta «evm::lo64»
+      simp [BitVec.toNat_setWidth]
+    have hi (x : BitVec 128) : («evm::hi64» x).toNat = x.toNat / 2^64 := by
+      have hx := x.isLt
+      delta «evm::hi64»
+      simp [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      omega
+    have wide (x y : UInt64) : (U64.mulWide x y).toNat = x.toNat * y.toNat := by
+      have hx := x.toBitVec.isLt
+      have hy := y.toBitVec.isLt
+      have h := Nat.mul_lt_mul'' hx hy
+      delta U64.mulWide
+      simpa [BitVec.toNat_mul, BitVec.toNat_setWidth, Nat.mod_eq_of_lt hx,
+        Nat.mod_eq_of_lt hy, Nat.mod_eq_of_lt h]
+    have widen (x : UInt64) : (x.toBitVec.setWidth 128).toNat = x.toNat := by
+      have hx := x.toBitVec.isLt
+      rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]
+      rfl
+    have add128 (x y : BitVec 128) (h : x.toNat + y.toNat < 2^128) :
+        (x + y).toNat = x.toNat + y.toNat := by
+      rw [BitVec.toNat_add, Nat.mod_eq_of_lt h]
+    have bound (x : UInt64) : x.toNat < 2^64 := x.toBitVec.isLt
+    have narrowAdd (x y : UInt64) : ((x.toBitVec.setWidth 128) + (y.toBitVec.setWidth 128)).toNat =
+        x.toNat + y.toNat := by
+      rw [add128] <;> rw [widen, widen]
+      have hx := bound x
+      have hy := bound y
+      omega
+    have narrowAdd3 (x y z : UInt64) : ((x.toBitVec.setWidth 128) + (y.toBitVec.setWidth 128)
+        + (z.toBitVec.setWidth 128)).toNat = x.toNat + y.toNat + z.toNat := by
+      rw [add128] <;> rw [narrowAdd, widen]
+      have hx := bound x
+      have hy := bound y
+      have hz := bound z
+      omega
+    have mw0 (x : UInt64) : U64.mulWide x 0 = 0 := by
+      delta U64.mulWide
+      simp
+    have single (v : «evm::U256») (b : UInt64) :
+        pack («evm::mul256» v («evm::u256» b)) = (pack v * b.toNat) % 2^256 := by
+      cases v with
+      | mk x0 x1 x2 x3 =>
+        delta «evm::mul256» «evm::u256»
+        simp only [pack, mw0, «evm::U256».w0, «evm::U256».w1,
+          «evm::U256».w2, «evm::U256».w3, show «evm::lo64» 0 = 0 from rfl,
+          show «evm::hi64» 0 = 0 from rfl, show (UInt64.toBitVec 0).setWidth 128 = 0 from rfl,
+          BitVec.add_zero, show (0 : BitVec 128) + 0 = 0 from rfl,
+          BitVec.zero_add, UInt64.add_zero, UInt64.mul_zero]
+        simp only [show ∀ x : BitVec 128, x + 0 = x from fun x => BitVec.add_zero x]
+        simp only [UInt64.toNat_add, UInt64.toNat_mul, lo, hi, narrowAdd, narrowAdd3, wide, Nat.add_mul,
+           Nat.mul_assoc, Nat.mod_add_mod, Nat.add_mod_mod]
+        generalize x0.toNat * b.toNat = p0
+        generalize x1.toNat * b.toNat = p1
+        generalize x2.toNat * b.toNat = p2
+        generalize x3.toNat * b.toNat = p3
+        let s1 := p0 / 2^64 + p1 % 2^64
+        let s2 := s1 / 2^64 + p1 / 2^64 + p2 % 2^64
+        let s3 := s2 / 2^64 + p2 / 2^64 + p3
+        let result := p0 % 2^64 + 2^64 * (s1 % 2^64) + 2^128 * (s2 % 2^64) + 2^192 * (s3 % 2^64)
+        have sum : p0 + 2^64 * p1 + 2^128 * p2 + 2^192 * p3 = result + 2^256 * (s3 / 2^64) := by
+          dsimp [result, s3, s2, s1]
+          omega
+        have resultEq : result = (p0 + 2^64 * p1 + 2^128 * p2 + 2^192 * p3) % 2^256 := by
+          rw [sum, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt]
+          dsimp [result]
+          omega
+        simpa only [result, s3, s2, s1, Nat.add_mod_mod] using resultEq
+    have inject (x y : «evm::U256») (h : pack x = pack y) : x = y := by
+      cases x with
+      | mk x0 x1 x2 x3 =>
+        cases y with
+        | mk y0 y1 y2 y3 =>
+          have hx0 := bound x0
+          have hx1 := bound x1
+          have hx2 := bound x2
+          have hx3 := bound x3
+          have hy0 := bound y0
+          have hy1 := bound y1
+          have hy2 := bound y2
+          have hy3 := bound y3
+          dsimp [pack] at h
+          congr 1 <;> apply UInt64.toNat_inj.mp <;> omega
+    by_cases hf : f > (4294967295 : UInt64)
+    · simp [hf]
+    by_cases hg : g > (4294967295 : UInt64)
+    · simp [hf, hg]
+    simp only [hf, hg, decide_false, Bool.false_eq_true, ite_false]
+    have hf' := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp hf)
+    have hg' := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp hg)
+    have hfg : (f * g).toNat = f.toNat * g.toNat := by
+      have h := Nat.mul_le_mul hf' hg'
+      rw [UInt64.toNat_mul, Nat.mod_eq_of_lt]
+      exact Nat.lt_of_le_of_lt h (by decide)
+    have eq : «evm::mul256» («evm::mul256» a («evm::u256» f)) («evm::u256» g) =
+        «evm::mul256» a («evm::u256» (f * g)) := by
+      apply inject
+      rw [single, single, single, hfg, ← Nat.mul_assoc, Nat.mod_mul_mod]
+    delta «evm::eq256»
+    simp [eq, UInt64.xor_self, UInt64.zero_or]
+
+// Each lane has one destination. The final digest row takes the diagonal lanes.
+law jit_keccak_pi_permutation(x: U8, y: U8, u: U8, v: U8):
+  if (x >= 5u8 || y >= 5u8 || u >= 5u8 || v >= 5u8) { true } else {
+    val p = jitKeccakPi(x, y)
+    val q = jitKeccakPi(u, v)
+    p < 25u8 && q < 25u8 && ((p == q) == (x == u && y == v)) &&
+      ((p < 5u8) == (x == y)) && (if (x == y) { p == x } else { true })
+  }
+  proof by bv
+
+law jit_encode_fmov_d_roundtrip(d: U64, n: U64):
+  if (d >= 32u64 || n >= 32u64) { true } else {
+    val w = jitEncodeFmovD(d, n)
+    (w & 0xfffffc00u64) == 0x9e670000u64 && (w & 31u64) == d && ((w >> 5u64) & 31u64) == n
+  }
+  proof by bv
+
+// A big-endian stored limb has the same input bytes when forwarded as a little-endian lane.
+law jit_keccak_forwarded_byte(x: U64, i: U64):
+  if (i >= 8u64) { true } else {
+    ((byteSwap(x) >> (i << 3u64)) & 255u64) == ((x >> ((7u64 -% i) << 3u64)) & 255u64)
+  }
+  proof by bv
+
+// ==== Gen-2 native frame guards and storage charges ====
+
+law jit_hot_entry_bounds(key: U64): {
+  val index = key & ((1u64 << JIT_HOT_INDEX_BITS) -% 1u64)
+  val off = index << JIT_HOT_ENTRY_SHIFT
+  off % 64u64 == 0u64 && off +% 64u64 <= 8192u64 *% 64u64
+}
+  proof by bv
+
+law jit_memory_operand_guard(w0: U64, w1: U64, w2: U64, w3: U64):
+  (((w0 >> 32u64) | w1 | w2 | w3) == 0u64) == (((w1 | w2 | w3) == 0u64) && w0 <= MAX_MEM)
+  proof by bv
+
+law jit_memory_window_nowrap(off: U64, n: U64):
+  if (off > MAX_MEM || n > MAX_MEM) { true } else {
+    off +% n >= off && off +% n >= n && (n << 3u64) == n *% 8u64
+  }
+  proof by bv
+
+law jit_log_entry_bounds(cap: U64, count: U64): {
+  val off = ((count << 1u64) +% count) << 6u64
+  if (cap > 0x0155_5555_5555_5555u64 || count >= cap) { true } else {
+    off == count *% 192u64 && off +% 192u64 <= cap *% 192u64
+  }
+}
+  proof by bv
+
+law jit_sstore_journal_bounds(cap: U64, count: U64): {
+  val off = (((count << 1u64) +% count) << 3u64) +% 8u64
+  if (cap < 4u64 || cap > 0x0AAA_AAAA_AAAA_AAAAu64 || count > cap -% 4u64) { true } else {
+    count +% 4u64 <= cap && off == 8u64 +% 24u64 *% count && off +% 96u64 <= 8u64 +% 24u64 *% cap
+  }
+}
+  proof by bv
+
+law jit_warm_sstore_all_charges(same: Bool, clean: Bool, origZero: Bool,
+                               curZero: Bool, newZero: Bool, restoring: Bool): {
+  val charge = if (same || !clean) { 100u64 } else if (origZero) { 20000u64 } else { 2900u64 }
+  val delta = if (same) { 0i64 } else if (clean) {
+    if (!origZero && newZero) { 4800i64 } else { 0i64 }
+  } else if (origZero) {
+    if (restoring) { 19900i64 } else { 0i64 }
+  } else {
+    (if (curZero) { -4800i64 } else { 0i64 }) +%
+    (if (newZero) { 4800i64 } else { 0i64 }) +%
+    (if (restoring) { 2800i64 } else { 0i64 })
+  }
+  if (!same && curZero && newZero) { true } else {
+    charge == sstoreGasCost(false, same, clean, origZero, curZero, newZero, restoring) &&
+    delta == sstoreGasRefund(false, same, clean, origZero, curZero, newZero, restoring)
+  }
+}
+  proof by lean:
+    intro same clean origZero curZero newZero restoring
+    cases same <;> cases clean <;> cases origZero <;> cases curZero <;> cases newZero <;> cases restoring <;> decide
+
+law jit_const_keccak_disjoint_words(a: U64, b: U64, i: U64, j: U64):
+  if (a > MAX_MEM || b > MAX_MEM || i >= 32u64 || j >= 32u64 || jitWordOverlap(a, b)) { true } else {
+    a +% i != b +% j
+  }
+  proof by bv
+
+law jit_const_keccak_covered(off: U64, n: U64, msize: U64):
+  if (off > MAX_MEM || (n != 32u64 && n != 64u64) || msize < off +% n) { true } else {
+    (n >> 5u64) *% 6u64 == words(n) *% 6u64 && msize -% off >= n
+  }
+  proof by bv
+
+law jit_log_rounded_memory(off: U64, len: U64):
+  if (off > MAX_MEM || len > MAX_MEM || len == 0u64) { true } else {
+    val end = off +% len
+    val rounded = ((end +% 31u64) >> 5u64) << 5u64
+    rounded == (words(end) << 5u64) && rounded >= end && rounded -% end < 32u64
+  }
+  proof by bv
+
+law jit_log_growth_gas(newSize: U64, oldSize: U64): {
+  val w = newSize >> 5u64
+  val old = oldSize >> 5u64
+  val emitted = ((w *% w) >> 9u64) +% w +% (w << 1u64) -% ((old *% old) >> 9u64) -% old -% (old << 1u64)
+  emitted == memCostFor(oldSize, newSize)
+}
+  proof by bv
+
+law jit_log_zero_word_bounds(cursor: U64, size: U64):
+  if (cursor >= size || (cursor & 31u64) != 0u64 || (size & 31u64) != 0u64) { true } else {
+    cursor +% 32u64 > cursor && cursor +% 32u64 <= size
+  }
+  proof by bv
+
+// ==== 10. CFG Width Joins and Carry Entry Guards ====
+
+law jit_cfg_width_join_upper_bound(a: U64, b: U64):
+  a <= jitJoinWidth(a, b) && b <= jitJoinWidth(a, b)
+  proof by bv
+
+law jit_cfg_carry_u64_guard(hi1: U64, hi2: U64, hi3: U64):
+  jitFitsCarryWidth(hi1, hi2, hi3, 1u64) == (hi1 == 0u64 && hi2 == 0u64 && hi3 == 0u64)
+  proof by bv
+
+law jit_cfg_carry_u128_guard(hi1: U64, hi2: U64, hi3: U64):
+  jitFitsCarryWidth(hi1, hi2, hi3, 2u64) == (hi2 == 0u64 && hi3 == 0u64)
+  proof by bv
+
+law jit_cfg_carry_append_preserves_fields(layout: U64, pos: U64, count: U64):
+  if (layout >= (1u64 << 28u64) || jitLayoutCount(layout) >= 12u64 || pos >= jitLayoutCount(layout) ||
+      count < 1u64 || count > 4u64) { true } else {
+    val oldCount = jitLayoutCount(layout)
+    val end = 4u64 +% (2u64 *% oldCount)
+    if ((layout >> (end & 63u64)) != 0u64) { true } else {
+      val next = jitLayoutAppend(layout, count)
+      jitLayoutCount(next) == oldCount +% 1u64 &&
+      jitLayoutLimbs(next, pos) == jitLayoutLimbs(layout, pos) &&
+      jitLayoutLimbs(next, oldCount) == count
+    }
+  }
+  proof by bv
+
+// ==== ARM64 Canonical Stack Copies ====
+
+law jit_encode_vector_pair_roundtrip(load: Bool, first: U64, second: U64, base: U64, scaled: U64):
+  if (first >= 32u64 || second >= 32u64 || base >= 32u64) {
+    true
+  } else {
+    val inst = jitEncodeVectorPair(load, first, second, base, scaled)
+    (inst & 31u64) == first && ((inst >> 5u64) & 31u64) == base &&
+    ((inst >> 10u64) & 31u64) == second && ((inst >> 15u64) & 127u64) == (scaled & 127u64) &&
+    ((inst >> 22u64) & 1u64) == (if (load) { 1u64 } else { 0u64 })
+  }
+  proof by bv
+
+law jit_cfg_carry_u64_partial_guard(lo: U64, hi1: U64, hi2: U64, hi3: U64, width: U64):
+  if (width == 0u64 || width >= 64u64) { true } else {
+    ((hi2 | hi3 | hi1 | (lo >> (width & 63u64))) == 0u64) ==
+    (hi3 == 0u64 && hi2 == 0u64 && hi1 == 0u64 && lo < (1u64 << (width & 63u64)))
+  }
+  proof by bv
+
+law jit_cfg_carry_u128_partial_guard(hi1: U64, hi2: U64, hi3: U64, width: U64):
+  if (width <= 64u64 || width >= 128u64) { true } else {
+    val shift = (width -% 64u64) & 63u64
+    ((hi2 | hi3 | (hi1 >> shift)) == 0u64) ==
+    (hi3 == 0u64 && hi2 == 0u64 && hi1 < (1u64 << shift))
+  }
+  proof by bv
+
+// ==== Multiplication and Folded Memory Loads ====
+
+law jit_encode_add_shifted_roundtrip(dest: U64, src: U64, shift: U64):
+  if (dest >= 32u64 || src >= 32u64 || shift >= 64u64) { true } else {
+    val inst = jitEncodeAddShifted(dest, src, shift)
+    (inst & 31u64) == dest && ((inst >> 5u64) & 31u64) == src &&
+    ((inst >> 16u64) & 31u64) == src && ((inst >> 10u64) & 63u64) == shift &&
+    (inst & 0xffe00000u64) == 0x8b000000u64
+  }
+  proof by bv
+
+law jit_mul_shift_add_mod64(x: U64, shift: U64):
+  if (shift >= 64u64) { true } else {
+    x *% (1u64 +% (1u64 << (shift & 63u64))) == x +% (x << (shift & 63u64))
+  }
+  proof by lean:
+    intro x shift
+    have identity (value distance : UInt64) :
+        value * (1 + ((1 : UInt64) <<< distance)) = value + (value <<< distance) := by
+      rw [UInt64.mul_add, UInt64.mul_one]
+      apply congrArg (value + ·)
+      apply UInt64.toBitVec_inj.mp
+      simp only [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, BitVec.shiftLeft_eq']
+      change value.toBitVec * ((1 : BitVec 64) <<< _) = value.toBitVec <<< _
+      rw [BitVec.shiftLeft_eq_mul_twoPow (1 : BitVec 64)]
+      change value.toBitVec * (1#64 * BitVec.twoPow 64 _) = _
+      rw [BitVec.one_mul, BitVec.mul_twoPow_eq_shiftLeft]
+    rw [identity x (shift &&& (63 : UInt64))]
+    simp
+
+law jit_mul_high_sar(lo: U64, hi: U64, shift: U64):
+  if (shift < 64u64 || shift >= 128u64) { true } else {
+    val result = sar256(U256(lo, hi, 0u64, 0u64), u256(shift))
+    eq256(result, u256(hi >> ((shift -% 64u64) & 63u64)))
+  }
+  proof by lean:
+    intro lo hi shift
+    by_cases low : shift < (64 : UInt64)
+    · simp [low]
+    by_cases high : shift ≥ (128 : UInt64)
+    · simp [low, high]
+    have lowNat : 64 ≤ shift.toNat := by
+      exact Nat.le_of_not_gt (fun h => low (UInt64.lt_iff_toNat_lt.mpr h))
+    have highNat : shift.toNat < 128 := by
+      exact Nat.lt_of_not_ge (fun h => high (UInt64.le_iff_toNat_le.mpr h))
+    have lowWord : (64 : UInt64) ≤ shift := UInt64.le_iff_toNat_le.mpr lowNat
+    have inRange : ¬shift ≥ (256 : UInt64) := by
+      intro h
+      have hNat := UInt64.le_iff_toNat_le.mp h
+      change 256 ≤ shift.toNat at hNat
+      omega
+    have limb : shift >>> (6 : UInt64) = 1 := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_shiftRight]
+      change shift.toNat >>> 6 = 1
+      rw [Nat.shiftRight_eq_div_pow]
+      change shift.toNat / 64 = 1
+      omega
+    have amount : (shift - (64 : UInt64)) &&& (63 : UInt64) = shift &&& (63 : UInt64) := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_and, UInt64.toNat_and, UInt64.toNat_sub_of_le _ _ lowWord]
+      change (shift.toNat - 64) &&& 63 = shift.toNat &&& 63
+      have mask (n : Nat) : n &&& 63 = n % 64 := Nat.and_two_pow_sub_one_eq_mod n 6
+      rw [mask, mask]
+      omega
+    delta «evm::sar256» «evm::shr256» «evm::shrSmall» «evm::fits64» «evm::u256» «evm::z256» «evm::eq256»
+    simp [low, high, inRange, limb, amount]
+    have maskTwice : shift &&& (63 : UInt64) &&& (63 : UInt64) = shift &&& (63 : UInt64) := by
+      rw [UInt64.and_assoc, UInt64.and_self]
+    split <;> simp_all
+
+law jit_u63_word_access_no_wrap(offset: U64):
+  if ((offset >> 63u64) != 0u64) { true } else { offset +% 32u64 >= offset }
+  proof by bv
+
+law jit_rev_preserves_sign_word(upper: U64, negative: Bool): {
+  val ext = if (negative) { 0xffffffffffffffffu64 } else { 0u64 }
+  (jitReverseWordBytes(upper) == ext) == (upper == ext)
+}
+  proof by bv
+
+// A zero-test exit already establishes the width of the surviving word.
+law jit_rotated_zero_exit_fits_carry(lo: U64, hi1: U64, hi2: U64, hi3: U64):
+  if ((lo | hi1 | hi2 | hi3) == 0u64) {
+    lo < 2u64 && jitFitsCarryWidth(hi1, hi2, hi3, 1u64)
+  } else { true }
+  proof by bv
+
+law jit_encode_keccak_pair_lanes(d: U64, n: U64):
+  if (d >= 32u64 || n >= 32u64) { true } else {
+    val dup = jitEncodeDupD(d, n)
+    val ins = jitEncodeInsHighD(d, n)
+    val umov = jitEncodeUmovHighD(d, n)
+    val ldr = jitEncodeLdrQPost16(d, n)
+    val fields = (n << 5u64) | d
+    (dup & 0xfffffc00u64) == 0x4e080c00u64 && (dup & 0x3ffu64) == fields &&
+      (ins & 0xfffffc00u64) == 0x4e181c00u64 && (ins & 0x3ffu64) == fields &&
+      (umov & 0xfffffc00u64) == 0x4e183c00u64 && (umov & 0x3ffu64) == fields &&
+      (ldr & 0xfffffc00u64) == 0x3cc10400u64 && (ldr & 0x3ffu64) == fields
+  }
+  proof by bv
+
+// EOR3 and BCAX operate independently on the two packed words.
+law jit_keccak_pair_bitwise(a0: U64, a1: U64, b0: U64, b1: U64, c0: U64, c1: U64): {
+  val a = a0.toU128() | (a1.toU128() << 64u128)
+  val b = b0.toU128() | (b1.toU128() << 64u128)
+  val c = c0.toU128() | (c1.toU128() << 64u128)
+  val x = a ^ b ^ c
+  val y = a ^ (b & ~c)
+  lo64(x) == (a0 ^ b0 ^ c0) && hi64(x) == (a1 ^ b1 ^ c1) &&
+    lo64(y) == (a0 ^ (b0 & ~c0)) && hi64(y) == (a1 ^ (b1 & ~c1))
+}
+  proof by bv
+
+law jit_signed_mac_carry(a: U256, productLo: U64, productHi: U64): {
+  val sign = 0u64 -% (productHi >> 63u64)
+  val (lo, c0) = addCarry(a.w0, productLo, false)
+  val (hi, c1) = addCarry(a.w1, productHi, c0)
+  val (ext2, c2) = addCarry(a.w2, sign, c1)
+  val (ext3, _) = addCarry(a.w3, sign, c2)
+  eq256(U256(lo, hi, ext2, ext3), add256(a, U256(productLo, productHi, sign, sign)))
+}
+  proof by lean:
+    intro a lo hi
+    delta «evm::add256» «evm::eq256»
+    simp
+
+law jit_signed_negative_test(x0: U64, x1: U64, x2: U64, x3: U64):
+  slt256(U256(x0, x1, x2, x3), z256()) == ((x3 >> 63u64) != 0u64)
+  proof by lean:
+    intro x0 x1 x2 x3
+    delta «evm::slt256» «evm::z256» «evm::lt256»
+    have noBorrow (a : UInt64) : subBorrow64 a 0 false = (a, false) := by
+      delta subBorrow64
+      simp [UInt64.lt_iff_toNat_lt]
+    by_cases h : x3 >>> 63 = 0
+    · simp [h, noBorrow]
+    · have hpos : (0 : UInt64) < x3 >>> 63 := by
+        apply UInt64.lt_iff_toNat_lt.mpr
+        change 0 < (x3 >>> (63 : UInt64)).toNat
+        apply Nat.pos_of_ne_zero
+        intro hz
+        exact h (UInt64.toNat_inj.mp hz)
+      simp [h, hpos]
+
+// Arithmetic shift rounds negative odd dividends down. Adding one in that
+// case gives truncation toward zero. The emitter instead adds the sign before
+// shifting, with the carry and the sign bit propagated over all four limbs.
+law jit_sdiv_shift_bias(x0: U64, x1: U64, x2: U64, x3: U64): {
+  val sign = x3 >> 63u64
+  val a0 = x0 +% sign
+  val a1 = x1 +% (if (a0 < x0) { 1u64 } else { 0u64 })
+  val a2 = x2 +% (if (a1 < x1) { 1u64 } else { 0u64 })
+  val a3 = x3 +% (if (a2 < x2) { 1u64 } else { 0u64 })
+  val top = 0x8000000000000000u64
+  val floor0 = (x0 >> 1u64) | (x1 << 63u64)
+  val floor1 = (x1 >> 1u64) | (x2 << 63u64)
+  val floor2 = (x2 >> 1u64) | (x3 << 63u64)
+  val floor3 = (x3 >> 1u64) | (x3 & top)
+  val q0 = floor0 +% (sign & x0)
+  val q1 = floor1 +% (if (q0 < floor0) { 1u64 } else { 0u64 })
+  val q2 = floor2 +% (if (q1 < floor1) { 1u64 } else { 0u64 })
+  val q3 = floor3 +% (if (q2 < floor2) { 1u64 } else { 0u64 })
+  q0 == ((a0 >> 1u64) | (a1 << 63u64)) &&
+    q1 == ((a1 >> 1u64) | (a2 << 63u64)) &&
+    q2 == ((a2 >> 1u64) | (a3 << 63u64)) &&
+    q3 == ((a3 >> 1u64) | (a3 & top))
+}
+  proof by bv
+
+// A guarded base and a proven index each fit 32 bits. ADD has no carry
+// into the next EVM limb and can publish a single 33-bit address.
+law jit_address_add_u32(x: U32, y: U32): {
+  val a = x.toU64()
+  val b = y.toU64()
+  val sum = a +% b
+  (sum >> 33u64) == 0u64 && sum >= a
+}
+  proof by bv
+
+// The Keccak planner only subtracts literal addresses without borrowing
+// from the other limbs of the EVM word.
+law jit_keccak_literal_sub_u32(x: U32, y: U32):
+  if (x < y) { true } else {
+    val a = x.toU64()
+    val b = y.toU64()
+    val diff = a -% b
+    (diff >> 32u64) == 0u64 && diff +% b == a
+  }
+  proof by bv

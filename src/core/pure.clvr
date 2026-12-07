@@ -1,0 +1,46 @@
+package evm
+
+// Pure word-level rules the engine charges and encodes with, kept here so that src/laws.clvr
+// states its laws about the very functions that ship (tools/prove_laws.sh proves them in a
+// package of src/u256.clvr, src/optable.clvr, src/gas.clvr and this file).
+
+// EIP-2200 / EIP-2929 / EIP-3529 SSTORE: (gas, refund delta) from the comparisons of the
+// slot's original value o, current value c and new value n (execution-specs sstore).
+fun sstoreGas(cold: Bool, cEqN: Bool, oEqC: Bool, oZero: Bool, cZero: Bool, nZero: Bool, oEqN: Bool): (U64, I64) {
+  var cost = if (cold) { 2100u64 } else { 0u64 }
+  var refund = 0i64
+  if (cEqN) {
+    cost = cost +% 100u64
+  } else if (oEqC) {
+    cost = cost +% (if (oZero) { 20000u64 } else { 2900u64 })
+    if (!oZero && nZero) { refund = 4800i64 }
+  } else {
+    cost = cost +% 100u64
+    if (!oZero) {
+      if (cZero) { refund = refund -% 4800i64 } else if (nZero) { refund = refund +% 4800i64 }
+    }
+    if (oEqN) {
+      refund = refund +% (if (oZero) { 19900i64 } else { 2800i64 })
+    }
+  }
+  (cost, refund)
+}
+
+inline fun sstoreGasCost(cold: Bool, cEqN: Bool, oEqC: Bool, oZero: Bool, cZero: Bool, nZero: Bool, oEqN: Bool): U64 {
+  val (c, _) = sstoreGas(cold, cEqN, oEqC, oZero, cZero, nZero, oEqN)
+  c
+}
+inline fun sstoreGasRefund(cold: Bool, cEqN: Bool, oEqC: Bool, oZero: Bool, cZero: Bool, nZero: Bool, oEqN: Bool): I64 {
+  val (_, r) = sstoreGas(cold, cEqN, oEqC, oZero, cZero, nZero, oEqN)
+  r
+}
+
+// all but one 64th of the gas left (EIP-150)
+inline fun maxCallGas(g: U64): U64 = g -% (g >> 6)
+
+// the number of bytes of n without leading zeros (0 for 0): RLP's integer length
+inline fun beLen(n: U64): U64 =
+  if (n == 0u64) { 0u64 } else if (n < 0x100u64) { 1u64 } else if (n < 0x1_0000u64) { 2u64 }
+  else if (n < 0x100_0000u64) { 3u64 } else if (n < 0x1_0000_0000u64) { 4u64 }
+  else if (n < 0x100_0000_0000u64) { 5u64 } else if (n < 0x1_0000_0000_0000u64) { 6u64 }
+  else if (n < 0x100_0000_0000_0000u64) { 7u64 } else { 8u64 }

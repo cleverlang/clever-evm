@@ -1,0 +1,1419 @@
+// From clever-pq-turbo at 38dd33c.
+// Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// See pq-license.txt.
+
+package evm
+
+// FIPS 204 (ML-DSA / Dilithium) arithmetic over Z_8380417[X]/(X^256 + 1) with NEON SIMD
+// NTT, INTT, and 64-bit Montgomery PointwiseMul-Accumulate.
+//
+// All secret polynomials use `Secret<U32>` and `Secret<Vec<U32, 4>>` (coefficients stored
+// canonically in [0, q) at rest; NTT butterflies operate in signed 32-bit two's complement
+// via `mulHiDblRound` -> ARM64 `SQRDMULH`, `MUL`, `MLS`, 4 lanes at a time).
+
+const DSA_Q: U32 = 8380417u32
+const DSA_Q_HALF: U32 = 4190208u32
+const DSA_QINV_NEG: U32 = 4236238847u32 // -q^-1 mod 2^32
+const DSA_R_INV_F: U32 = 16382u32       // 2^32 / 256 mod q
+const DSA_R_INV_F_SH: U32 = 4197891u32  // round(16382 * 2^31 / q)
+
+private const DSA_ZETA_S: Array<U32, 256> = [
+  1u32, 4291395073u32, 3765607u32, 3761513u32, 4291765802u32, 4292083570u32, 4291821618u32, 4291765866u32,
+  4294365613u32, 3542485u32, 2682288u32, 2129892u32, 3764867u32, 4293962057u32, 557458u32, 4293746119u32,
+  4291596947u32, 4290904243u32, 2663378u32, 4293292681u32, 4291442854u32, 4294533171u32, 676590u32, 4293631360u32,
+  4291739420u32, 1714295u32, 2453983u32, 1460718u32, 4294324668u32, 4291382198u32, 2815639u32, 2283733u32,
+  3602218u32, 3182878u32, 2740543u32, 4291380850u32, 4291856478u32, 2101410u32, 3704823u32, 1159875u32,
+  394148u32, 928749u32, 1095468u32, 4291460916u32, 2071829u32, 4290948307u32, 3241972u32, 2156050u32,
+  3415069u32, 1759347u32, 4294149760u32, 4291392830u32, 3756790u32, 4293031497u32, 4293250308u32, 4291017243u32,
+  4292069982u32, 3192354u32, 556856u32, 3870317u32, 2917338u32, 1853806u32, 3345963u32, 1858416u32,
+  3073009u32, 1277625u32, 4292331823u32, 3852015u32, 4183372u32, 4291744489u32, 4291845856u32, 4294693236u32,
+  2508980u32, 2028118u32, 1937570u32, 4291151571u32, 2811291u32, 4291983515u32, 4293857780u32, 4158088u32,
+  1528066u32, 482649u32, 1148858u32, 4292005032u32, 4294401693u32, 169688u32, 2462444u32, 4291632913u32,
+  4290800871u32, 4291478913u32, 1987814u32, 4291770048u32, 1736313u32, 235407u32, 4291717142u32, 3258457u32,
+  4292388043u32, 1787943u32, 4292576207u32, 4292712569u32, 3482206u32, 4290784381u32, 4293667280u32, 4292605233u32,
+  4293649618u32, 2461387u32, 3035980u32, 621164u32, 3901472u32, 4293740635u32, 2925816u32, 3374250u32,
+  1356448u32, 4292191541u32, 2683270u32, 4292188508u32, 4291499631u32, 2312838u32, 4294314021u32, 4294508133u32,
+  348812u32, 4294639448u32, 1011223u32, 4292613081u32, 4291148669u32, 4293045043u32, 4292730570u32, 1744507u32,
+  1753u32, 4293031876u32, 4292307771u32, 4293511406u32, 2660408u32, 4293187069u32, 4294908148u32, 2772600u32,
+  1182243u32, 87208u32, 636927u32, 4291001990u32, 4291010551u32, 4292670899u32, 4291682381u32, 4291250350u32,
+  4294939484u32, 822541u32, 1009365u32, 4292513151u32, 4292987799u32, 1596822u32, 4291010352u32, 4291207831u32,
+  4293282143u32, 4291556728u32, 2678278u32, 4291198348u32, 4291416290u32, 635956u32, 4294716850u32, 4292511919u32,
+  4290821032u32, 4293194708u32, 2192938u32, 4293240208u32, 2387513u32, 4291355546u32, 4294698840u32, 4291786840u32,
+  3747250u32, 2296099u32, 1239911u32, 4291128817u32, 3195676u32, 2642980u32, 1254190u32, 4294954879u32,
+  2998219u32, 141835u32, 4294877995u32, 2513018u32, 4293612404u32, 613238u32, 4293657035u32, 4292748829u32,
+  4294508556u32, 4293045302u32, 4040196u32, 4291495227u32, 2039144u32, 4293087418u32, 4294148535u32, 4292788331u32,
+  4293343942u32, 2105286u32, 4292592894u32, 4292933489u32, 586241u32, 4293787683u32, 527981u32, 4292223885u32,
+  4293490311u32, 1994046u32, 2491325u32, 4293574137u32, 507927u32, 4293779411u32, 4294242492u32, 4293132770u32,
+  4291933554u32, 4294628876u32, 2647994u32, 3009748u32, 4292354443u32, 4148469u32, 749577u32, 4290944546u32,
+  3980599u32, 2569011u32, 4293351766u32, 1723229u32, 1665318u32, 2028038u32, 1163598u32, 4291598023u32,
+  3994671u32, 4294955417u32, 4293596779u32, 3020393u32, 3363542u32, 214880u32, 545376u32, 4294196855u32,
+  3105558u32, 4293863952u32, 508145u32, 4294413578u32, 860144u32, 3430436u32, 140244u32, 4293453144u32,
+  4292782212u32, 3123762u32, 2358373u32, 4292774209u32, 4291952876u32, 4293250482u32, 2926054u32, 4294574589u32,
+  4294664291u32, 3531229u32, 4290992811u32, 4291193565u32, 1900052u32, 4294185421u32, 1054478u32, 4294235862u32
+]
+
+private const DSA_ZETA_S_SH: Array<U32, 256> = [
+  256u32, 3379584389u32, 964937599u32, 963888510u32, 3474583774u32, 3556011892u32, 3488886636u32, 3474600174u32,
+  4140785899u32, 907762539u32, 687336873u32, 545785280u32, 964747974u32, 4037374587u32, 142848732u32, 3982040429u32,
+  3431314644u32, 3253809096u32, 682491182u32, 3865846844u32, 3391828280u32, 4183722672u32, 173376332u32, 3952633410u32,
+  3467823381u32, 439288460u32, 628833668u32, 374309300u32, 4130293734u32, 3376285167u32, 721508096u32, 585207070u32,
+  923069133u32, 815613168u32, 702264730u32, 3375939742u32, 3497819518u32, 538486762u32, 949361686u32, 297218217u32,
+  101000509u32, 237992130u32, 280713909u32, 3396456671u32, 530906624u32, 3265100505u32, 830756018u32, 552488273u32,
+  875112161u32, 450833045u32, 4085473521u32, 3379009619u32, 962678241u32, 3798918388u32, 3854988754u32, 3282765370u32,
+  3552529964u32, 818041395u32, 142694469u32, 991769559u32, 747568486u32, 475038184u32, 857403734u32, 476219497u32,
+  787459213u32, 327391679u32, 3619626776u32, 987079667u32, 1071989969u32, 3469122313u32, 3495097629u32, 4224739362u32,
+  642926661u32, 519705671u32, 496502727u32, 3317186949u32, 720393920u32, 3530372777u32, 4010653584u32, 1065510939u32,
+  391567239u32, 123678909u32, 294395108u32, 3535886513u32, 4150031406u32, 43482586u32, 631001801u32, 3440530939u32,
+  3227319999u32, 3401068406u32, 509377762u32, 3475671812u32, 444930577u32, 60323094u32, 3462114639u32, 834980303u32,
+  3634033163u32, 458160776u32, 3682250229u32, 3717193020u32, 892316032u32, 3223094433u32, 3961837918u32, 3689688147u32,
+  3957312027u32, 630730945u32, 777970524u32, 159173408u32, 999753034u32, 3980635152u32, 749740976u32, 864652284u32,
+  347590090u32, 3583679484u32, 687588511u32, 3582902277u32, 3406377398u32, 592665232u32, 4127565438u32, 4177306679u32,
+  89383150u32, 4210956176u32, 259126110u32, 3691699199u32, 3316443311u32, 3802389554u32, 3721805780u32, 447030292u32,
+  449207u32, 3799015507u32, 3613463446u32, 3921895172u32, 681730119u32, 3838783747u32, 4279810608u32, 710479343u32,
+  302950022u32, 22347069u32, 163212680u32, 3278856786u32, 3281050544u32, 3706515074u32, 3453207125u32, 3342499089u32,
+  4287840465u32, 210776307u32, 258649997u32, 3666092115u32, 3787720767u32, 409185979u32, 3280999550u32, 3331603586u32,
+  3863146479u32, 3421008517u32, 686309310u32, 3329173565u32, 3385021249u32, 162963861u32, 4230790455u32, 3665776415u32,
+  3232486260u32, 3840741242u32, 561940831u32, 3852400627u32, 611800717u32, 3369455586u32, 4226175389u32, 3479974766u32,
+  960233614u32, 588375860u32, 317727459u32, 3311356232u32, 818892658u32, 677264190u32, 321386456u32, 4291785437u32,
+  768294260u32, 36345249u32, 4272083896u32, 643961400u32, 3947775931u32, 157142369u32, 3959212635u32, 3726484653u32,
+  4177415073u32, 3802455923u32, 1035301089u32, 3405248872u32, 522531086u32, 3813248157u32, 4085159615u32, 3736607049u32,
+  3878982486u32, 539479988u32, 3686526276u32, 3773803817u32, 150224382u32, 3992691213u32, 135295244u32, 3591967641u32,
+  3916489574u32, 510974714u32, 638402564u32, 3937970004u32, 130156402u32, 3990571511u32, 4109236116u32, 3824869616u32,
+  3517570260u32, 4208247099u32, 678549029u32, 771248568u32, 3625423156u32, 1063046068u32, 192079267u32, 3264136748u32,
+  1020029345u32, 658309618u32, 3880987388u32, 441577800u32, 426738094u32, 519685171u32, 298172236u32, 3431590369u32,
+  1023635298u32, 4291923300u32, 3943772022u32, 773976352u32, 861908357u32, 55063046u32, 139752717u32, 4097541625u32,
+  795799901u32, 4012235160u32, 130212265u32, 4153076940u32, 220412084u32, 879049958u32, 35937555u32, 3906965522u32,
+  3735039054u32, 800464680u32, 604333585u32, 3732988283u32, 3522521527u32, 3855033341u32, 749801963u32, 4194336043u32,
+  4217322200u32, 904878186u32, 3276504665u32, 3327947920u32, 486888731u32, 4094611660u32, 270210213u32, 4107537177u32
+]
+
+private const DSA_NZETA_S: Array<U32, 256> = [
+  4294967295u32, 3572223u32, 4291201689u32, 4291205783u32, 3201494u32, 2883726u32, 3145678u32, 3201430u32,
+  601683u32, 4291424811u32, 4292285008u32, 4292837404u32, 4291202429u32, 1005239u32, 4294409838u32, 1221177u32,
+  3370349u32, 4063053u32, 4292303918u32, 1674615u32, 3524442u32, 434125u32, 4294290706u32, 1335936u32,
+  3227876u32, 4293253001u32, 4292513313u32, 4293506578u32, 642628u32, 3585098u32, 4292151657u32, 4292683563u32,
+  4291365078u32, 4291784418u32, 4292226753u32, 3586446u32, 3110818u32, 4292865886u32, 4291262473u32, 4293807421u32,
+  4294573148u32, 4294038547u32, 4293871828u32, 3506380u32, 4292895467u32, 4018989u32, 4291725324u32, 4292811246u32,
+  4291552227u32, 4293207949u32, 817536u32, 3574466u32, 4291210506u32, 1935799u32, 1716988u32, 3950053u32,
+  2897314u32, 4291774942u32, 4294410440u32, 4291096979u32, 4292049958u32, 4293113490u32, 4291621333u32, 4293108880u32,
+  4291894287u32, 4293689671u32, 2635473u32, 4291115281u32, 4290783924u32, 3222807u32, 3121440u32, 274060u32,
+  4292458316u32, 4292939178u32, 4293029726u32, 3815725u32, 4292156005u32, 2983781u32, 1109516u32, 4290809208u32,
+  4293439230u32, 4294484647u32, 4293818438u32, 2962264u32, 565603u32, 4294797608u32, 4292504852u32, 3334383u32,
+  4166425u32, 3488383u32, 4292979482u32, 3197248u32, 4293230983u32, 4294731889u32, 3250154u32, 4291708839u32,
+  2579253u32, 4293179353u32, 2391089u32, 2254727u32, 4291485090u32, 4182915u32, 1300016u32, 2362063u32,
+  1317678u32, 4292505909u32, 4291931316u32, 4294346132u32, 4291065824u32, 1226661u32, 4292041480u32, 4291593046u32,
+  4293610848u32, 2775755u32, 4292284026u32, 2778788u32, 3467665u32, 4292654458u32, 653275u32, 459163u32,
+  4294618484u32, 327848u32, 4293956073u32, 2354215u32, 3818627u32, 1922253u32, 2236726u32, 4293222789u32,
+  4294965543u32, 1935420u32, 2659525u32, 1455890u32, 4292306888u32, 1780227u32, 59148u32, 4292194696u32,
+  4293785053u32, 4294880088u32, 4294330369u32, 3965306u32, 3956745u32, 2296397u32, 3284915u32, 3716946u32,
+  27812u32, 4294144755u32, 4293957931u32, 2454145u32, 1979497u32, 4293370474u32, 3956944u32, 3759465u32,
+  1685153u32, 3410568u32, 4292289018u32, 3768948u32, 3551006u32, 4294331340u32, 250446u32, 2455377u32,
+  4146264u32, 1772588u32, 4292774358u32, 1727088u32, 4292579783u32, 3611750u32, 268456u32, 3180456u32,
+  4291220046u32, 4292671197u32, 4293727385u32, 3838479u32, 4291771620u32, 4292324316u32, 4293713106u32, 12417u32,
+  4291969077u32, 4294825461u32, 89301u32, 4292454278u32, 1354892u32, 4294354058u32, 1310261u32, 2218467u32,
+  458740u32, 1921994u32, 4290927100u32, 3472069u32, 4292928152u32, 1879878u32, 818761u32, 2178965u32,
+  1623354u32, 4292862010u32, 2374402u32, 2033807u32, 4294381055u32, 1179613u32, 4294439315u32, 2743411u32,
+  1476985u32, 4292973250u32, 4292475971u32, 1393159u32, 4294459369u32, 1187885u32, 724804u32, 1834526u32,
+  3033742u32, 338420u32, 4292319302u32, 4291957548u32, 2612853u32, 4290818827u32, 4294217719u32, 4022750u32,
+  4290986697u32, 4292398285u32, 1615530u32, 4293244067u32, 4293301978u32, 4292939258u32, 4293803698u32, 3369273u32,
+  4290972625u32, 11879u32, 1370517u32, 4291946903u32, 4291603754u32, 4294752416u32, 4294421920u32, 770441u32,
+  4291861738u32, 1103344u32, 4294459151u32, 553718u32, 4294107152u32, 4291536860u32, 4294827052u32, 1514152u32,
+  2185084u32, 4291843534u32, 4292608923u32, 2193087u32, 3014420u32, 1716814u32, 4292041242u32, 392707u32,
+  303005u32, 4291436067u32, 3974485u32, 3773731u32, 4293067244u32, 781875u32, 4293912818u32, 731434u32
+]
+
+private const DSA_NZETA_S_SH: Array<U32, 256> = [
+  4294967040u32, 915382907u32, 3330029697u32, 3331078786u32, 820383522u32, 738955404u32, 806080660u32, 820367122u32,
+  154181397u32, 3387204757u32, 3607630423u32, 3749182016u32, 3330219322u32, 257592709u32, 4152118564u32, 312926867u32,
+  863652652u32, 1041158200u32, 3612476114u32, 429120452u32, 903139016u32, 111244624u32, 4121590964u32, 342333886u32,
+  827143915u32, 3855678836u32, 3666133628u32, 3920657996u32, 164673562u32, 918682129u32, 3573459200u32, 3709760226u32,
+  3371898163u32, 3479354128u32, 3592702566u32, 919027554u32, 797147778u32, 3756480534u32, 3345605610u32, 3997749079u32,
+  4193966787u32, 4056975166u32, 4014253387u32, 898510625u32, 3764060672u32, 1029866791u32, 3464211278u32, 3742479023u32,
+  3419855135u32, 3844134251u32, 209493775u32, 915957677u32, 3332289055u32, 496048908u32, 439978542u32, 1012201926u32,
+  742437332u32, 3476925901u32, 4152272827u32, 3303197737u32, 3547398810u32, 3819929112u32, 3437563562u32, 3818747799u32,
+  3507508083u32, 3967575617u32, 675340520u32, 3307887629u32, 3222977327u32, 825844983u32, 799869667u32, 70227934u32,
+  3652040635u32, 3775261625u32, 3798464569u32, 977780347u32, 3574573376u32, 764594519u32, 284313712u32, 3229456357u32,
+  3903400057u32, 4171288387u32, 4000572188u32, 759080783u32, 144935890u32, 4251484710u32, 3663965495u32, 854436357u32,
+  1067647297u32, 893898890u32, 3785589534u32, 819295484u32, 3850036719u32, 4234644202u32, 832852657u32, 3459986993u32,
+  660934133u32, 3836806520u32, 612717067u32, 577774276u32, 3402651264u32, 1071872863u32, 333129378u32, 605279149u32,
+  337655269u32, 3664236351u32, 3516996772u32, 4135793888u32, 3295214262u32, 314332144u32, 3545226320u32, 3430315012u32,
+  3947377206u32, 711287812u32, 3607378785u32, 712065019u32, 888589898u32, 3702302064u32, 167401858u32, 117660617u32,
+  4205584146u32, 84011120u32, 4035841186u32, 603268097u32, 978523985u32, 492577742u32, 573161516u32, 3847937004u32,
+  4294518089u32, 495951789u32, 681503850u32, 373072124u32, 3613237177u32, 456183549u32, 15156688u32, 3584487953u32,
+  3992017274u32, 4272620227u32, 4131754616u32, 1016110510u32, 1013916752u32, 588452222u32, 841760171u32, 952468207u32,
+  7126831u32, 4084190989u32, 4036317299u32, 628875181u32, 507246529u32, 3885781317u32, 1013967746u32, 963363710u32,
+  431820817u32, 873958779u32, 3608657986u32, 965793731u32, 909946047u32, 4132003435u32, 64176841u32, 629190881u32,
+  1062481036u32, 454226054u32, 3733026465u32, 442566669u32, 3683166579u32, 925511710u32, 68791907u32, 814992530u32,
+  3334733682u32, 3706591436u32, 3977239837u32, 983611064u32, 3476074638u32, 3617703106u32, 3973580840u32, 3181859u32,
+  3526673036u32, 4258622047u32, 22883400u32, 3651005896u32, 347191365u32, 4137824927u32, 335754661u32, 568482643u32,
+  117552223u32, 492511373u32, 3259666207u32, 889718424u32, 3772436210u32, 481719139u32, 209807681u32, 558360247u32,
+  415984810u32, 3755487308u32, 608441020u32, 521163479u32, 4144742914u32, 302276083u32, 4159672052u32, 702999655u32,
+  378477722u32, 3783992582u32, 3656564732u32, 356997292u32, 4164810894u32, 304395785u32, 185731180u32, 470097680u32,
+  777397036u32, 86720197u32, 3616418267u32, 3523718728u32, 669544140u32, 3231921228u32, 4102888029u32, 1030830548u32,
+  3274937951u32, 3636657678u32, 413979908u32, 3853389496u32, 3868229202u32, 3775282125u32, 3996795060u32, 863376927u32,
+  3271331998u32, 3043996u32, 351195274u32, 3520990944u32, 3433058939u32, 4239904250u32, 4155214579u32, 197425671u32,
+  3499167395u32, 282732136u32, 4164755031u32, 141890356u32, 4074555212u32, 3415917338u32, 4259029741u32, 388001774u32,
+  559928242u32, 3494502616u32, 3690633711u32, 561979013u32, 772445769u32, 439933955u32, 3545165333u32, 100631253u32,
+  77645096u32, 3390089110u32, 1018462631u32, 967019376u32, 3808078565u32, 200355636u32, 4024757083u32, 187430119u32
+]
+
+// ---- Scalar field helpers ----
+
+inline fun dsaCsub(x: Secret<U32>): Secret<U32> {
+  val t = x -% DSA_Q
+  t +% (DSA_Q & (0u32 -% (t >> 31)))
+}
+
+inline fun dsaMontRed(x: Secret<U64>): Secret<U32> {
+  val m = x.truncU32() *% DSA_QINV_NEG
+  dsaCsub(((x +% m.toU64() *% DSA_Q.toU64()) >> 32).truncU32())
+}
+
+// ---- Vectorized NEON field helpers (4 lanes of Secret<U32>) ----
+
+private inline fun vDsaMul(a: Secret<Vec<U32, 4>>, w: Vec<U32, 4>, wsh: Vec<U32, 4>): Secret<Vec<U32, 4>> {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  val t = mulHiDblRound(a, wsh)
+  a *% w -% t *% qv
+}
+
+private inline fun vDsaReduce32(a: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  val t = sar(a +% Vec<U32, 4>.splat(4194304u32), 23)
+  a -% t *% qv
+}
+
+private inline fun vDsaCanon(a: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  val r = vDsaReduce32(a)
+  val p = r +% (qv & sar(r, 31))
+  val t = p -% qv
+  t +% (qv & sar(t, 31))
+}
+
+// ---- NEON SIMD Forward NTT (FIPS 204 Algorithm 41) ----
+
+private inline fun mldsaFwdButterfly(x: Secret<Vec<U32, 4>>, y: Secret<Vec<U32, 4>>, k: U64): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  val index = k & 15u64
+  val t = vDsaMul(y, Vec<U32, 4>.splat(DSA_ZETA_S[index]), Vec<U32, 4>.splat(DSA_ZETA_S_SH[index]))
+  (x +% t, x -% t)
+}
+
+// Lengths 128, 64, 32 and 16 preserve the coefficient index modulo 16.
+// Keep one strided group in registers through all four layers.
+private fun mldsaOuterNtt(a: &mut Array<Secret<U32>, 256>) {
+  for (v in 0u64 until 4u64) {
+    val off = 4u64 * v
+    val x0 = Vec<U32, 4>.load(a, off)
+    val x1 = Vec<U32, 4>.load(a, off + 16u64)
+    val x2 = Vec<U32, 4>.load(a, off + 32u64)
+    val x3 = Vec<U32, 4>.load(a, off + 48u64)
+    val x4 = Vec<U32, 4>.load(a, off + 64u64)
+    val x5 = Vec<U32, 4>.load(a, off + 80u64)
+    val x6 = Vec<U32, 4>.load(a, off + 96u64)
+    val x7 = Vec<U32, 4>.load(a, off + 112u64)
+    val x8 = Vec<U32, 4>.load(a, off + 128u64)
+    val x9 = Vec<U32, 4>.load(a, off + 144u64)
+    val x10 = Vec<U32, 4>.load(a, off + 160u64)
+    val x11 = Vec<U32, 4>.load(a, off + 176u64)
+    val x12 = Vec<U32, 4>.load(a, off + 192u64)
+    val x13 = Vec<U32, 4>.load(a, off + 208u64)
+    val x14 = Vec<U32, 4>.load(a, off + 224u64)
+    val x15 = Vec<U32, 4>.load(a, off + 240u64)
+
+    // Butterfly length 128.
+    val (y0, y8) = mldsaFwdButterfly(x0, x8, 1u64)
+    val (y1, y9) = mldsaFwdButterfly(x1, x9, 1u64)
+    val (y2, y10) = mldsaFwdButterfly(x2, x10, 1u64)
+    val (y3, y11) = mldsaFwdButterfly(x3, x11, 1u64)
+    val (y4, y12) = mldsaFwdButterfly(x4, x12, 1u64)
+    val (y5, y13) = mldsaFwdButterfly(x5, x13, 1u64)
+    val (y6, y14) = mldsaFwdButterfly(x6, x14, 1u64)
+    val (y7, y15) = mldsaFwdButterfly(x7, x15, 1u64)
+
+    // Butterfly length 64.
+    val (z0, z4) = mldsaFwdButterfly(y0, y4, 2u64)
+    val (z1, z5) = mldsaFwdButterfly(y1, y5, 2u64)
+    val (z2, z6) = mldsaFwdButterfly(y2, y6, 2u64)
+    val (z3, z7) = mldsaFwdButterfly(y3, y7, 2u64)
+    val (z8, z12) = mldsaFwdButterfly(y8, y12, 3u64)
+    val (z9, z13) = mldsaFwdButterfly(y9, y13, 3u64)
+    val (z10, z14) = mldsaFwdButterfly(y10, y14, 3u64)
+    val (z11, z15) = mldsaFwdButterfly(y11, y15, 3u64)
+
+    // Butterfly length 32.
+    val (w0, w2) = mldsaFwdButterfly(z0, z2, 4u64)
+    val (w1, w3) = mldsaFwdButterfly(z1, z3, 4u64)
+    val (w4, w6) = mldsaFwdButterfly(z4, z6, 5u64)
+    val (w5, w7) = mldsaFwdButterfly(z5, z7, 5u64)
+    val (w8, w10) = mldsaFwdButterfly(z8, z10, 6u64)
+    val (w9, w11) = mldsaFwdButterfly(z9, z11, 6u64)
+    val (w12, w14) = mldsaFwdButterfly(z12, z14, 7u64)
+    val (w13, w15) = mldsaFwdButterfly(z13, z15, 7u64)
+
+    // Butterfly length 16.
+    val (u0, u1) = mldsaFwdButterfly(w0, w1, 8u64)
+    val (u2, u3) = mldsaFwdButterfly(w2, w3, 9u64)
+    val (u4, u5) = mldsaFwdButterfly(w4, w5, 10u64)
+    val (u6, u7) = mldsaFwdButterfly(w6, w7, 11u64)
+    val (u8, u9) = mldsaFwdButterfly(w8, w9, 12u64)
+    val (u10, u11) = mldsaFwdButterfly(w10, w11, 13u64)
+    val (u12, u13) = mldsaFwdButterfly(w12, w13, 14u64)
+    val (u14, u15) = mldsaFwdButterfly(w14, w15, 15u64)
+
+    u0.store(a, off)
+    u1.store(a, off + 16u64)
+    u2.store(a, off + 32u64)
+    u3.store(a, off + 48u64)
+    u4.store(a, off + 64u64)
+    u5.store(a, off + 80u64)
+    u6.store(a, off + 96u64)
+    u7.store(a, off + 112u64)
+    u8.store(a, off + 128u64)
+    u9.store(a, off + 144u64)
+    u10.store(a, off + 160u64)
+    u11.store(a, off + 176u64)
+    u12.store(a, off + 192u64)
+    u13.store(a, off + 208u64)
+    u14.store(a, off + 224u64)
+    u15.store(a, off + 240u64)
+  }
+}
+
+fun dsaNtt(a: &mut Array<Secret<U32>, 256>) {
+  mldsaOuterNtt(a)
+  // Fused layers len = 8, 4, 2, 1 in 4 Vec<U32, 4> registers (16 coeffs per iteration: 1 load, 4 layers, 1 store!)
+  for (b in 0u64 until 16u64) {
+    val off = 16u64 * b
+    val v0 = Vec<U32, 4>.load(a, off)
+    val v1 = Vec<U32, 4>.load(a, off + 4u64)
+    val v2 = Vec<U32, 4>.load(a, off + 8u64)
+    val v3 = Vec<U32, 4>.load(a, off + 12u64)
+
+    // Layer len = 8
+    val w8 = Vec<U32, 4>.splat(DSA_ZETA_S[16u64 + b])
+    val w8sh = Vec<U32, 4>.splat(DSA_ZETA_S_SH[16u64 + b])
+    val t8a = vDsaMul(v2, w8, w8sh)
+    val t8b = vDsaMul(v3, w8, w8sh)
+    val a0 = v0 +% t8a; val a2 = v0 -% t8a
+    val a1 = v1 +% t8b; val a3 = v1 -% t8b
+
+    // Layer len = 4
+    val k4 = 32u64 + 2u64 * b
+    val w4a = Vec<U32, 4>.splat(DSA_ZETA_S[k4])
+    val w4ash = Vec<U32, 4>.splat(DSA_ZETA_S_SH[k4])
+    val w4b = Vec<U32, 4>.splat(DSA_ZETA_S[k4 + 1u64])
+    val w4bsh = Vec<U32, 4>.splat(DSA_ZETA_S_SH[k4 + 1u64])
+    val t4a = vDsaMul(a1, w4a, w4ash)
+    val t4b = vDsaMul(a3, w4b, w4bsh)
+    val b0 = a0 +% t4a; val b1 = a0 -% t4a
+    val b2 = a2 +% t4b; val b3 = a2 -% t4b
+
+    // Layer len = 2 (half 0: b0, b1; half 1: b2, b3)
+    val k2 = 64u64 + 4u64 * b
+    val w2a = Vec<U32, 4>(DSA_ZETA_S[k2], DSA_ZETA_S[k2], DSA_ZETA_S[k2 + 1u64], DSA_ZETA_S[k2 + 1u64])
+    val w2ash = Vec<U32, 4>(DSA_ZETA_S_SH[k2], DSA_ZETA_S_SH[k2], DSA_ZETA_S_SH[k2 + 1u64], DSA_ZETA_S_SH[k2 + 1u64])
+    val x2a = shuffle2(b0, b1, 0, 1, 4, 5)
+    val y2a = shuffle2(b0, b1, 2, 3, 6, 7)
+    val t2a = vDsaMul(y2a, w2a, w2ash)
+    val xp2a = x2a +% t2a; val xm2a = x2a -% t2a
+    val c0 = shuffle2(xp2a, xm2a, 0, 1, 4, 5)
+    val c1 = shuffle2(xp2a, xm2a, 2, 3, 6, 7)
+
+    val w2b = Vec<U32, 4>(DSA_ZETA_S[k2 + 2u64], DSA_ZETA_S[k2 + 2u64], DSA_ZETA_S[k2 + 3u64], DSA_ZETA_S[k2 + 3u64])
+    val w2bsh = Vec<U32, 4>(DSA_ZETA_S_SH[k2 + 2u64], DSA_ZETA_S_SH[k2 + 2u64], DSA_ZETA_S_SH[k2 + 3u64], DSA_ZETA_S_SH[k2 + 3u64])
+    val x2b = shuffle2(b2, b3, 0, 1, 4, 5)
+    val y2b = shuffle2(b2, b3, 2, 3, 6, 7)
+    val t2b = vDsaMul(y2b, w2b, w2bsh)
+    val xp2b = x2b +% t2b; val xm2b = x2b -% t2b
+    val c2 = shuffle2(xp2b, xm2b, 0, 1, 4, 5)
+    val c3 = shuffle2(xp2b, xm2b, 2, 3, 6, 7)
+
+    // Layer len = 1 + canonicalize
+    val k1 = 128u64 + 8u64 * b
+    val w1a = Vec<U32, 4>(DSA_ZETA_S[k1], DSA_ZETA_S[k1 + 1u64], DSA_ZETA_S[k1 + 2u64], DSA_ZETA_S[k1 + 3u64])
+    val w1ash = Vec<U32, 4>(DSA_ZETA_S_SH[k1], DSA_ZETA_S_SH[k1 + 1u64], DSA_ZETA_S_SH[k1 + 2u64], DSA_ZETA_S_SH[k1 + 3u64])
+    val x1a = shuffle2(c0, c1, 0, 2, 4, 6)
+    val y1a = shuffle2(c0, c1, 1, 3, 5, 7)
+    val t1a = vDsaMul(y1a, w1a, w1ash)
+    val xp1a = x1a +% t1a; val xm1a = x1a -% t1a
+    vDsaCanon(shuffle2(xp1a, xm1a, 0, 4, 1, 5)).store(a, off)
+    vDsaCanon(shuffle2(xp1a, xm1a, 2, 6, 3, 7)).store(a, off + 4u64)
+
+    val w1b = Vec<U32, 4>(DSA_ZETA_S[k1 + 4u64], DSA_ZETA_S[k1 + 5u64], DSA_ZETA_S[k1 + 6u64], DSA_ZETA_S[k1 + 7u64])
+    val w1bsh = Vec<U32, 4>(DSA_ZETA_S_SH[k1 + 4u64], DSA_ZETA_S_SH[k1 + 5u64], DSA_ZETA_S_SH[k1 + 6u64], DSA_ZETA_S_SH[k1 + 7u64])
+    val x1b = shuffle2(c2, c3, 0, 2, 4, 6)
+    val y1b = shuffle2(c2, c3, 1, 3, 5, 7)
+    val t1b = vDsaMul(y1b, w1b, w1bsh)
+    val xp1b = x1b +% t1b; val xm1b = x1b -% t1b
+    vDsaCanon(shuffle2(xp1b, xm1b, 0, 4, 1, 5)).store(a, off + 8u64)
+    vDsaCanon(shuffle2(xp1b, xm1b, 2, 6, 3, 7)).store(a, off + 12u64)
+  }
+}
+
+// ---- NEON SIMD Inverse NTT * 2^32 (FIPS 204 Algorithm 42, cancels 2^-32 of MontRed) ----
+
+private inline fun mldsaInvButterfly(x: Secret<Vec<U32, 4>>, y: Secret<Vec<U32, 4>>, k: U64): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  val index = k & 15u64
+  (x +% y, vDsaMul(x -% y, Vec<U32, 4>.splat(DSA_NZETA_S[index]), Vec<U32, 4>.splat(DSA_NZETA_S_SH[index])))
+}
+
+// Reverse the strided layers, preserving the reductions and final Montgomery scale.
+private fun mldsaOuterInvNtt(a: &mut Array<Secret<U32>, 256>) {
+  val scale = Vec<U32, 4>.splat(DSA_R_INV_F)
+  val scaleSh = Vec<U32, 4>.splat(DSA_R_INV_F_SH)
+  for (v in 0u64 until 4u64) {
+    val off = 4u64 * v
+    val x0 = Vec<U32, 4>.load(a, off)
+    val x1 = Vec<U32, 4>.load(a, off + 16u64)
+    val x2 = Vec<U32, 4>.load(a, off + 32u64)
+    val x3 = Vec<U32, 4>.load(a, off + 48u64)
+    val x4 = Vec<U32, 4>.load(a, off + 64u64)
+    val x5 = Vec<U32, 4>.load(a, off + 80u64)
+    val x6 = Vec<U32, 4>.load(a, off + 96u64)
+    val x7 = Vec<U32, 4>.load(a, off + 112u64)
+    val x8 = Vec<U32, 4>.load(a, off + 128u64)
+    val x9 = Vec<U32, 4>.load(a, off + 144u64)
+    val x10 = Vec<U32, 4>.load(a, off + 160u64)
+    val x11 = Vec<U32, 4>.load(a, off + 176u64)
+    val x12 = Vec<U32, 4>.load(a, off + 192u64)
+    val x13 = Vec<U32, 4>.load(a, off + 208u64)
+    val x14 = Vec<U32, 4>.load(a, off + 224u64)
+    val x15 = Vec<U32, 4>.load(a, off + 240u64)
+
+    // Butterfly length 16.
+    val (y0Sum, y1) = mldsaInvButterfly(x0, x1, 15u64)
+    val y0 = vDsaReduce32(y0Sum)
+    val (y2Sum, y3) = mldsaInvButterfly(x2, x3, 14u64)
+    val y2 = vDsaReduce32(y2Sum)
+    val (y4Sum, y5) = mldsaInvButterfly(x4, x5, 13u64)
+    val y4 = vDsaReduce32(y4Sum)
+    val (y6Sum, y7) = mldsaInvButterfly(x6, x7, 12u64)
+    val y6 = vDsaReduce32(y6Sum)
+    val (y8Sum, y9) = mldsaInvButterfly(x8, x9, 11u64)
+    val y8 = vDsaReduce32(y8Sum)
+    val (y10Sum, y11) = mldsaInvButterfly(x10, x11, 10u64)
+    val y10 = vDsaReduce32(y10Sum)
+    val (y12Sum, y13) = mldsaInvButterfly(x12, x13, 9u64)
+    val y12 = vDsaReduce32(y12Sum)
+    val (y14Sum, y15) = mldsaInvButterfly(x14, x15, 8u64)
+    val y14 = vDsaReduce32(y14Sum)
+
+    // Butterfly length 32.
+    val (z0, z2) = mldsaInvButterfly(y0, y2, 7u64)
+    val (z1, z3) = mldsaInvButterfly(y1, y3, 7u64)
+    val (z4, z6) = mldsaInvButterfly(y4, y6, 6u64)
+    val (z5, z7) = mldsaInvButterfly(y5, y7, 6u64)
+    val (z8, z10) = mldsaInvButterfly(y8, y10, 5u64)
+    val (z9, z11) = mldsaInvButterfly(y9, y11, 5u64)
+    val (z12, z14) = mldsaInvButterfly(y12, y14, 4u64)
+    val (z13, z15) = mldsaInvButterfly(y13, y15, 4u64)
+
+    // Butterfly length 64.
+    val (w0, w4) = mldsaInvButterfly(z0, z4, 3u64)
+    val (w1, w5) = mldsaInvButterfly(z1, z5, 3u64)
+    val (w2, w6) = mldsaInvButterfly(z2, z6, 3u64)
+    val (w3, w7) = mldsaInvButterfly(z3, z7, 3u64)
+    val (w8, w12) = mldsaInvButterfly(z8, z12, 2u64)
+    val (w9, w13) = mldsaInvButterfly(z9, z13, 2u64)
+    val (w10, w14) = mldsaInvButterfly(z10, z14, 2u64)
+    val (w11, w15) = mldsaInvButterfly(z11, z15, 2u64)
+
+    // Butterfly length 128.
+    val (u0, u8) = mldsaInvButterfly(w0, w8, 1u64)
+    val (u1, u9) = mldsaInvButterfly(w1, w9, 1u64)
+    val (u2, u10) = mldsaInvButterfly(w2, w10, 1u64)
+    val (u3, u11) = mldsaInvButterfly(w3, w11, 1u64)
+    val (u4, u12) = mldsaInvButterfly(w4, w12, 1u64)
+    val (u5, u13) = mldsaInvButterfly(w5, w13, 1u64)
+    val (u6, u14) = mldsaInvButterfly(w6, w14, 1u64)
+    val (u7, u15) = mldsaInvButterfly(w7, w15, 1u64)
+
+    vDsaCanon(vDsaMul(u0, scale, scaleSh)).store(a, off)
+    vDsaCanon(vDsaMul(u1, scale, scaleSh)).store(a, off + 16u64)
+    vDsaCanon(vDsaMul(u2, scale, scaleSh)).store(a, off + 32u64)
+    vDsaCanon(vDsaMul(u3, scale, scaleSh)).store(a, off + 48u64)
+    vDsaCanon(vDsaMul(u4, scale, scaleSh)).store(a, off + 64u64)
+    vDsaCanon(vDsaMul(u5, scale, scaleSh)).store(a, off + 80u64)
+    vDsaCanon(vDsaMul(u6, scale, scaleSh)).store(a, off + 96u64)
+    vDsaCanon(vDsaMul(u7, scale, scaleSh)).store(a, off + 112u64)
+    vDsaCanon(vDsaMul(u8, scale, scaleSh)).store(a, off + 128u64)
+    vDsaCanon(vDsaMul(u9, scale, scaleSh)).store(a, off + 144u64)
+    vDsaCanon(vDsaMul(u10, scale, scaleSh)).store(a, off + 160u64)
+    vDsaCanon(vDsaMul(u11, scale, scaleSh)).store(a, off + 176u64)
+    vDsaCanon(vDsaMul(u12, scale, scaleSh)).store(a, off + 192u64)
+    vDsaCanon(vDsaMul(u13, scale, scaleSh)).store(a, off + 208u64)
+    vDsaCanon(vDsaMul(u14, scale, scaleSh)).store(a, off + 224u64)
+    vDsaCanon(vDsaMul(u15, scale, scaleSh)).store(a, off + 240u64)
+  }
+}
+
+fun dsaInvNttMont(a: &mut Array<Secret<U32>, 256>) {
+  // Fused layers len = 1, 2, 4, 8 in 4 Vec<U32, 4> registers (16 coeffs per iteration!)
+  for (b in 0u64 until 16u64) {
+    val off = 16u64 * b
+    val v0 = Vec<U32, 4>.load(a, off)
+    val v1 = Vec<U32, 4>.load(a, off + 4u64)
+    val v2 = Vec<U32, 4>.load(a, off + 8u64)
+    val v3 = Vec<U32, 4>.load(a, off + 12u64)
+
+    // Layer len = 1
+    val k1 = 255u64 - 8u64 * b
+    val w1a = Vec<U32, 4>(DSA_NZETA_S[k1], DSA_NZETA_S[k1 - 1u64], DSA_NZETA_S[k1 - 2u64], DSA_NZETA_S[k1 - 3u64])
+    val w1ash = Vec<U32, 4>(DSA_NZETA_S_SH[k1], DSA_NZETA_S_SH[k1 - 1u64], DSA_NZETA_S_SH[k1 - 2u64], DSA_NZETA_S_SH[k1 - 3u64])
+    val x1a = shuffle2(v0, v1, 0, 2, 4, 6)
+    val y1a = shuffle2(v0, v1, 1, 3, 5, 7)
+    val s1a = x1a +% y1a; val d1a = vDsaMul(x1a -% y1a, w1a, w1ash)
+    val u0 = shuffle2(s1a, d1a, 0, 4, 1, 5)
+    val u1 = shuffle2(s1a, d1a, 2, 6, 3, 7)
+
+    val w1b = Vec<U32, 4>(DSA_NZETA_S[k1 - 4u64], DSA_NZETA_S[k1 - 5u64], DSA_NZETA_S[k1 - 6u64], DSA_NZETA_S[k1 - 7u64])
+    val w1bsh = Vec<U32, 4>(DSA_NZETA_S_SH[k1 - 4u64], DSA_NZETA_S_SH[k1 - 5u64], DSA_NZETA_S_SH[k1 - 6u64], DSA_NZETA_S_SH[k1 - 7u64])
+    val x1b = shuffle2(v2, v3, 0, 2, 4, 6)
+    val y1b = shuffle2(v2, v3, 1, 3, 5, 7)
+    val s1b = x1b +% y1b; val d1b = vDsaMul(x1b -% y1b, w1b, w1bsh)
+    val u2 = shuffle2(s1b, d1b, 0, 4, 1, 5)
+    val u3 = shuffle2(s1b, d1b, 2, 6, 3, 7)
+
+    // Layer len = 2
+    val k2 = 127u64 - 4u64 * b
+    val w2a = Vec<U32, 4>(DSA_NZETA_S[k2], DSA_NZETA_S[k2], DSA_NZETA_S[k2 - 1u64], DSA_NZETA_S[k2 - 1u64])
+    val w2ash = Vec<U32, 4>(DSA_NZETA_S_SH[k2], DSA_NZETA_S_SH[k2], DSA_NZETA_S_SH[k2 - 1u64], DSA_NZETA_S_SH[k2 - 1u64])
+    val x2a = shuffle2(u0, u1, 0, 1, 4, 5)
+    val y2a = shuffle2(u0, u1, 2, 3, 6, 7)
+    val s2a = x2a +% y2a; val d2a = vDsaMul(x2a -% y2a, w2a, w2ash)
+    val p0 = shuffle2(s2a, d2a, 0, 1, 4, 5)
+    val p1 = shuffle2(s2a, d2a, 2, 3, 6, 7)
+
+    val w2b = Vec<U32, 4>(DSA_NZETA_S[k2 - 2u64], DSA_NZETA_S[k2 - 2u64], DSA_NZETA_S[k2 - 3u64], DSA_NZETA_S[k2 - 3u64])
+    val w2bsh = Vec<U32, 4>(DSA_NZETA_S_SH[k2 - 2u64], DSA_NZETA_S_SH[k2 - 2u64], DSA_NZETA_S_SH[k2 - 3u64], DSA_NZETA_S_SH[k2 - 3u64])
+    val x2b = shuffle2(u2, u3, 0, 1, 4, 5)
+    val y2b = shuffle2(u2, u3, 2, 3, 6, 7)
+    val s2b = x2b +% y2b; val d2b = vDsaMul(x2b -% y2b, w2b, w2bsh)
+    val p2 = shuffle2(s2b, d2b, 0, 1, 4, 5)
+    val p3 = shuffle2(s2b, d2b, 2, 3, 6, 7)
+
+    // Layer len = 4
+    val k4 = 63u64 - 2u64 * b
+    val w4a = Vec<U32, 4>.splat(DSA_NZETA_S[k4])
+    val w4ash = Vec<U32, 4>.splat(DSA_NZETA_S_SH[k4])
+    val w4b = Vec<U32, 4>.splat(DSA_NZETA_S[k4 - 1u64])
+    val w4bsh = Vec<U32, 4>.splat(DSA_NZETA_S_SH[k4 - 1u64])
+    val q0 = p0 +% p1; val q1 = vDsaMul(p0 -% p1, w4a, w4ash)
+    val q2 = p2 +% p3; val q3 = vDsaMul(p2 -% p3, w4b, w4bsh)
+
+    // Layer len = 8
+    val k8 = 31u64 - b
+    val w8 = Vec<U32, 4>.splat(DSA_NZETA_S[k8])
+    val w8sh = Vec<U32, 4>.splat(DSA_NZETA_S_SH[k8])
+    (q0 +% q2).store(a, off)
+    (q1 +% q3).store(a, off + 4u64)
+    vDsaMul(q0 -% q2, w8, w8sh).store(a, off + 8u64)
+    vDsaMul(q1 -% q3, w8, w8sh).store(a, off + 12u64)
+  }
+  mldsaOuterInvNtt(a)
+}
+
+// ---- Vectorized PointwiseMul / MulAcc / Add / Sub ----
+
+private inline fun vDsaMontRed4(lo: Secret<Vec<U64, 2>>, hi: Secret<Vec<U64, 2>>): Secret<Vec<U32, 4>> {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  val qinv = Vec<U32, 4>.splat(DSA_QINV_NEG)
+  val lo32 = Vec<U32, 4>.from(lo)
+  val hi32 = Vec<U32, 4>.from(hi)
+  val pLow = shuffle2(lo32, hi32, 0, 2, 4, 6)
+  val m = pLow *% qinv
+  val sLo = lo +% mulWideLo(m, qv)
+  val sHi = hi +% mulWideHi(m, qv)
+  val r = shuffle2(Vec<U32, 4>.from(sLo), Vec<U32, 4>.from(sHi), 1, 3, 5, 7)
+  val t = r -% qv
+  t +% (qv & sar(t, 31))
+}
+
+fun dsaMulAcc(
+  acc: &mut Array<Secret<U64>, 256>,
+  a: &Array<Secret<U32>, 256>,
+  b: &Array<Secret<U32>, 256>
+) {
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val av = Vec<U32, 4>.load(a, off)
+    val bv = Vec<U32, 4>.load(b, off)
+    val lo = mulWideLo(av, bv)
+    val hi = mulWideHi(av, bv)
+    (Vec<U64, 2>.load(acc, off) +% lo).store(acc, off)
+    (Vec<U64, 2>.load(acc, off + 2u64) +% hi).store(acc, off + 2u64)
+  }
+}
+
+fun dsaAccReduce(r: &mut Array<Secret<U32>, 256>, acc: &Array<Secret<U64>, 256>) {
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val lo = Vec<U64, 2>.load(acc, off)
+    val hi = Vec<U64, 2>.load(acc, off + 2u64)
+    vDsaMontRed4(lo, hi).store(r, off)
+  }
+}
+
+fun dsaPointwiseMont(
+  r: &mut Array<Secret<U32>, 256>,
+  a: &Array<Secret<U32>, 256>,
+  b: &Array<Secret<U32>, 256>
+) {
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val av = Vec<U32, 4>.load(a, off)
+    val bv = Vec<U32, 4>.load(b, off)
+    vDsaMontRed4(mulWideLo(av, bv), mulWideHi(av, bv)).store(r, off)
+  }
+}
+
+fun dsaPolyAdd(r: &mut Array<Secret<U32>, 256>, a: &Array<Secret<U32>, 256>) {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val s = Vec<U32, 4>.load(r, off) +% Vec<U32, 4>.load(a, off)
+    val t = s -% qv
+    (t +% (qv & sar(t, 31))).store(r, off)
+  }
+}
+
+fun dsaPolySub(
+  r: &mut Array<Secret<U32>, 256>,
+  a: &Array<Secret<U32>, 256>,
+  b: &Array<Secret<U32>, 256>
+) {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val d = Vec<U32, 4>.load(a, off) -% Vec<U32, 4>.load(b, off)
+    (d +% (qv & sar(d, 31))).store(r, off)
+  }
+}
+
+fun dsaPolySubInPlace(
+  r: &mut Array<Secret<U32>, 256>,
+  b: &Array<Secret<U32>, 256>
+) {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val d = Vec<U32, 4>.load(r, off) -% Vec<U32, 4>.load(b, off)
+    (d +% (qv & sar(d, 31))).store(r, off)
+  }
+}
+
+// ---- FIPS 204 Rounding: Power2Round, Decompose, MakeHint, UseHint, InfNorm ----
+
+// Power2Round(r) for canonical r in [0, q): returns (r1 in [0, 1023], r0_modq in [0, q)).
+inline fun dsaPower2Round(r: Secret<U32>): (Secret<U32>, Secret<U32>) {
+  val r1 = (r +% 4095u32) >> 13
+  val d = r -% (r1 << 13)
+  val r0 = d +% (DSA_Q & (0u32 -% (d >> 31)))
+  (r1, r0)
+}
+
+// Decompose(r) for gamma2 = (q-1)/88 = 95232 (ML-DSA-44): returns (r1 in [0, 43], r0_signed as U32 two's complement).
+inline fun dsaDecompose44(r: Secret<U32>): (Secret<U32>, Secret<U32>) {
+  val t0 = (r +% 127u32) >> 7
+  val t1 = (t0 *% 11275u32 +% 8388608u32) >> 24
+  val mask = 0u32 -% ((43u32 -% t1) >> 31)
+  val r1 = t1 ^ (mask & t1)
+  val a0 = r -% r1 *% 190464u32
+  val hmask = 0u32 -% ((DSA_Q_HALF -% a0) >> 31)
+  val r0 = a0 -% (hmask & DSA_Q)
+  (r1, r0)
+}
+
+// Decompose(r) for gamma2 = (q-1)/32 = 261888 (ML-DSA-65 and ML-DSA-87): returns (r1 in [0, 15], r0_signed as U32).
+inline fun dsaDecompose65(r: Secret<U32>): (Secret<U32>, Secret<U32>) {
+  val t0 = (r +% 127u32) >> 7
+  val r1 = ((t0 *% 1025u32 +% 2097152u32) >> 22) & 15u32
+  val a0 = r -% r1 *% 523776u32
+  val hmask = 0u32 -% ((DSA_Q_HALF -% a0) >> 31)
+  val r0 = a0 -% (hmask & DSA_Q)
+  (r1, r0)
+}
+
+// ---- Vectorized polynomial Decompose, HighBits, MakeHint, and Infinity-Norm (0 per-coeff barriers!) ----
+
+private inline fun vDecompose44(r: Secret<Vec<U32, 4>>): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  val t0 = (r +% Vec<U32, 4>.splat(127u32)) >> 7
+  val t1 = (t0 *% Vec<U32, 4>.splat(11275u32) +% Vec<U32, 4>.splat(8388608u32)) >> 24
+  val m = sar(Vec<U32, 4>.splat(43u32) -% t1, 31)
+  val r1 = t1 & ~m
+  val a0 = r -% r1 *% Vec<U32, 4>.splat(190464u32)
+  val hm = sar(Vec<U32, 4>.splat(DSA_Q_HALF) -% a0, 31)
+  val r0 = a0 -% (hm & Vec<U32, 4>.splat(DSA_Q))
+  (r1, r0)
+}
+
+private inline fun vDecompose65(r: Secret<Vec<U32, 4>>): (Secret<Vec<U32, 4>>, Secret<Vec<U32, 4>>) {
+  val t0 = (r +% Vec<U32, 4>.splat(127u32)) >> 7
+  val r1 = ((t0 *% Vec<U32, 4>.splat(1025u32) +% Vec<U32, 4>.splat(2097152u32)) >> 22) & Vec<U32, 4>.splat(15u32)
+  val a0 = r -% r1 *% Vec<U32, 4>.splat(523776u32)
+  val hm = sar(Vec<U32, 4>.splat(DSA_Q_HALF) -% a0, 31)
+  val r0 = a0 -% (hm & Vec<U32, 4>.splat(DSA_Q))
+  (r1, r0)
+}
+
+// UseHint on four canonical coefficients. The hint lanes are either zero or one.
+inline fun dsaUseHint44(hint: Vec<U32, 4>, r: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  val zero = Vec<U32, 4>.splat(0u32)
+  val one = Vec<U32, 4>.splat(1u32)
+  val last = Vec<U32, 4>.splat(43u32)
+  val (hi, lo) = vDecompose44(r)
+  val up = (hi +% one) & ~hi.eq(last)
+  val down = blend(hi.eq(zero), last, hi -% one)
+  blend(hint.eq(zero), hi, blend(zero.ltS(lo), up, down))
+}
+
+inline fun dsaUseHint65(hint: Vec<U32, 4>, r: Secret<Vec<U32, 4>>): Secret<Vec<U32, 4>> {
+  val zero = Vec<U32, 4>.splat(0u32)
+  val one = Vec<U32, 4>.splat(1u32)
+  val (hi, lo) = vDecompose65(r)
+  val delta = blend(zero.ltS(lo), one, zero -% one) & ~hint.eq(zero)
+  (hi +% delta) & Vec<U32, 4>.splat(15u32)
+}
+
+fun dsaHighBits44Poly(w1: &mut Array<Secret<U32>, 256>, w: &Array<Secret<U32>, 256>) {
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val (hi, _) = vDecompose44(Vec<U32, 4>.load(w, off))
+    hi.store(w1, off)
+  }
+}
+
+fun dsaHighBits65Poly(w1: &mut Array<Secret<U32>, 256>, w: &Array<Secret<U32>, 256>) {
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val (hi, _) = vDecompose65(Vec<U32, 4>.load(w, off))
+    hi.store(w1, off)
+  }
+}
+
+// Decompose polynomial `w` -> store HighBits in `v1` and check ||LowBits||_inf >= bound in one pass!
+fun dsaDecompose44ChkNorm(
+  v1: &mut Array<Secret<U32>, 256>,
+  w: &Array<Secret<U32>, 256>,
+  bound: U32
+): Secret<U32> {
+  var mx: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0u32)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val (hi, lo) = vDecompose44(Vec<U32, 4>.load(w, off))
+    hi.store(v1, off)
+    val neg = sar(lo, 31)
+    val ax = (lo ^ neg) -% neg
+    mx = max(mx, ax)
+  }
+  (maxLane(mx) >= bound).toU32()
+}
+
+fun dsaDecompose65ChkNorm(
+  v1: &mut Array<Secret<U32>, 256>,
+  w: &Array<Secret<U32>, 256>,
+  bound: U32
+): Secret<U32> {
+  var mx: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0u32)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val (hi, lo) = vDecompose65(Vec<U32, 4>.load(w, off))
+    hi.store(v1, off)
+    val neg = sar(lo, 31)
+    val ax = (lo ^ neg) -% neg
+    mx = max(mx, ax)
+  }
+  (maxLane(mx) >= bound).toU32()
+}
+
+// Vectorized MakeHint for one polynomial: compares HighBits(r) != v1, writes 0/1 to `h`, returns hint count.
+fun dsaMakeHint44Poly(
+  h: &mut Array<Secret<U8>, 256>,
+  r: &Array<Secret<U32>, 256>,
+  v1: &Array<Secret<U32>, 256>
+): Secret<U32> {
+  val one = Vec<U32, 4>.splat(1u32)
+  var cnt: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0u32)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val (r1, _) = vDecompose44(Vec<U32, 4>.load(r, off))
+    val hb = ~r1.eq(Vec<U32, 4>.load(v1, off)) & one
+    cnt = cnt +% hb
+    h[off] = hb.lane(0).truncU8()
+    h[off + 1u64] = hb.lane(1).truncU8()
+    h[off + 2u64] = hb.lane(2).truncU8()
+    h[off + 3u64] = hb.lane(3).truncU8()
+  }
+  cnt.lane(0) +% cnt.lane(1) +% cnt.lane(2) +% cnt.lane(3)
+}
+
+fun dsaMakeHint65Poly(
+  h: &mut Array<Secret<U8>, 256>,
+  r: &Array<Secret<U32>, 256>,
+  v1: &Array<Secret<U32>, 256>
+): Secret<U32> {
+  val one = Vec<U32, 4>.splat(1u32)
+  var cnt: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0u32)
+  for (v in 0u64 until 64u64) {
+    val off = 4u64 * v
+    val (r1, _) = vDecompose65(Vec<U32, 4>.load(r, off))
+    val hb = ~r1.eq(Vec<U32, 4>.load(v1, off)) & one
+    cnt = cnt +% hb
+    h[off] = hb.lane(0).truncU8()
+    h[off + 1u64] = hb.lane(1).truncU8()
+    h[off + 2u64] = hb.lane(2).truncU8()
+    h[off + 3u64] = hb.lane(3).truncU8()
+  }
+  cnt.lane(0) +% cnt.lane(1) +% cnt.lane(2) +% cnt.lane(3)
+}
+
+// Constant-time vectorized infinity-norm check on canonical polynomial `p` in [0, q):
+// returns Secret<U32> nonzero iff some coeff has |coeff mod+- q| >= bound (0 per-coeff barriers).
+fun dsaChkNorm(p: &Array<Secret<U32>, 256>, bound: U32): Secret<U32> {
+  val qv = Vec<U32, 4>.splat(DSA_Q)
+  var mx: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0u32)
+  for (v in 0u64 until 64u64) {
+    val x = Vec<U32, 4>.load(p, 4u64 * v)
+    val ax = min(x, qv -% x)
+    mx = max(mx, ax)
+  }
+  (maxLane(mx) >= bound).toU32()
+}
+
+fun dsaChkNormSigned(r0: &Array<Secret<U32>, 256>, bound: U32): Secret<U32> {
+  var mx: Secret<Vec<U32, 4>> = Vec<U32, 4>.splat(0u32)
+  for (v in 0u64 until 64u64) {
+    val x = Vec<U32, 4>.load(r0, 4u64 * v)
+    val neg = sar(x, 31)
+    val ax = (x ^ neg) -% neg
+    mx = max(mx, ax)
+  }
+  (maxLane(mx) >= bound).toU32()
+}
+
+// ---- Rejection sampling: RejNTTPoly (1x, 2x), RejBoundedPoly (eta=2, eta=4), SampleInBall ----
+
+private inline fun dsaRejNttFour(t: &mut Array<U32, 320>, bytes: Vec<U8, 16>, n: U64): U64 {
+  // Four little-endian 23-bit candidates in the first 12 bytes.
+  val padded = bytes.shuffle(0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11)
+  val candidates = Vec<U32, 4>.from(padded) & Vec<U32, 4>.splat(0x7FFFFFu32)
+  val accepted = candidates.lt(Vec<U32, 4>.splat(DSA_Q))
+  // At most 56 candidates are appended to an initial count below 256.
+  if (n <= 316u64) {
+    if (allNonZero(accepted)) {
+      candidates.store(t, n)
+      return n + 4u64
+    }
+    val mask = maskBits(Vec<U8, 16>.from(accepted))
+    val (packed, count) = compressLanes(Vec<U8, 16>.from(candidates), mask)
+    Vec<U32, 4>.from(packed).store(t, n)
+    return n + (count >> 2)
+  }
+  n
+}
+
+private fun dsaRejNttBlock(t: &mut Array<U32, 320>, buf: &Array<U8, 168>, n0: U64): U64 {
+  var n = n0
+  for (i in 0u64 until 13u64) {
+    n = dsaRejNttFour(t, Vec<U8, 16>.load(buf, 12u64 * i), n)
+  }
+  // The last group starts at byte 156. Read the final 16 bytes in bounds.
+  val tail = Vec<U8, 16>.load(buf, 152u64).shuffle(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0)
+  dsaRejNttFour(t, tail, n)
+}
+
+private fun dsaSampleNtt2Buf(
+  t0: &mut Array<U32, 320>,
+  t1: &mut Array<U32, 320>,
+  rho: &Array<U8, 32>,
+  s0: U8,
+  r0: U8,
+  s1: U8,
+  r1: U8
+): Bool {
+  var seed0: Array<U8, 34> = [0u8; 34]
+  var seed1: Array<U8, 34> = [0u8; 34]
+  seed0.sub(0u64, 32u64).copyFrom(rho)
+  seed1.sub(0u64, 32u64).copyFrom(rho)
+  seed0[32] = s0; seed0[33] = r0
+  seed1[32] = s1; seed1[33] = r1
+  var st0: Array<U64, 25> = [0u64; 25]
+  var st1: Array<U64, 25> = [0u64; 25]
+  var buf0: Array<U8, 168> = [0u8; 168]
+  var buf1: Array<U8, 168> = [0u8; 168]
+  shake128Start34(st0, seed0)
+  shake128Start34(st1, seed1)
+  var n0 = 0u64
+  var n1 = 0u64
+  // Six SHAKE128 blocks meet the FIPS 204 Appendix C minimum.
+  for (blk in 0u64 until 6u64) {
+    shake128Block2(st0, st1, buf0, buf1)
+    if (n0 < 256u64) { n0 = dsaRejNttBlock(t0, buf0, n0) }
+    if (n1 < 256u64) { n1 = dsaRejNttBlock(t1, buf1, n1) }
+    if (n0 >= 256u64 && n1 >= 256u64) { return true }
+  }
+  false
+}
+
+// Evaluate two adjacent rows of A * v in NTT order. Each pair of SHAKE128
+// streams shares a column, so the two products also share the input polynomial.
+fun dsaExpandMulPair(
+  out: &mut Array<Secret<U32>, 512>,
+  v: &Slice<Secret<U32>>,
+  rho: &Array<U8, 32>,
+  row: U8
+): Bool {
+  var a0: Array<U32, 320> = [0u32; 320]
+  var a1: Array<U32, 320> = [0u32; 320]
+  var acc0: Array<Secret<U64>, 256> = [0u64; 256]
+  var acc1: Array<Secret<U64>, 256> = [0u64; 256]
+  for (col, poly in v.chunksExact(256)) {
+    val nonce = col.truncU8()
+    if (!dsaSampleNtt2Buf(a0, a1, rho, nonce, row, nonce, row +% 1u8)) { return false }
+    dsaMulAcc(acc0, a0.sub(0u64, 256u64), poly)
+    dsaMulAcc(acc1, a1.sub(0u64, 256u64), poly)
+  }
+  dsaAccReduce(out.sub(0u64, 256u64), acc0)
+  dsaAccReduce(out.sub(256u64, 256u64), acc1)
+  true
+}
+
+private fun dsaSampleNtt3Buf(
+  t0: &mut Array<U32, 320>,
+  t1: &mut Array<U32, 320>,
+  t2: &mut Array<U32, 320>,
+  rho: &Array<U8, 32>,
+  col0: U8, row0: U8,
+  col1: U8, row1: U8,
+  col2: U8, row2: U8
+): Bool {
+  var seed: Array<U8, 34> = [0u8; 34]
+  seed.sub(0u64, 32u64).copyFrom(rho)
+  var st0: Array<U64, 25> = [0u64; 25]
+  var st1: Array<U64, 25> = [0u64; 25]
+  var st2: Array<U64, 25> = [0u64; 25]
+  seed[32] = col0; seed[33] = row0
+  shake128Start34(st0, seed)
+  seed[32] = col1; seed[33] = row1
+  shake128Start34(st1, seed)
+  seed[32] = col2; seed[33] = row2
+  shake128Start34(st2, seed)
+  var buf0: Array<U8, 168> = [0u8; 168]
+  var buf1: Array<U8, 168> = [0u8; 168]
+  var buf2: Array<U8, 168> = [0u8; 168]
+  var n0 = 0u64
+  var n1 = 0u64
+  var n2 = 0u64
+  // Six SHAKE128 blocks meet the FIPS 204 Appendix C minimum.
+  for (blk in 0u64 until 6u64) {
+    shake128Block3(st0, st1, st2, buf0, buf1, buf2)
+    if (n0 < 256u64) { n0 = dsaRejNttBlock(t0, buf0, n0) }
+    if (n1 < 256u64) { n1 = dsaRejNttBlock(t1, buf1, n1) }
+    if (n2 < 256u64) { n2 = dsaRejNttBlock(t2, buf2, n2) }
+    if (n0 >= 256u64 && n1 >= 256u64 && n2 >= 256u64) { return true }
+  }
+  false
+}
+
+fun dsaExpandMulTriple(
+  out: &mut Array<Secret<U32>, 768>,
+  v: &Slice<Secret<U32>>,
+  rho: &Array<U8, 32>,
+  row: U8
+): Bool {
+  var a0: Array<U32, 320> = [0u32; 320]
+  var a1: Array<U32, 320> = [0u32; 320]
+  var a2: Array<U32, 320> = [0u32; 320]
+  var acc0: Array<Secret<U64>, 256> = [0u64; 256]
+  var acc1: Array<Secret<U64>, 256> = [0u64; 256]
+  var acc2: Array<Secret<U64>, 256> = [0u64; 256]
+  for (col, poly in v.chunksExact(256)) {
+    val nonce = col.truncU8()
+    if (!dsaSampleNtt3Buf(a0, a1, a2, rho, nonce, row, nonce, row +% 1u8, nonce, row +% 2u8)) { return false }
+    dsaMulAcc(acc0, a0.sub(0u64, 256u64), poly)
+    dsaMulAcc(acc1, a1.sub(0u64, 256u64), poly)
+    dsaMulAcc(acc2, a2.sub(0u64, 256u64), poly)
+  }
+  dsaAccReduce(out.sub(0u64, 256u64), acc0)
+  dsaAccReduce(out.sub(256u64, 256u64), acc1)
+  dsaAccReduce(out.sub(512u64, 256u64), acc2)
+  true
+}
+
+// RejBoundedPoly for eta = 2 (ML-DSA-44 & ML-DSA-87). Only the acceptance predicate
+// `z < 15` is declassified; accepted nibbles and coefficients remain `Secret<..>`.
+private fun dsaRejEta2Block(p: &mut Array<Secret<U32>, 256>, buf: &Array<Secret<U8>, 136>, n0: U64): U64 {
+  var n = n0
+  for (i in 0u64 until 136u64) {
+    val b = buf[i]
+    val z0 = b & 15u8
+    val z1 = b >> 4
+    if (n < 256u64 && declassify(z0 < 15u8)) {
+      val v = z0.toU32()
+      val rem = v -% ((v *% 205u32) >> 10) *% 5u32
+      p[n] = dsaCsub(2u32 +% DSA_Q -% rem)
+      n = n +% 1u64
+    }
+    if (n < 256u64 && declassify(z1 < 15u8)) {
+      val v = z1.toU32()
+      val rem = v -% ((v *% 205u32) >> 10) *% 5u32
+      p[n] = dsaCsub(2u32 +% DSA_Q -% rem)
+      n = n +% 1u64
+    }
+  }
+  n
+}
+
+// RejBoundedPoly for eta = 4 (ML-DSA-65). Only `z < 9` is declassified.
+private fun dsaRejEta4Block(p: &mut Array<Secret<U32>, 256>, buf: &Array<Secret<U8>, 136>, n0: U64): U64 {
+  var n = n0
+  for (i in 0u64 until 136u64) {
+    val b = buf[i]
+    val z0 = b & 15u8
+    val z1 = b >> 4
+    if (n < 256u64 && declassify(z0 < 9u8)) {
+      p[n] = dsaCsub(4u32 +% DSA_Q -% z0.toU32())
+      n = n +% 1u64
+    }
+    if (n < 256u64 && declassify(z1 < 9u8)) {
+      p[n] = dsaCsub(4u32 +% DSA_Q -% z1.toU32())
+      n = n +% 1u64
+    }
+  }
+  n
+}
+
+fun dsaSampleEta2x2(
+  p0: &mut Array<Secret<U32>, 256>,
+  p1: &mut Array<Secret<U32>, 256>,
+  rhoPrime: &Array<Secret<U8>, 64>,
+  nonce0: U16,
+  nonce1: U16
+) {
+  var s0: Array<Secret<U64>, 25> = [0u64; 25]
+  var s1: Array<Secret<U64>, 25> = [0u64; 25]
+  var b0: Array<Secret<U8>, 136> = [0u8; 136]
+  var b1: Array<Secret<U8>, 136> = [0u8; 136]
+  shake256StartSecret66(s0, rhoPrime, nonce0)
+  shake256StartSecret66(s1, rhoPrime, nonce1)
+  var n0 = 0u64
+  var n1 = 0u64
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    shake256Block2Secret(s0, s1, b0, b1)
+    if (n0 < 256u64) { n0 = dsaRejEta2Block(p0, b0, n0) }
+    if (n1 < 256u64) { n1 = dsaRejEta2Block(p1, b1, n1) }
+    if (n0 >= 256u64 && n1 >= 256u64) { return }
+  }
+}
+
+fun dsaSampleEta2(p: &mut Array<Secret<U32>, 256>, rhoPrime: &Array<Secret<U8>, 64>, nonce: U16) {
+  var s: Array<Secret<U64>, 25> = [0u64; 25]
+  var b: Array<Secret<U8>, 136> = [0u8; 136]
+  shake256StartSecret66(s, rhoPrime, nonce)
+  var n = 0u64
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    shake256BlockSecret(s, b)
+    n = dsaRejEta2Block(p, b, n)
+    if (n >= 256u64) { return }
+  }
+}
+
+fun dsaSampleEta4x2(
+  p0: &mut Array<Secret<U32>, 256>,
+  p1: &mut Array<Secret<U32>, 256>,
+  rhoPrime: &Array<Secret<U8>, 64>,
+  nonce0: U16,
+  nonce1: U16
+) {
+  var s0: Array<Secret<U64>, 25> = [0u64; 25]
+  var s1: Array<Secret<U64>, 25> = [0u64; 25]
+  var b0: Array<Secret<U8>, 136> = [0u8; 136]
+  var b1: Array<Secret<U8>, 136> = [0u8; 136]
+  shake256StartSecret66(s0, rhoPrime, nonce0)
+  shake256StartSecret66(s1, rhoPrime, nonce1)
+  var n0 = 0u64
+  var n1 = 0u64
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    shake256Block2Secret(s0, s1, b0, b1)
+    if (n0 < 256u64) { n0 = dsaRejEta4Block(p0, b0, n0) }
+    if (n1 < 256u64) { n1 = dsaRejEta4Block(p1, b1, n1) }
+    if (n0 >= 256u64 && n1 >= 256u64) { return }
+  }
+}
+
+fun dsaSampleEta4(p: &mut Array<Secret<U32>, 256>, rhoPrime: &Array<Secret<U8>, 64>, nonce: U16) {
+  var s: Array<Secret<U64>, 25> = [0u64; 25]
+  var b: Array<Secret<U8>, 136> = [0u8; 136]
+  shake256StartSecret66(s, rhoPrime, nonce)
+  var n = 0u64
+  for (blk in 0u64 until 0xFFFFFFFFu64) {
+    shake256BlockSecret(s, b)
+    n = dsaRejEta4Block(p, b, n)
+    if (n >= 256u64) { return }
+  }
+}
+
+// SampleInBall (FIPS 204 Algorithm 29): public c_tilde -> polynomial c in {0, 1, q-1}^256 with weight tau.
+fun dsaSampleInBall(c: &mut Array<U32, 256>, cTilde: &Bytes, tau: U64): Bool {
+  c.fill(0u32)
+  var st: Array<U64, 25> = [0u64; 25]
+  var buf: Array<U8, 136> = [0u8; 136]
+  shake256StartPublic(st, cTilde)
+  shake256Block(st, buf)
+  var signs = buf.loadLe64(0u64)
+  var pos = 8u64
+  // Two SHAKE256 blocks exceed the 221-byte minimum cap in FIPS 204 Appendix C.
+  var left = 264u64
+  val start = if (tau <= 256u64) { 256u64 - tau } else { 256u64 }
+  for (i in start until 256u64) {
+    var j = 256u64
+    for (step in 0u64 until 264u64) {
+      if (left == 0u64) { return false }
+      left = left -% 1u64
+      if (pos >= 136u64) {
+        shake256Block(st, buf)
+        pos = 0u64
+      }
+      val b = buf[pos].toU64()
+      pos = pos +% 1u64
+      if (b <= i) {
+        j = b
+        break
+      }
+    }
+    if (j >= 256u64) { return false }
+    c[i] = c[j]
+    c[j] = if ((signs & 1u64) == 0u64) { 1u32 } else { DSA_Q - 1u32 }
+    signs = signs >> 1
+  }
+  true
+}
+
+// ---- Bit-packing & unpacking (t1, t0, eta2, eta4, gamma1=2^17, gamma1=2^19, w1) ----
+
+fun dsaPackT1(out: &mut Array<U8, 320>, p: &Array<U32, 256>) {
+  for (i in 0u64 until 64u64) {
+    val t0 = p[4u64 * i]
+    val t1 = p[4u64 * i + 1u64]
+    val t2 = p[4u64 * i + 2u64]
+    val t3 = p[4u64 * i + 3u64]
+    val o = 5u64 * i
+    out[o] = t0.truncU8()
+    out[o + 1u64] = ((t0 >> 8) | (t1 << 2)).truncU8()
+    out[o + 2u64] = ((t1 >> 6) | (t2 << 4)).truncU8()
+    out[o + 3u64] = ((t2 >> 4) | (t3 << 6)).truncU8()
+    out[o + 4u64] = (t3 >> 2).truncU8()
+  }
+}
+
+private inline fun vDsaUnpackT1Shift13(bytes: Vec<U8, 16>): Vec<U32, 4> {
+  val zero = Vec<U8, 16>.splat(0u8)
+  val words = Vec<U32, 4>.from(shuffle2(bytes, zero, 0, 1, 16, 16, 1, 2, 16, 16, 2, 3, 16, 16, 3, 4, 16, 16))
+  val shift = Vec<U32, 4>(8192u32, 2048u32, 512u32, 128u32)
+  (words *% shift) & Vec<U32, 4>.splat(0x7FE000u32)
+}
+
+fun dsaUnpackT1Shift13(p: &mut Array<Secret<U32>, 256>, b: &Array<U8, 320>) {
+  for (i in 0u64 until 61u64) {
+    vDsaUnpackT1Shift13(Vec<U8, 16>.load(b, 5u64 * i)).store(p, 4u64 * i)
+  }
+  for (i in 61u64 until 64u64) {
+    vDsaUnpackT1Shift13(Vec<U8, 16>.loadPartial(b, 5u64 * i, 5u64)).store(p, 4u64 * i)
+  }
+}
+
+fun dsaPackT0(out: &mut Array<Secret<U8>, 416>, p: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 32u64) {
+    val u0 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i])
+    val u1 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 1u64])
+    val u2 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 2u64])
+    val u3 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 3u64])
+    val u4 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 4u64])
+    val u5 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 5u64])
+    val u6 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 6u64])
+    val u7 = dsaCsub(4096u32 +% DSA_Q -% p[8u64 * i + 7u64])
+    val o = 13u64 * i
+    out[o] = u0.truncU8()
+    out[o + 1u64] = ((u0 >> 8) | (u1 << 5)).truncU8()
+    out[o + 2u64] = (u1 >> 3).truncU8()
+    out[o + 3u64] = ((u1 >> 11) | (u2 << 2)).truncU8()
+    out[o + 4u64] = ((u2 >> 6) | (u3 << 7)).truncU8()
+    out[o + 5u64] = (u3 >> 1).truncU8()
+    out[o + 6u64] = ((u3 >> 9) | (u4 << 4)).truncU8()
+    out[o + 7u64] = (u4 >> 4).truncU8()
+    out[o + 8u64] = ((u4 >> 12) | (u5 << 1)).truncU8()
+    out[o + 9u64] = ((u5 >> 7) | (u6 << 6)).truncU8()
+    out[o + 10u64] = (u6 >> 2).truncU8()
+    out[o + 11u64] = ((u6 >> 10) | (u7 << 3)).truncU8()
+    out[o + 12u64] = (u7 >> 5).truncU8()
+  }
+}
+
+fun dsaUnpackT0(p: &mut Array<Secret<U32>, 256>, b: &Array<Secret<U8>, 416>) {
+  for (i in 0u64 until 32u64) {
+    val o = 13u64 * i
+    val b0 = b[o].toU32(); val b1 = b[o + 1u64].toU32(); val b2 = b[o + 2u64].toU32()
+    val b3 = b[o + 3u64].toU32(); val b4 = b[o + 4u64].toU32(); val b5 = b[o + 5u64].toU32()
+    val b6 = b[o + 6u64].toU32(); val b7 = b[o + 7u64].toU32(); val b8 = b[o + 8u64].toU32()
+    val b9 = b[o + 9u64].toU32(); val b10 = b[o + 10u64].toU32(); val b11 = b[o + 11u64].toU32()
+    val b12 = b[o + 12u64].toU32()
+    val u0 = (b0 | (b1 << 8)) & 0x1FFFu32
+    val u1 = ((b1 >> 5) | (b2 << 3) | (b3 << 11)) & 0x1FFFu32
+    val u2 = ((b3 >> 2) | (b4 << 6)) & 0x1FFFu32
+    val u3 = ((b4 >> 7) | (b5 << 1) | (b6 << 9)) & 0x1FFFu32
+    val u4 = ((b6 >> 4) | (b7 << 4) | (b8 << 12)) & 0x1FFFu32
+    val u5 = ((b8 >> 1) | (b9 << 7)) & 0x1FFFu32
+    val u6 = ((b9 >> 6) | (b10 << 2) | (b11 << 10)) & 0x1FFFu32
+    val u7 = ((b11 >> 3) | (b12 << 5)) & 0x1FFFu32
+    p[8u64 * i] = dsaCsub(4096u32 +% DSA_Q -% u0)
+    p[8u64 * i + 1u64] = dsaCsub(4096u32 +% DSA_Q -% u1)
+    p[8u64 * i + 2u64] = dsaCsub(4096u32 +% DSA_Q -% u2)
+    p[8u64 * i + 3u64] = dsaCsub(4096u32 +% DSA_Q -% u3)
+    p[8u64 * i + 4u64] = dsaCsub(4096u32 +% DSA_Q -% u4)
+    p[8u64 * i + 5u64] = dsaCsub(4096u32 +% DSA_Q -% u5)
+    p[8u64 * i + 6u64] = dsaCsub(4096u32 +% DSA_Q -% u6)
+    p[8u64 * i + 7u64] = dsaCsub(4096u32 +% DSA_Q -% u7)
+  }
+}
+
+fun dsaPackEta2(out: &mut Array<Secret<U8>, 96>, p: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 32u64) {
+    val u0 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i]).truncU8()
+    val u1 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 1u64]).truncU8()
+    val u2 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 2u64]).truncU8()
+    val u3 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 3u64]).truncU8()
+    val u4 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 4u64]).truncU8()
+    val u5 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 5u64]).truncU8()
+    val u6 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 6u64]).truncU8()
+    val u7 = dsaCsub(2u32 +% DSA_Q -% p[8u64 * i + 7u64]).truncU8()
+    val o = 3u64 * i
+    out[o] = u0 | (u1 << 3) | (u2 << 6)
+    out[o + 1u64] = (u2 >> 2) | (u3 << 1) | (u4 << 4) | (u5 << 7)
+    out[o + 2u64] = (u5 >> 1) | (u6 << 2) | (u7 << 5)
+  }
+}
+
+fun dsaUnpackEta2(p: &mut Array<Secret<U32>, 256>, b: &Array<Secret<U8>, 96>) {
+  for (i in 0u64 until 32u64) {
+    val o = 3u64 * i
+    val b0 = b[o].toU32()
+    val b1 = b[o + 1u64].toU32()
+    val b2 = b[o + 2u64].toU32()
+    p[8u64 * i] = dsaCsub(2u32 +% DSA_Q -% (b0 & 7u32))
+    p[8u64 * i + 1u64] = dsaCsub(2u32 +% DSA_Q -% ((b0 >> 3) & 7u32))
+    p[8u64 * i + 2u64] = dsaCsub(2u32 +% DSA_Q -% (((b0 >> 6) | (b1 << 2)) & 7u32))
+    p[8u64 * i + 3u64] = dsaCsub(2u32 +% DSA_Q -% ((b1 >> 1) & 7u32))
+    p[8u64 * i + 4u64] = dsaCsub(2u32 +% DSA_Q -% ((b1 >> 4) & 7u32))
+    p[8u64 * i + 5u64] = dsaCsub(2u32 +% DSA_Q -% (((b1 >> 7) | (b2 << 1)) & 7u32))
+    p[8u64 * i + 6u64] = dsaCsub(2u32 +% DSA_Q -% ((b2 >> 2) & 7u32))
+    p[8u64 * i + 7u64] = dsaCsub(2u32 +% DSA_Q -% ((b2 >> 5) & 7u32))
+  }
+}
+
+fun dsaPackEta4(out: &mut Array<Secret<U8>, 128>, p: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 128u64) {
+    val u0 = dsaCsub(4u32 +% DSA_Q -% p[2u64 * i]).truncU8()
+    val u1 = dsaCsub(4u32 +% DSA_Q -% p[2u64 * i + 1u64]).truncU8()
+    out[i] = u0 | (u1 << 4)
+  }
+}
+
+fun dsaUnpackEta4(p: &mut Array<Secret<U32>, 256>, b: &Array<Secret<U8>, 128>) {
+  for (i in 0u64 until 128u64) {
+    val u0 = (b[i] & 15u8).toU32()
+    val u1 = (b[i] >> 4).toU32()
+    p[2u64 * i] = dsaCsub(4u32 +% DSA_Q -% u0)
+    p[2u64 * i + 1u64] = dsaCsub(4u32 +% DSA_Q -% u1)
+  }
+}
+
+fun dsaPackZ17(out: &mut Array<Secret<U8>, 576>, p: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 64u64) {
+    val u0 = dsaCsub(131072u32 +% DSA_Q -% p[4u64 * i])
+    val u1 = dsaCsub(131072u32 +% DSA_Q -% p[4u64 * i + 1u64])
+    val u2 = dsaCsub(131072u32 +% DSA_Q -% p[4u64 * i + 2u64])
+    val u3 = dsaCsub(131072u32 +% DSA_Q -% p[4u64 * i + 3u64])
+    val o = 9u64 * i
+    out[o] = u0.truncU8()
+    out[o + 1u64] = (u0 >> 8).truncU8()
+    out[o + 2u64] = ((u0 >> 16) | (u1 << 2)).truncU8()
+    out[o + 3u64] = (u1 >> 6).truncU8()
+    out[o + 4u64] = ((u1 >> 14) | (u2 << 4)).truncU8()
+    out[o + 5u64] = (u2 >> 4).truncU8()
+    out[o + 6u64] = ((u2 >> 12) | (u3 << 6)).truncU8()
+    out[o + 7u64] = (u3 >> 2).truncU8()
+    out[o + 8u64] = (u3 >> 10).truncU8()
+  }
+}
+
+private inline fun vDsaDecodeZ(encoded: Secret<Vec<U32, 4>>, gamma1: U32): Secret<Vec<U32, 4>> {
+  val centered = Vec<U32, 4>.splat(gamma1) -% encoded
+  centered +% (Vec<U32, 4>.splat(DSA_Q) & sar(centered, 31))
+}
+
+private inline fun vDsaUnpackZ17(bytes: Secret<Vec<U8, 16>>): Secret<Vec<U32, 4>> {
+  val zero = Vec<U8, 16>.splat(0u8)
+  val words = Vec<U32, 4>.from(shuffle2(bytes, zero, 0, 1, 2, 16, 2, 3, 4, 16, 4, 5, 6, 16, 6, 7, 8, 16))
+  val shift = Vec<U32, 4>(64u32, 16u32, 4u32, 1u32)
+  val encoded = (words *% shift >> 6) & Vec<U32, 4>.splat(0x3FFFFu32)
+  vDsaDecodeZ(encoded, 131072u32)
+}
+
+fun dsaUnpackZ17(p: &mut Array<Secret<U32>, 256>, b: &Array<Secret<U8>, 576>) {
+  for (i in 0u64 until 63u64) {
+    vDsaUnpackZ17(Vec<U8, 16>.load(b, 9u64 * i)).store(p, 4u64 * i)
+  }
+  val tail = Vec<U8, 16>.load(b, 560u64).shuffle(7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0)
+  vDsaUnpackZ17(tail).store(p, 252u64)
+}
+
+fun dsaPackZ19(out: &mut Array<Secret<U8>, 640>, p: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 128u64) {
+    val u0 = dsaCsub(524288u32 +% DSA_Q -% p[2u64 * i])
+    val u1 = dsaCsub(524288u32 +% DSA_Q -% p[2u64 * i + 1u64])
+    val o = 5u64 * i
+    out[o] = u0.truncU8()
+    out[o + 1u64] = (u0 >> 8).truncU8()
+    out[o + 2u64] = ((u0 >> 16) | (u1 << 4)).truncU8()
+    out[o + 3u64] = (u1 >> 4).truncU8()
+    out[o + 4u64] = (u1 >> 12).truncU8()
+  }
+}
+
+private inline fun vDsaUnpackZ19(bytes: Secret<Vec<U8, 16>>): Secret<Vec<U32, 4>> {
+  val zero = Vec<U8, 16>.splat(0u8)
+  val words = Vec<U32, 4>.from(shuffle2(bytes, zero, 0, 1, 2, 16, 2, 3, 4, 16, 5, 6, 7, 16, 7, 8, 9, 16))
+  val odd = Vec<U32, 4>(0u32, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32)
+  val encoded = blend(odd, words >> 4, words) & Vec<U32, 4>.splat(0xFFFFFu32)
+  vDsaDecodeZ(encoded, 524288u32)
+}
+
+fun dsaUnpackZ19(p: &mut Array<Secret<U32>, 256>, b: &Array<Secret<U8>, 640>) {
+  for (i in 0u64 until 63u64) {
+    vDsaUnpackZ19(Vec<U8, 16>.load(b, 10u64 * i)).store(p, 4u64 * i)
+  }
+  val tail = Vec<U8, 16>.load(b, 624u64).shuffle(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0)
+  vDsaUnpackZ19(tail).store(p, 252u64)
+}
+
+// ExpandMask (2x batched SHAKE256 for gamma1 = 2^17 and 2^19)
+fun dsaExpandMask17x2(
+  y0: &mut Array<Secret<U32>, 256>,
+  y1: &mut Array<Secret<U32>, 256>,
+  rhoPP: &Array<Secret<U8>, 64>,
+  n0: U16,
+  n1: U16
+) {
+  var s0: Array<Secret<U64>, 25> = [0u64; 25]
+  var s1: Array<Secret<U64>, 25> = [0u64; 25]
+  var b0: Array<Secret<U8>, 136> = [0u8; 136]
+  var b1: Array<Secret<U8>, 136> = [0u8; 136]
+  var out0: Array<Secret<U8>, 576> = [0u8; 576]
+  var out1: Array<Secret<U8>, 576> = [0u8; 576]
+  shake256StartSecret66(s0, rhoPP, n0)
+  shake256StartSecret66(s1, rhoPP, n1)
+  for (blk in 0u64 until 4u64) {
+    shake256Block2Secret(s0, s1, b0, b1)
+    out0.sub(136u64 * blk, 136u64).copyFrom(b0)
+    out1.sub(136u64 * blk, 136u64).copyFrom(b1)
+  }
+  shake256Block2Secret(s0, s1, b0, b1)
+  out0.sub(544u64, 32u64).copyFrom(b0.sub(0u64, 32u64))
+  out1.sub(544u64, 32u64).copyFrom(b1.sub(0u64, 32u64))
+  dsaUnpackZ17(y0, out0)
+  dsaUnpackZ17(y1, out1)
+}
+
+fun dsaExpandMask19x2(
+  y0: &mut Array<Secret<U32>, 256>,
+  y1: &mut Array<Secret<U32>, 256>,
+  rhoPP: &Array<Secret<U8>, 64>,
+  n0: U16,
+  n1: U16
+) {
+  var s0: Array<Secret<U64>, 25> = [0u64; 25]
+  var s1: Array<Secret<U64>, 25> = [0u64; 25]
+  var b0: Array<Secret<U8>, 136> = [0u8; 136]
+  var b1: Array<Secret<U8>, 136> = [0u8; 136]
+  var out0: Array<Secret<U8>, 640> = [0u8; 640]
+  var out1: Array<Secret<U8>, 640> = [0u8; 640]
+  shake256StartSecret66(s0, rhoPP, n0)
+  shake256StartSecret66(s1, rhoPP, n1)
+  for (blk in 0u64 until 4u64) {
+    shake256Block2Secret(s0, s1, b0, b1)
+    out0.sub(136u64 * blk, 136u64).copyFrom(b0)
+    out1.sub(136u64 * blk, 136u64).copyFrom(b1)
+  }
+  shake256Block2Secret(s0, s1, b0, b1)
+  out0.sub(544u64, 96u64).copyFrom(b0.sub(0u64, 96u64))
+  out1.sub(544u64, 96u64).copyFrom(b1.sub(0u64, 96u64))
+  dsaUnpackZ19(y0, out0)
+  dsaUnpackZ19(y1, out1)
+}
+
+fun dsaExpandMask19(y: &mut Array<Secret<U32>, 256>, rhoPP: &Array<Secret<U8>, 64>, nonce: U16) {
+  var s: Array<Secret<U64>, 25> = [0u64; 25]
+  var b: Array<Secret<U8>, 136> = [0u8; 136]
+  var out: Array<Secret<U8>, 640> = [0u8; 640]
+  shake256StartSecret66(s, rhoPP, nonce)
+  for (blk in 0u64 until 4u64) {
+    shake256BlockSecret(s, b)
+    out.sub(136u64 * blk, 136u64).copyFrom(b)
+  }
+  shake256BlockSecret(s, b)
+  out.sub(544u64, 96u64).copyFrom(b.sub(0u64, 96u64))
+  dsaUnpackZ19(y, out)
+}
+
+fun dsaPackW1_6(out: &mut Array<Secret<U8>, 192>, w1: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 64u64) {
+    val a0 = w1[4u64 * i].truncU8()
+    val a1 = w1[4u64 * i + 1u64].truncU8()
+    val a2 = w1[4u64 * i + 2u64].truncU8()
+    val a3 = w1[4u64 * i + 3u64].truncU8()
+    val o = 3u64 * i
+    out[o] = a0 | (a1 << 6)
+    out[o + 1u64] = (a1 >> 2) | (a2 << 4)
+    out[o + 2u64] = (a2 >> 4) | (a3 << 2)
+  }
+}
+
+fun dsaPackW1_4(out: &mut Array<Secret<U8>, 128>, w1: &Array<Secret<U32>, 256>) {
+  for (i in 0u64 until 128u64) {
+    out[i] = w1[2u64 * i].truncU8() | (w1[2u64 * i + 1u64].truncU8() << 4)
+  }
+}
+
+fun dsaPackW1_6Public(out: &mut Array<U8, 192>, w1: &Array<U32, 256>) {
+  for (i in 0u64 until 64u64) {
+    val a0 = w1[4u64 * i].truncU8()
+    val a1 = w1[4u64 * i + 1u64].truncU8()
+    val a2 = w1[4u64 * i + 2u64].truncU8()
+    val a3 = w1[4u64 * i + 3u64].truncU8()
+    val o = 3u64 * i
+    out[o] = a0 | (a1 << 6)
+    out[o + 1u64] = (a1 >> 2) | (a2 << 4)
+    out[o + 2u64] = (a2 >> 4) | (a3 << 2)
+  }
+}
+
+fun dsaPackW1_4Public(out: &mut Array<U8, 128>, w1: &Array<U32, 256>) {
+  for (i in 0u64 until 128u64) {
+    out[i] = w1[2u64 * i].truncU8() | (w1[2u64 * i + 1u64].truncU8() << 4)
+  }
+}
+
+// ---- Clever kernel laws (checked by `clever prove`) ----
+
+law dsa_csub_spec(x: U32):
+  x >= 2u32 * DSA_Q || dsaCsub(x) == x % DSA_Q
+  proof by bv
+
+law dsa_power2round_recompose(r: U32):
+  r >= DSA_Q || ((r +% 4095u32) >> 13) *% 8192u32 +% (r -% (((r +% 4095u32) >> 13) << 13)) == r
+  proof by bv
+
+law dsa_eta2_mod5(z: U8):
+  z >= 15u8 || (z.toU32() -% ((z.toU32() *% 205u32) >> 10) *% 5u32) == (z.toU32() % 5u32)
+  proof by bv

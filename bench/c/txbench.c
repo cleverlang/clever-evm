@@ -4,6 +4,9 @@
 // address as `addr:balance:nonce:codehash:k=v.k=v`. `unsupported` when the engine reports
 // ST_UNSUPPORTED (a precompile other than identity), `host N` / `invalid N` otherwise.
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE   // libproc.h (the counters) needs the BSD types
+#endif
 #include "clever_evm.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +85,19 @@ static __attribute__((unused)) int cmp_slot(const void *x, const void *y) {
 }
 
 
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <unistd.h>
+// retired instructions and cycles of this process so far (TXBENCH_COUNTERS=1 prints them per tx)
+static void counters(unsigned long long *ins, unsigned long long *cyc) {
+  struct rusage_info_v4 r;
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0) { *ins = r.ri_instructions; *cyc = r.ri_cycles; }
+  else { *ins = 0; *cyc = 0; }
+}
+#else
+static void counters(unsigned long long *ins, unsigned long long *cyc) { *ins = 0; *cyc = 0; }
+#endif
+
 static double now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -101,8 +117,14 @@ int main(int argc, char **argv) {
   static char line[1 << 23];
   FILE *f = fopen(argv[1], "r");
   if (!f || !fgets(line, sizeof line, f)) return 2;
+  fclose(f);
   long iters = atol(argv[2]);
-  char *bar = strchr(line, '|');
+  char *accounts = line;
+  uint64_t fork = 0;
+  if (line[0] == 'P' && line[1] == '!') { fork = 1; accounts += 2; }
+  else if (line[0] == 'Q' && line[1] == '!') { fork = 2; accounts += 2; }
+  char *bar = strchr(accounts, '|');
+  if (!bar || iters <= 0) return 2;
   *bar = 0;
   char *txs = bar + 1;
   txs[strcspn(txs, "\r\n")] = 0;
@@ -110,7 +132,7 @@ int main(int argc, char **argv) {
   // account costs at least 2100 gas, a transient slot 100); nothing is copied per
   // transaction (clever_evm_rollback undoes each one), so their size costs nothing
   uint64_t items = 0;
-  for (const char *c = line; *c; c++) items += (*c == ';' || *c == '.');
+  for (const char *c = accounts; *c; c++) items += (*c == ';' || *c == '.');
   uint64_t gl0 = 0;
   { const char *g = txs; for (int f = 0; f < 3 && g; f++) g = strchr(g, ',') ? strchr(g, ',') + 1 : NULL; if (g) gl0 = strtoull(g, NULL, 10); }
   uint64_t cap = 64, tcap = 64;
@@ -121,7 +143,7 @@ int main(int argc, char **argv) {
   clever_evm_table_init(st, stw);
   clever_evm_table_init(tt, ttw);
   clever_evm_code_init(ct, CT_W);
-  for (char *a = strtok(line, ";"); a; a = strtok(NULL, ";")) {
+  for (char *a = strtok(accounts, ";"); a; a = strtok(NULL, ";")) {
     char *fld[5];
     int n = 0;
     for (char *p = a; n < 5; n++) {
@@ -171,10 +193,23 @@ int main(int argc, char **argv) {
   memcpy(ct0, ct, 64);
   uint64_t r = 0, gas_first = 0, st_first = 0;
   long warm = iters / 10 > 0 ? iters / 10 : 1;
+#ifdef CLEVER_EVM_JIT
+  // Time the first transaction in a fresh process. Force compilation by default
+  // for this mode, unless the caller selected an admission threshold.
+  const char *cold = getenv("CLEVER_JIT_COLD");
+  if (cold && strcmp(cold, "1") == 0) {
+    if (iters != 1 || setenv("CLEVER_JIT_THRESHOLD", "1", 0) != 0) {
+      fprintf(stderr, "txbench: cold JIT timing requires ITERS=1\n");
+      return 2;
+    }
+    warm = 0;
+  }
+#endif
+  unsigned long long i0 = 0, k0 = 0, i1 = 0, k1 = 0;
   double t0 = 0;
   for (long i = 0; i < warm + iters; i++) {
-    if (i == warm) t0 = now();
-    r = clever_evm_transact(0, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, atw, st, stw, tt, ttw,
+    if (i == warm) { counters(&i0, &k0); t0 = now(); }
+    r = clever_evm_transact(fork, txw, 32, cdata, dl, al, 0, al, 0, env, 4 * 64, bh, 4 * 256, at, atw, st, stw, tt, ttw,
                             ct, CT_W, ca, CA_B, ja, JA_W, jr, JR_W, fs, FS_W, ss, SS_W, stk, mem, MEM_B,
                             inb, INB_B, rd, RD_B, logs, LOG_W, ldata, LD_B, out, 16);
     // back to the prestate: the journal undoes the transaction, the code store forgets
@@ -189,6 +224,9 @@ int main(int argc, char **argv) {
     }
   }
   double ns = (now() - t0) / iters;
+  counters(&i1, &k1);
+  if (getenv("TXBENCH_COUNTERS") && i1)
+    fprintf(stderr, "per tx: %.0f instructions, %.0f cycles\n", (double)(i1 - i0) / iters, (double)(k1 - k0) / iters);
   if (r == 64) fprintf(stderr, "txbench: host status %llu\n", (unsigned long long)out[1]);
   printf("%.1f %llu %s\n", ns, (unsigned long long)out[2],
          r != 0 ? "invalid" : out[1] <= 1 ? "ok" : out[1] == 2 ? "revert" : "halt");

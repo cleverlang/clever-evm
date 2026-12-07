@@ -1,8 +1,122 @@
-# Benchmarks: clever-evm against revm 27.1.0 and alloy-trie 0.9
+# Benchmarks
+
+Two rounds on one Apple M5 Max:
+
+- **v0.2.0 (2026-12-07):** the ARM64 JIT and the interpreter against revm, evm2, Guillotine
+  and Kingfisher on Paradigm's 9-fixture chart and on `ecrecover`, plus the post-quantum
+  transfer.
+- **R3 (2026-11-26):** the interpreter alone against revm 27.1.0 and alloy-trie, 21 cases.
+  It is kept below unchanged.
+
+Both rounds were measured, not projected. Every case is listed, losses included.
+
+## v0.2.0: 8 engines, Paradigm's 9-fixture chart, every Keccak cache off
+
+### How it was measured
+
+- `bench/sota_bench.py --chart --rounds 5`: 5 interleaved rounds, the engine order
+  alternating per round, medians per engine. Each run times enough transactions for about
+  0.25 s. Before any timing, every engine must agree on gas used and status. The chart
+  transactions also match revm's output, logs and full post-state (`tests/chart_parity.py`).
+- **Every Keccak cache is off.**
+  - evm2 1.0 is built without `alloy-primitives/keccak-cache-global` (`ref/evm2-nocache`).
+  - Guillotine runs with `GUILLOTINE_NO_KECCAK_CACHE=1` (`ref/guillotine/guillotineref.c`).
+  - revm 27.1.0 (`ref/revm`) has no Keccak cache, and neither does clever-evm.
+- Kingfisher is needlefish `6de18ad` (`evm-compare`, `--mode warm` for `kf-int` and
+  `--mode jit` for `kf-jit`).
+- `clvr-int` is the interpreter. `clvr-jit` is the ARM64 Tier-2 JIT with
+  `CLEVER_JIT_THRESHOLD=1`. `baseline` is `clvr-jit` at `2d6abc9`, before the `ecrecover`
+  work.
+- **Sources:** commit `1689e89`, which is this release's code before the module move.
+  - It was built by CleverLang snapshots of the `05ebaffe` line (the four-limb carry chains),
+    all ancestors of CleverLang `main` `a28cb5ee`.
+  - With `a28cb5ee`, the release tree emits the same C as `1689e89`: function by function,
+    587 / 587 definitions for `src/api.clvr` and 167 / 167 for `src/jit/jit_arm64.clvr`,
+    after normalising the module-qualified names.
+  - The release binaries were not re-timed.
+- A "win" in the `wins` counts below is a median more than 3% faster.
+
+### The chart (median time per transaction; `u` = microseconds, `m` = milliseconds)
+
+| fixture | revm | evm2 | guill-int | guill-jit | kf-int | kf-jit | clvr-int | **clvr-jit** | vs kf-jit | vs guill-jit | vs evm2 | vs revm |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| weth | 1.67u | 0.98u | 1.00u | 0.94u | 0.54u | 0.50u | 0.78u | **0.39u** | 1.29x | 2.43x | 2.51x | 4.30x |
+| fibonacci-calldata | 25.74u | 13.05u | 8.47u | 1.11u | 4.71u | 0.75u | 7.38u | **0.51u** | 1.48x | 2.19x | 25.75x | 50.79x |
+| onchain-lm-v2 | 231.97m | 119.94m | 70.59m | 16.26m | 45.87m | 25.23m | 99.95m | **6.09m** | 4.14x | 2.67x | 19.68x | 38.07x |
+| snailtracer | 43.05m | 22.91m | 13.52m | 6.87m | 9.34m | 4.24m | 18.93m | **2.87m** | 1.48x | 2.40x | 7.99x | 15.02x |
+| burntpix | 32.74m | 16.73m | 8.61m | 3.86m | 6.14m | 2.87m | 12.59m | **1.97m** | 1.45x | 1.96x | 8.50x | 16.62x |
+| erc20_transfer | 4.08m | 2.55m | 2.09m | 1.88m | 1.88m | 1.76m | 2.52m | **1.09m** | 1.62x | 1.73x | 2.34x | 3.74x |
+| factorial | 27.03u | 12.13u | 7.50u | 1.60u | 4.79u | 0.92u | 8.50u | **0.54u** | 1.70x | 2.96x | 22.48x | 50.10x |
+| curve-stableswap-2pool | 49.41u | 28.30u | 15.87u | 8.86u | 11.75u | 5.62u | 23.26u | **4.92u** | 1.14x | 1.80x | 5.75x | 10.05x |
+| hash_10k | 1.91m | 1.46m | 1.29m | 1.25m | 1.22m | 1.19m | 1.42m | **1.16m** | 1.03x | 1.08x | 1.26x | 1.65x |
+
+| clvr-jit against | geomean | wins (>3%) |
+|---|---:|---:|
+| revm 27.1 | **12.295x** | 9/9 |
+| evm2 1.0 | **6.847x** | 9/9 |
+| Guillotine interpreter | 4.634x | 9/9 |
+| Kingfisher interpreter | 3.227x | 9/9 |
+| Guillotine JIT | **2.057x** | 9/9 |
+| Kingfisher JIT | **1.560x** | 8/9 (`hash_10k` is 1.03x: faster, within the 3% margin) |
+| clvr-int (our interpreter) | 5.449x | 9/9 |
+
+The interpreter on its own (`clvr-int`) has a geomean of 2.257x vs revm and 1.257x vs evm2.
+It is 0.851x vs Guillotine's interpreter and 0.592x vs Kingfisher's, so it is slower than
+both.
+
+### ecrecover (a transaction that calls precompile 0x01)
+
+The `ecrecover` is the 4x64 secp256k1 of `src/crypto/secp256k1.clvr`. It is pure Clever with
+no trap sites: GLV with a shared-Z table of odd multiples, safegcd inversion, and native limb
+arithmetic.
+
+| fixture | revm | evm2 | guill-int | guill-jit | kf-int | kf-jit | clvr-int | **clvr-jit** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| precompile-ecrecover | 14.90u | 14.81u | 14.21u | 14.19u | 12.21u | 12.90u | 12.52u | **12.47u** |
+| precompile-ecrecover/ethpandaops | 14.28u | 14.26u | 12.49u | 12.47u | 11.08u | 11.04u | 11.17u | **11.23u** |
+
+| clvr-jit against | geomean | faster on |
+|---|---:|---:|
+| revm 27.1 | 1.233x | 2/2 |
+| evm2 1.0 | 1.228x | 2/2 |
+| Guillotine JIT | 1.124x | 2/2 |
+| Kingfisher JIT | 1.008x | 1/2 (`precompile-ecrecover`; 0.98x on `ethpandaops`) |
+| Kingfisher interpreter | 0.983x | 0/2: still the fastest `ecrecover` here |
+
+The differential receipt for this code: **20,189 / 20,189** recovery transactions match revm,
+on the interpreter and on the JIT (`tests/precompile_diff.py --ecrecover-only
+--ecrecover-cases 20000`).
+
+### Post-quantum: an ERC-20-style transfer authorised by an ML-DSA signature
+
+`bench/pq_evm_bench.py` runs a hand-assembled token contract. Its balances sit in
+ERC-20-style mapping slots, and a transfer emits ERC-20's `Transfer` event. The sender is
+keccak(ML-DSA public key), and the transfer carries an ML-DSA signature over the chain id,
+token, both owners, amount and nonce. The contract checks the signature with `STATICCALL` to
+the fork-2 precompile (0x12 for ML-DSA-44, 0x13 for ML-DSA-65). Then it marks the nonce used,
+moves the balance and logs the event. The whole transaction is timed on the JIT
+driver: 5 runs, median shown. Before timing, a tampered signature must fail and a replay must
+be rejected.
+
+| transaction | median | throughput (1 core) | gas |
+|---|---:|---:|---:|
+| ML-DSA-44 transfer (clever-evm JIT) | **13.87 us** | **72,112 tx/s** | 170,590 |
+| ML-DSA-65 transfer (clever-evm JIT) | **20.62 us** | **48,501 tx/s** | 231,360 |
+| ecrecover transaction (clever-evm JIT) | 12.44 us | 80,391 tx/s | 25,676 |
+| ecrecover transaction (revm 27.1) | 14.83 us | 67,439 tx/s | 25,676 |
+
+The post-quantum transfer, including the FIPS 204 verification, is faster than revm's
+classical `ecrecover` transaction. The precompile addresses and flat gas
+charges (`src/precompile/pq_precomp.clvr`) are experimental. They exist only on fork 2,
+never on Cancun or Prague. **202 / 202** `STATICCALL` checks pass on the interpreter and on
+the JIT: ACVP ML-DSA sigVer and ML-KEM encap/decap vectors, plus length, gas and fork
+boundaries.
+
+## R3 (2026-11-26): the interpreter against revm 27.1.0 and alloy-trie 0.9
 
 20 wins, 0 ties, 1 loss over 21 cases (a win or a loss is a median difference of more than 3%). Measured, not projected; every case is listed, losses included.
 
-## How it was measured
+### How it was measured
 
 - Machine: Apple M5 Max, one benchmark at a time: under the cross-repository benchmark lock (`clever-benchd`, which waits for a 1-minute load average of 6 or less) and the host lock (`tools/heavy.sh`).
 - clever-evm R3, built by the pinned Clever compiler (50296b67): `clever c --require-noabort`, strict translation validation, then `clang -O3 -mcpu=native` (bench/c/txbench.c).
@@ -13,7 +127,7 @@
 - Each engine runs 5 times, alternating which goes first; each run times enough transactions for about 0.3 s on revm. The table shows the medians.
 - The trie rows time the root of N pairs keccak256(i) -> rlp(i + 1) (the shape of a storage trie) against alloy-trie's `HashBuilder` (reth-trie's state-root builder). Both get pre-sorted input, and the roots must match.
 
-## Results
+### Results
 
 | case | gas | clever-evm | baseline | baseline / clever | |
 |---|---:|---:|---:|---:|---|
@@ -39,7 +153,7 @@
 | mpt root, 1000 hashed keys | - | 193.0 us | 228.2 us (alloy-trie 0.9.9) | 1.18x | **win** |
 | mpt root, 10000 hashed keys | - | 1,985.0 us | 2,229.1 us (alloy-trie 0.9.9) | 1.12x | **win** |
 
-## Notes
+### Notes
 
 - The kernels (fib, arith256, divmod256, memory+keccak, storage) are hand-assembled loops (bench/programs.py); evm-bench/* are the programs of ipsilon/evm-benchmarks (pinned in deps/evmbench, the last call data of each); erc20 and the swap are bench/sol/Amm.sol (solc 0.8.38 --optimize).
 - Every engine function is `@noabort(strict)`: memory-safe and trap-free by construction, with no `unsafe`, and with the same buffers on C, Wasm and RV32IM. Those guarantees cost some speed (bounds that cannot be discharged become branches); the losses above include that cost.

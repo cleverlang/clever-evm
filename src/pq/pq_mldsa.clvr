@@ -1,0 +1,300 @@
+// From clever-pq-turbo at 38dd33c.
+// Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// See pq-license.txt.
+
+package evm
+
+// NIST FIPS 204: ML-DSA-44, ML-DSA-65, and ML-DSA-87 (Dilithium).
+//
+// The EVM uses Verify_internal from FIPS 204 Algorithm 8.
+// ---- Message representative hashing ----
+
+private fun dsaComputeMu(mu: &mut Array<U8, 64>, tr: &Array<U8, 64>, msg: &Bytes) {
+  var st: Array<U64, 25> = [0u64; 25]
+  var pos = shake256Absorb(st, 0u64, tr)
+  pos = shake256Absorb(st, pos, msg)
+  shake256Final(st, pos)
+  shake256SqueezeSmall(st, mu)
+}
+
+// HintBitUnpack (FIPS 204 Algorithm 21) for generic (k, omega).
+private fun dsaUnpackHints(
+  h: &mut Slice<U8>,
+  hintBytes: &Bytes,
+  k: U64,
+  omega: U64
+): Bool {
+  h.fill(0u8)
+  if (k > 16u64 || omega > 256u64) { return false }
+  if (hintBytes.len != omega + k || h.len != 256u64 * k) { return false }
+  var idx = 0u64
+  for (i in 0u64 until k) {
+    val lim = hintBytes[omega + i].toU64()
+    if (lim < idx || lim > omega) { return false }
+    val first = idx
+    for (step in 0u64 until omega) {
+      if (idx >= lim) { break }
+      if (idx > first && hintBytes[idx - 1u64] >= hintBytes[idx]) { return false }
+      val pos = hintBytes[idx].toU64()
+      h[256u64 * i + pos] = 1u8
+      idx = idx +% 1u64
+    }
+  }
+  for (j in 0u64 until omega) {
+    if (j >= idx && hintBytes[j] != 0u8) { return false }
+  }
+  true
+}
+
+// Constant-time rho'' = H(K || rnd || mu, 64) over secrets.
+
+// =========================================================================
+// ML-DSA-44: k=4, l=4, eta=2, tau=39, beta=78, gamma1=2^17, gamma2=95232, omega=80, c~=32
+// pk=1312, sk=2560, sig=2420
+// =========================================================================
+
+fun mldsa44VerifyMu(pk: &Array<U8, 1312>, mu: &Array<U8, 64>, sig: &Array<U8, 2420>): Bool {
+  var h: Array<U8, 1024> = [0u8; 1024]
+  if (!dsaUnpackHints(h, sig.sub(2336u64, 84u64), 4u64, 80u64)) { return false }
+
+  var z: Array<Secret<U32>, 1024> = [0u32; 1024]
+  var zBytes: Array<Secret<U8>, 576> = [0u8; 576]
+  var bad: Secret<U32> = 0u32
+  for (i in 0u64 until 4u64) {
+    for (j in 0u64 until 576u64) { zBytes[j] = sig[32u64 + 576u64 * i + j] }
+    dsaUnpackZ17(z.sub(256u64 * i, 256u64), zBytes)
+    bad = bad | dsaChkNorm(z.sub(256u64 * i, 256u64), 130994u32)
+    dsaNtt(z.sub(256u64 * i, 256u64))
+  }
+  if (declassify(bad != 0u32)) { return false }
+
+  var rho: Array<U8, 32> = [0u8; 32]
+  rho.copyFrom(pk.sub(0u64, 32u64))
+
+  var cPoly: Array<U32, 256> = [0u32; 256]
+  if (!dsaSampleInBall(cPoly, sig.sub(0u64, 32u64), 39u64)) { return false }
+  var cHat: Array<Secret<U32>, 256> = [0u32; 256]
+  for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
+  dsaNtt(cHat)
+
+  var az: Array<Secret<U32>, 512> = [0u32; 512]
+  var t1: Array<Secret<U32>, 256> = [0u32; 256]
+  var ct1: Array<Secret<U32>, 256> = [0u32; 256]
+  var w1: Array<U32, 256> = [0u32; 256]
+  var w1Packed: Array<U8, 768> = [0u8; 768]
+
+  for (pair in 0u64 until 2u64) {
+    if (!dsaExpandMulPair(az, z, rho, (2u64 * pair).truncU8())) { return false }
+    for (lane in 0u64 until 2u64) {
+      val i = 2u64 * pair + lane
+      val off = 256u64 * lane
+      dsaUnpackT1Shift13(t1, pk.sub(32u64 + 320u64 * i, 320u64))
+      dsaNtt(t1)
+      dsaPointwiseMont(ct1, cHat, t1)
+      dsaPolySubInPlace(az.sub(off, 256u64), ct1)
+      dsaInvNttMont(az.sub(off, 256u64))
+      for (group in 0u64 until 64u64) {
+        val c = 4u64 * group
+        val hintOff = 256u64 * i + c
+        val hint = Vec<U32, 4>(
+          h[hintOff].toU32(), h[hintOff + 1u64].toU32(),
+          h[hintOff + 2u64].toU32(), h[hintOff + 3u64].toU32()
+        )
+        val w = dsaUseHint44(hint, Vec<U32, 4>.load(az, off + c))
+        declassify(w).store(w1, c)
+      }
+      dsaPackW1_6Public(w1Packed.sub(192u64 * i, 192u64), w1)
+    }
+  }
+
+  var st: Array<U64, 25> = [0u64; 25]
+  var pos = shake256Absorb(st, 0u64, mu)
+  pos = shake256Absorb(st, pos, w1Packed)
+  shake256Final(st, pos)
+  var cPrime: Array<U8, 32> = [0u8; 32]
+  shake256SqueezeSmall(st, cPrime)
+  var diff = 0u8
+  for (i in 0u64 until 32u64) { diff = diff | (cPrime[i] ^ sig[i]) }
+  diff == 0u8
+}
+
+fun mldsa44VerifyInternal(pk: &Array<U8, 1312>, msg: &Bytes, sig: &Array<U8, 2420>): Bool {
+  var st: Array<U64, 25> = [0u64; 25]
+  val pos = shake256Absorb(st, 0u64, pk)
+  shake256Final(st, pos)
+  var tr: Array<U8, 64> = [0u8; 64]
+  shake256SqueezeSmall(st, tr)
+  var mu: Array<U8, 64> = [0u8; 64]
+  dsaComputeMu(mu, tr, msg)
+  mldsa44VerifyMu(pk, mu, sig)
+}
+
+// =========================================================================
+// ML-DSA-65: k=6, l=5, eta=4, tau=49, beta=196, gamma1=2^19, gamma2=261888, omega=55, c~=48
+// pk=1952, sk=4032, sig=3309
+// =========================================================================
+
+fun mldsa65VerifyMu(pk: &Array<U8, 1952>, mu: &Array<U8, 64>, sig: &Array<U8, 3309>): Bool {
+  var h: Array<U8, 1536> = [0u8; 1536]
+  if (!dsaUnpackHints(h, sig.sub(3248u64, 61u64), 6u64, 55u64)) { return false }
+
+  var z: Array<Secret<U32>, 1280> = [0u32; 1280]
+  var zBytes: Array<Secret<U8>, 640> = [0u8; 640]
+  var bad: Secret<U32> = 0u32
+  for (i in 0u64 until 5u64) {
+    for (j in 0u64 until 640u64) { zBytes[j] = sig[48u64 + 640u64 * i + j] }
+    dsaUnpackZ19(z.sub(256u64 * i, 256u64), zBytes)
+    bad = bad | dsaChkNorm(z.sub(256u64 * i, 256u64), 524092u32)
+    dsaNtt(z.sub(256u64 * i, 256u64))
+  }
+  if (declassify(bad != 0u32)) { return false }
+
+  var rho: Array<U8, 32> = [0u8; 32]
+  rho.copyFrom(pk.sub(0u64, 32u64))
+
+  var cPoly: Array<U32, 256> = [0u32; 256]
+  if (!dsaSampleInBall(cPoly, sig.sub(0u64, 48u64), 49u64)) { return false }
+  var cHat: Array<Secret<U32>, 256> = [0u32; 256]
+  for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
+  dsaNtt(cHat)
+
+  var az: Array<Secret<U32>, 768> = [0u32; 768]
+  var t1: Array<Secret<U32>, 256> = [0u32; 256]
+  var ct1: Array<Secret<U32>, 256> = [0u32; 256]
+  var w1: Array<U32, 256> = [0u32; 256]
+  var w1Packed: Array<U8, 768> = [0u8; 768]
+
+  for (batch in 0u64 until 2u64) {
+    val row = 3u64 * batch
+    if (!dsaExpandMulTriple(az, z, rho, row.truncU8())) { return false }
+    for (lane in 0u64 until 3u64) {
+      val i = row + lane
+      val off = 256u64 * lane
+      dsaUnpackT1Shift13(t1, pk.sub(32u64 + 320u64 * i, 320u64))
+      dsaNtt(t1)
+      dsaPointwiseMont(ct1, cHat, t1)
+      dsaPolySubInPlace(az.sub(off, 256u64), ct1)
+      dsaInvNttMont(az.sub(off, 256u64))
+      for (group in 0u64 until 64u64) {
+        val c = 4u64 * group
+        val hintOff = 256u64 * i + c
+        val hint = Vec<U32, 4>(
+          h[hintOff].toU32(), h[hintOff + 1u64].toU32(),
+          h[hintOff + 2u64].toU32(), h[hintOff + 3u64].toU32()
+        )
+        val w = dsaUseHint65(hint, Vec<U32, 4>.load(az, off + c))
+        declassify(w).store(w1, c)
+      }
+      dsaPackW1_4Public(w1Packed.sub(128u64 * i, 128u64), w1)
+    }
+  }
+
+  var st: Array<U64, 25> = [0u64; 25]
+  var pos = shake256Absorb(st, 0u64, mu)
+  pos = shake256Absorb(st, pos, w1Packed)
+  shake256Final(st, pos)
+  var cPrime: Array<U8, 48> = [0u8; 48]
+  shake256SqueezeSmall(st, cPrime)
+  var diff = 0u8
+  for (i in 0u64 until 48u64) { diff = diff | (cPrime[i] ^ sig[i]) }
+  diff == 0u8
+}
+
+fun mldsa65VerifyInternal(pk: &Array<U8, 1952>, msg: &Bytes, sig: &Array<U8, 3309>): Bool {
+  var st: Array<U64, 25> = [0u64; 25]
+  val pos = shake256Absorb(st, 0u64, pk)
+  shake256Final(st, pos)
+  var tr: Array<U8, 64> = [0u8; 64]
+  shake256SqueezeSmall(st, tr)
+  var mu: Array<U8, 64> = [0u8; 64]
+  dsaComputeMu(mu, tr, msg)
+  mldsa65VerifyMu(pk, mu, sig)
+}
+
+// =========================================================================
+// ML-DSA-87: k=8, l=7, eta=2, tau=60, beta=120, gamma1=2^19, gamma2=261888, omega=75, c~=64
+// pk=2592, sk=4896, sig=4627
+// =========================================================================
+
+fun mldsa87VerifyMu(pk: &Array<U8, 2592>, mu: &Array<U8, 64>, sig: &Array<U8, 4627>): Bool {
+  var h: Array<U8, 2048> = [0u8; 2048]
+  if (!dsaUnpackHints(h, sig.sub(4544u64, 83u64), 8u64, 75u64)) { return false }
+
+  var z: Array<Secret<U32>, 1792> = [0u32; 1792]
+  var zBytes: Array<Secret<U8>, 640> = [0u8; 640]
+  var bad: Secret<U32> = 0u32
+  for (i in 0u64 until 7u64) {
+    for (j in 0u64 until 640u64) { zBytes[j] = sig[64u64 + 640u64 * i + j] }
+    dsaUnpackZ19(z.sub(256u64 * i, 256u64), zBytes)
+    bad = bad | dsaChkNorm(z.sub(256u64 * i, 256u64), 524168u32)
+    dsaNtt(z.sub(256u64 * i, 256u64))
+  }
+  if (declassify(bad != 0u32)) { return false }
+
+  var rho: Array<U8, 32> = [0u8; 32]
+  rho.copyFrom(pk.sub(0u64, 32u64))
+
+  var cPoly: Array<U32, 256> = [0u32; 256]
+  if (!dsaSampleInBall(cPoly, sig.sub(0u64, 64u64), 60u64)) { return false }
+  var cHat: Array<Secret<U32>, 256> = [0u32; 256]
+  for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
+  dsaNtt(cHat)
+
+  var az: Array<Secret<U32>, 768> = [0u32; 768]
+  var t1: Array<Secret<U32>, 256> = [0u32; 256]
+  var ct1: Array<Secret<U32>, 256> = [0u32; 256]
+  var w1: Array<U32, 256> = [0u32; 256]
+  var w1Packed: Array<U8, 1024> = [0u8; 1024]
+
+  for (batch in 0u64 until 3u64) {
+    val row = 3u64 * batch
+    if (batch < 2u64) {
+      if (!dsaExpandMulTriple(az, z, rho, row.truncU8())) { return false }
+    } else {
+      if (!dsaExpandMulPair(az.sub(0u64, 512u64), z, rho, row.truncU8())) { return false }
+    }
+    for (lane in 0u64 until 3u64) {
+      val i = row + lane
+      if (i < 8u64) {
+        val off = 256u64 * lane
+        dsaUnpackT1Shift13(t1, pk.sub(32u64 + 320u64 * i, 320u64))
+        dsaNtt(t1)
+        dsaPointwiseMont(ct1, cHat, t1)
+        dsaPolySubInPlace(az.sub(off, 256u64), ct1)
+        dsaInvNttMont(az.sub(off, 256u64))
+        for (group in 0u64 until 64u64) {
+          val c = 4u64 * group
+          val hintOff = 256u64 * i + c
+          val hint = Vec<U32, 4>(
+            h[hintOff].toU32(), h[hintOff + 1u64].toU32(),
+            h[hintOff + 2u64].toU32(), h[hintOff + 3u64].toU32()
+          )
+          val w = dsaUseHint65(hint, Vec<U32, 4>.load(az, off + c))
+          declassify(w).store(w1, c)
+        }
+        dsaPackW1_4Public(w1Packed.sub(128u64 * i, 128u64), w1)
+      }
+    }
+  }
+
+  var st: Array<U64, 25> = [0u64; 25]
+  var pos = shake256Absorb(st, 0u64, mu)
+  pos = shake256Absorb(st, pos, w1Packed)
+  shake256Final(st, pos)
+  var cPrime: Array<U8, 64> = [0u8; 64]
+  shake256SqueezeSmall(st, cPrime)
+  var diff = 0u8
+  for (i in 0u64 until 64u64) { diff = diff | (cPrime[i] ^ sig[i]) }
+  diff == 0u8
+}
+
+fun mldsa87VerifyInternal(pk: &Array<U8, 2592>, msg: &Bytes, sig: &Array<U8, 4627>): Bool {
+  var st: Array<U64, 25> = [0u64; 25]
+  val pos = shake256Absorb(st, 0u64, pk)
+  shake256Final(st, pos)
+  var tr: Array<U8, 64> = [0u8; 64]
+  shake256SqueezeSmall(st, tr)
+  var mu: Array<U8, 64> = [0u8; 64]
+  dsaComputeMu(mu, tr, msg)
+  mldsa87VerifyMu(pk, mu, sig)
+}

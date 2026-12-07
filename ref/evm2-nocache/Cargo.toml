@@ -1,0 +1,14 @@
+[package]
+name = "evm2ref-nocache"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+evm2 = { path = "../../deps/evm2/crates/evm2", default-features = true }
+alloy-consensus = { version = "2.0.4", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.5.7", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3

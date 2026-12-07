@@ -1,0 +1,6 @@
+package evm
+// Guarded word access over host tables: a read past the end is 0 and a write past the
+// end is dropped, so callers in every module (vm, precompile) need no trap site here.
+
+inline fun rdw(t: &Slice<U64>, i: U64): U64 = if (i < t.len) { t[i] } else { 0u64 }
+inline fun wrw(t: &mut Slice<U64>, i: U64, v: U64) { if (i < t.len) { t[i] = v } }

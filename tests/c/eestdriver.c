@@ -20,6 +20,8 @@ enum {
   REC_W = 9 * 70000, KB_B = 32 * 70000, VB_B = 140 * 70000, KO_W = 70001, FR_W = 4096, WS_B = 1 << 20
 };
 
+// authorizations a transaction may carry (EEST's test_many_delegations has 4,798)
+#define AUTH_N 16384
 static uint64_t *auth, *at, *st, *tt, *ct, *ja, *jr, *fs, *ss, *logs, stk[4096], env[4 * 4200], bh[4 * 256], txw[32],
     *al, out[16], *rec, *ko, *vo, fr[FR_W], root[4];
 static uint8_t *ca, *mem, *inb, *rd, *ldata, *buf, *cdata, *kb, *vb, *ws, *lr;
@@ -75,12 +77,14 @@ static void be32(uint8_t *o, const uint64_t *w) {
     for (int j = 0; j < 8; j++) o[8 * l + j] = (uint8_t)(w[3 - l] >> (56 - 8 * j));
 }
 // keccak(rlp(logs)), logs = [[address, [topics], data] ...]
+// one log's RLP is at most its data (LD_B in all) and 200 bytes; there are at most 2^18 logs
+enum { LH_ITEM = LD_B + 256, LH_BODY = LD_B + 256 * (1 << 18) };
 static void logs_hash(uint64_t n, uint64_t h[4]) {
-  static uint8_t body[1 << 24];
+  static uint8_t body[LH_BODY];
   size_t bl = 0;
   for (uint64_t i = 0; i < n; i++) {
     const uint64_t *l = logs + 24 * i;
-    static uint8_t item[1 << 23];
+    static uint8_t item[LH_ITEM];
     size_t il = 0;
     uint8_t a32[32];
     // the account: entry base -> address words at +2
@@ -102,7 +106,7 @@ static void logs_hash(uint64_t n, uint64_t h[4]) {
     memcpy(body + bl, item, il);
     bl += il;
   }
-  static uint8_t all[(1 << 24) + 16];
+  static uint8_t all[LH_BODY + 16];
   size_t ah = rlp_hdr(all, bl, 1);
   memcpy(all + ah, body, bl);
   clever_evm_keccak256(all, ah + bl, h, 4);
@@ -239,6 +243,7 @@ static void run_line(char *line) {
     for (char *a = strtok(part[7], ";"); a; a = strtok(NULL, ";")) {
       char *f[6];
       if (split(a, ',', f, 6) < 6) continue;
+      if (nau >= AUTH_N) { printf("host input\n"); return; }
       for (int i = 0; i < 6; i++) wordz(f[i], auth + 24 * nau + 4 * i);
       nau++;
     }
@@ -270,7 +275,7 @@ int main(void) {
   logs = malloc(LOG_W * 8); ca = malloc(CA_B); mem = malloc(MEM_B); inb = malloc(INB_B); rd = malloc(RD_B);
   ldata = malloc(LD_B); buf = malloc(1 << 24); cdata = malloc(1 << 24); al = malloc(8 << 20);
   rec = malloc(REC_W * 8); ko = malloc(KO_W * 8); vo = malloc(KO_W * 8); kb = malloc(KB_B); vb = malloc(VB_B);
-  ws = malloc(WS_B); lr = malloc(1); auth = malloc(24 * 8 * 4096);
+  ws = malloc(WS_B); lr = malloc(1); auth = malloc(24 * 8 * AUTH_N);
   static char line[1 << 26];
   while (fgets(line, sizeof line, stdin)) { run_line(line); fflush(stdout); }
   return 0;

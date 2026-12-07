@@ -42,19 +42,19 @@ Apples-to-apples Linux x86_64 comparison of **`clever-evm main` (`6a583eb`)** vs
 
 ## Algorithmic Changes in R2
 
-1. **Dedicated 4x64 `secp256k1` (`src/secp256k1.clv`, wired in `src/precomp.clv`) — `3.08x` faster `ecrecover` (`1.38x` over `revm`/`libsecp256k1`)**
+1. **Dedicated 4x64 `secp256k1` (`src/secp256k1.clvr`, wired in `src/precomp.clvr`) — `3.08x` faster `ecrecover` (`1.38x` over `revm`/`libsecp256k1`)**
    - Benchmarked 5x52 (`10,167 us`) vs 4x64 (`6,660 us`) on x86_64; shipped 4x64 redundant representation in `[0, 2^256)` with fast `2^256 == 2^32 + 977 (mod p)` reduction.
    - Optimal 253S+12M `fe4Sqrt` addition chain; 62-bit variable-time Safegcd (`secp4InvMod`) mod `p` and mod `n`; fast 4x64 scalar multiply mod `n`.
    - GLV endomorphism split + 4-scalar simultaneous wNAF with `w=9` precomputed 128-point affine tables for `G` and `phi(G)` + `w=5` global-Z isomorphic odd-multiples table for `R` and `phi(R)`.
    - Complete `a=0` Jacobian `2M+5S` doubling (`dbl-2009-l`), `7M+4S` mixed addition (`madd-2007-bl`), and direct 64-byte `keccakP1600` pubkey hash.
-2. **Specialized `ruint`-grade 1/2/3/4-limb `divmod256` & 512/256 `mulmod` (`src/u256.clv`) — `1.38x`–`1.55x` faster division workloads**
+2. **Specialized `ruint`-grade 1/2/3/4-limb `divmod256` & 512/256 `mulmod` (`src/u256.clvr`) — `1.38x`–`1.55x` faster division workloads**
    - Division-free Moller-Granlund Algorithm 2 (`reciprocal` with 256-entry `RECIP_TBL`), Algorithm 6 (`reciprocal2`), and Algorithm 5 (`divrem3by2`).
    - Register-only specialized 1-limb (`div256by64` + quotient-only `div256by64Q` + power-of-2 & `d==1` fast paths), 2-limb (`divmod256By2`), 3-limb (`divmod256By3`), and 4-limb (`divmod256By4` with `q==1` `sub256` fast path) division.
    - Register-only 512/256 `rem512byN` specialized by 1/2/3/4-limb modulus, unrolled 4x4 product in `mulmod256`/`mulFull`, single-sub `addmod256` fast path, and `< 64` fast paths in `shl256`/`shr256`/`byte256`.
-3. **Keccak-256 & MPT/RLP Root (`src/keccak.clv`, `src/mpt.clv`, `src/rlp.clv`, `src/root.clv`) — `1.11x`–`1.27x` faster (`1.85x`–`1.87x` over `alloy-trie`)**
+3. **Keccak-256 & MPT/RLP Root (`src/keccak.clvr`, `src/mpt.clvr`, `src/rlp.clvr`, `src/root.clvr`) — `1.11x`–`1.27x` faster (`1.85x`–`1.87x` over `alloy-trie`)**
    - Preserved `keccakP1600(s)` intrinsic (retaining ARMv8.2 SHA-3 instructions on Apple M5 Max) while adding direct-lane 32B/64B paths, single-block `< 136B` word-wise direct absorb, and division-free multi-block absorb.
    - Word-wise `commonPrefixNibbles` (`loadBe64` + `clz >> 2`), binary-search `findChildEnd`, zero-copy `putPathDirect` and `prependListHeader`, inline single-key leaf fast path (skipping frame push & 192B memset), 8-byte word copies for child hashes, and compile-time empty trie root constant.
-4. **Interpreter Hot-Loop Tightening (`src/interp.clv`) — `1.08x`–`1.23x` faster across interpreter workloads**
+4. **Interpreter Hot-Loop Tightening (`src/interp.clvr`) — `1.08x`–`1.23x` faster across interpreter workloads**
    - Inlined `envWord`, `memLoad`, `memStore`, `isJumpdest`, `pushValue`; moved `OP_KECCAK256` into `evmResume` with inline `off+len <= msize` fast path and empty-hash constant.
    - Specialized `OP_PUSH1`, `OP_PUSH2`, `OP_PUSH32`, `OP_DUP1`, `OP_DUP2`, `OP_SWAP1`, and `b >= 2^255` fast path in `OP_MOD`.
    - Kept cold fields (`refund`, `retOff`, `retLen`, `nlogs`, `lbytes`) in `cs[4..8]` to eliminate GPR spills on `sp`, `pc`, `gas`, `cpad`, `it`.
@@ -63,7 +63,7 @@ Apples-to-apples Linux x86_64 comparison of **`clever-evm main` (`6a583eb`)** vs
 
 - **Safety & `@noabort(strict)`**: `14/14` exports `@noabort(strict)`, `0` `unsafe`, `0` trap sites in C and Wasm (`tools/sites.py`), `0` `__builtin_trap()` in emitted C, `CLEVER_TV=strict`.
 - **`clever-gate --check-obj`**: **PASS** — `clever_evm.c` (`traps=0, heap=0, obj_traps=0`), `clever_evm.wasm` (`exports=14, imports=0, reach_traps=0`, `wasm-validate --enable-all` valid), `clever_evm.direct.wasm` (`exports=14, imports=0, reach_traps=0`, `wasm-validate --enable-all` valid), `dist/` smoke test (`-Wall -Werror`) PASS.
-- **Formal Kernel Proofs (`tools/prove_laws.sh`)**: **90/90 laws proven** (`59` existing + `31` new R2 laws covering secp256k1 field/scalar/GLV/Safegcd/Jacobian/precomp tables, Moller-Granlund reciprocal table across all 256 buckets, `div256`/`mod256`/`mulmod256`, MPT `prependListHeader`/`commonPrefixNibbles`, and Keccak constants), `0` failed, `0` `sorry`, `0` extra axioms; all `4/4` negative controls (`tests/neg/false_law.clv`) rejected; `7/7` tested laws (`tests/laws/tested.clv`) PASS.
+- **Formal Kernel Proofs (`tools/prove_laws.sh`)**: **90/90 laws proven** (`59` existing + `31` new R2 laws covering secp256k1 field/scalar/GLV/Safegcd/Jacobian/precomp tables, Moller-Granlund reciprocal table across all 256 buckets, `div256`/`mod256`/`mulmod256`, MPT `prependListHeader`/`commonPrefixNibbles`, and Keccak constants), `0` failed, `0` `sorry`, `0` extra axioms; all `4/4` negative controls (`tests/neg/false_law.clvr`) rejected; `7/7` tested laws (`tests/laws/tested.clvr`) PASS.
 - **Differential & Randomized Fuzzing (0 disagreements / 0 failures)**:
   - `tests/difftest.py`: 20,000 single-frame programs (`-O2`) + 20,000 (`ASan+UBSan`) vs `revm 27.1.0`
   - `tests/txtest.py`: 5,000 Cancun + 3,000 Prague + 3,000 multi-tx (`x3`) + 3,000 Prague rollback (`x2`) across `-O2`, `ASan+UBSan`, `clever_evm.wasm`, and `clever_evm.direct.wasm` vs `revm 27.1.0` (44,000+ transactions total)

@@ -143,6 +143,7 @@ static int run_tx(char *txs, uint64_t fork) {
 static void run_line(char *line) {
   uint64_t fork = 0;
   if (line[0] == 'P' && line[1] == '!') { fork = 1; line += 2; }
+  else if (line[0] == 'Q' && line[1] == '!') { fork = 2; line += 2; }
   char *bar = strchr(line, '|');
   if (!bar) return;
   *bar = 0;

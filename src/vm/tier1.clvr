@@ -1,0 +1,1235 @@
+package evm
+
+import self.core.*
+import self.crypto.*
+
+// Tier 1: the schedule of a contract and the loop that runs it.
+//
+// The first runs of a contract go through the byte loop (evmResume, src/interp.clvr), which
+// needs nothing but the code and its JUMPDEST bitmap. A contract that is entered again, or
+// that loops, is compiled once (t1Compile) into a schedule in the code workspace: one
+// 8-byte item per code offset, so a jump target is an index and nothing is relocated.
+//
+//   item      bits 0..6 the kind (K_*), 8..15 the bytes to the next item, 16..63 an
+//             immediate: a PUSH value below 2^48, a jump target, a DUP/SWAP depth
+//   header    the item of a JUMPDEST, and of an instruction after which a block starts
+//             without one (JUMPI, GAS, SSTORE, a world op), carries the next block's
+//             header in bits 16..63: 16..39 the static gas of the whole block, 40..50 the
+//             stack height it needs, 51..63 how far above that the height may be
+//
+// A block is a run of instructions entered only at its first: from a JUMPDEST, or from
+// the instruction after a JUMPI, GAS, SSTORE or world op, to the next JUMP, JUMPI, STOP,
+// RETURN, REVERT, invalid opcode, GAS, SSTORE, world op, or the instruction before a
+// JUMPDEST. Its static gas and its stack bounds are checked once, on entry; inside it the
+// loop charges only the dynamic gas. When the entry check fails, some instruction of the
+// block would have failed its own check in the byte loop: the loop returns ST_DEOPT with
+// the state as it is before the block, and the byte loop runs it to the exact exceptional
+// halt. Inside a block the gas left is lower than the byte loop's by the static gas of the
+// block's remaining instructions; an instruction that reads the gas (GAS, SSTORE, the
+// calls and creates) or stops with it (STOP, RETURN, REVERT) is the last of its block, where
+// the two agree. A dynamic charge that fails here would leave the byte loop without the
+// gas for the rest of the block, so both end in an exceptional halt of the frame.
+//
+// The top of the stack is kept in a local (t); stk holds the items below it. Runs of
+// instructions that compilers emit together are one item (a PUSH and its consumer, a
+// comparison and its JUMPI, a DUP and its operator, stack shuffles): the item of the first
+// instruction is the fused one, the items of the others stay their own, never entered.
+
+const T1_NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+// the header of an empty block: no gas, no need, any height
+const T1_NOHDR: U64 = 0x2000_0000_0000_0000u64      // 1024 << 51
+// a header no stack height passes (need 2047)
+const T1_FAILHDR: U64 = 0x0007_FF00_0000_0000u64       // 2047 << 40
+
+const K_BAD: U64 = 0u64            // PUSH data: never run
+const K_JUMPDEST: U64 = 1u64       // header
+const K_STOP: U64 = 2u64
+const K_INVALID: U64 = 3u64
+const K_COLD: U64 = 4u64           // coldOp (src/interp.clvr) on the opcode
+const K_WORLD: U64 = 5u64          // header: the block after the world op
+const K_GAS: U64 = 6u64            // header
+const K_SSTORE: U64 = 7u64         // header
+const K_JUMP: U64 = 8u64
+const K_JUMPI: U64 = 9u64          // header
+const K_PUSH: U64 = 10u64          // imm
+const K_PUSHW: U64 = 11u64         // a PUSH wider than 48 bits, read from the code
+const K_PUSH32: U64 = 12u64
+const K_DUP1: U64 = 13u64
+const K_DUP: U64 = 14u64           // imm n
+const K_SWAP1: U64 = 15u64
+const K_SWAP: U64 = 16u64          // imm n
+const K_POP: U64 = 17u64
+const K_ADD: U64 = 18u64
+const K_MUL: U64 = 19u64
+const K_SUB: U64 = 20u64
+const K_DIV: U64 = 21u64
+const K_SDIV: U64 = 22u64
+const K_MOD: U64 = 23u64
+const K_SMOD: U64 = 24u64
+const K_ADDMOD: U64 = 25u64
+const K_MULMOD: U64 = 26u64
+const K_SIGNEXTEND: U64 = 27u64
+const K_LT: U64 = 28u64
+const K_GT: U64 = 29u64
+const K_SLT: U64 = 30u64
+const K_SGT: U64 = 31u64
+const K_EQ: U64 = 32u64
+const K_ISZERO: U64 = 33u64
+const K_AND: U64 = 34u64
+const K_OR: U64 = 35u64
+const K_XOR: U64 = 36u64
+const K_NOT: U64 = 37u64
+const K_BYTE: U64 = 38u64
+const K_SHL: U64 = 39u64
+const K_SHR: U64 = 40u64
+const K_SAR: U64 = 41u64
+const K_KECCAK: U64 = 42u64
+const K_ENV: U64 = 43u64           // imm: the ENV_* word to push
+const K_CALLDATALOAD: U64 = 44u64
+const K_CALLDATASIZE: U64 = 45u64
+const K_MLOAD: U64 = 46u64
+const K_MSTORE: U64 = 47u64
+const K_MSTORE8: U64 = 48u64
+const K_MSIZE: U64 = 49u64
+const K_SLOAD: U64 = 50u64
+// fused: jumps to a JUMPDEST known when compiling. imm: bits 0..19 the target, and for the
+// conditional ones 20..23 the comparison (t1Cc), 24..28 a stack depth, 29..47 a second
+// depth or a value. S[k] below is the k-th item from the top before the run.
+const K_JUMP_S: U64 = 51u64        // PUSH JUMP
+const K_JUMPI_S: U64 = 52u64       // PUSH JUMPI
+const K_JZ: U64 = 53u64            // ISZERO PUSH JUMPI
+const K_CJ: U64 = 54u64            // cmp [ISZERO] PUSH JUMPI: S[1] cmp S[2]
+const K_CJ_D: U64 = 55u64          // DUPm cmp ..: S[m] cmp S[1], which is popped
+const K_CJ_DD: U64 = 56u64         // DUPn DUPm cmp ..: two items compared, none popped
+const K_CJ_ID: U64 = 57u64         // PUSH v DUPm cmp ..: S[m - 1] cmp v
+const K_CJ_DI: U64 = 58u64         // DUPn PUSH v cmp ..: v cmp S[n]
+const K_SELJ: U64 = 59u64          // DUP1 PUSH v EQ PUSH JUMPI: imm target (16 bits) | v << 16
+const K_DJZ: U64 = 60u64           // DUPn ISZERO PUSH JUMPI
+const K_DJNZ: U64 = 61u64          // DUPn PUSH JUMPI
+const K_JOR: U64 = 62u64           // OR PUSH JUMPI
+const K_JAND: U64 = 63u64          // AND PUSH JUMPI
+const K_SWAP1_JUMP: U64 = 64u64    // SWAP1 JUMP
+const K_POP_JUMP: U64 = 65u64      // POP JUMP
+// fused: PUSH v and its consumer (imm: v)
+const K_ADDI: U64 = 66u64          // PUSH ADD
+const K_SUBI: U64 = 67u64          // PUSH SWAP1 SUB: top - v
+const K_RSUBI: U64 = 68u64         // PUSH SUB: v - top
+const K_MULI: U64 = 69u64
+const K_ANDI: U64 = 70u64
+const K_ORI: U64 = 71u64
+const K_EQI: U64 = 72u64
+const K_ILT: U64 = 73u64           // PUSH LT: v < top
+const K_IGT: U64 = 74u64           // PUSH GT: v > top
+const K_SHLI: U64 = 75u64
+const K_SHRI: U64 = 76u64
+const K_SARI: U64 = 77u64
+const K_MASK160: U64 = 78u64       // PUSH20 0xff..ff AND
+const K_MLOADI: U64 = 79u64
+const K_MSTOREI: U64 = 80u64
+// fused: DUPn (n >= 2, imm) and its consumer
+const K_DUP_ADD: U64 = 81u64
+const K_DUP_SUB: U64 = 82u64
+const K_DUP_MUL: U64 = 83u64
+const K_DUP_LT: U64 = 84u64
+const K_DUP_GT: U64 = 85u64
+const K_DUP_SLT: U64 = 86u64
+const K_DUP_SGT: U64 = 87u64
+const K_DUP_EQ: U64 = 88u64
+const K_DUP_AND: U64 = 89u64
+const K_DUP_OR: U64 = 90u64
+const K_DUP_SHL: U64 = 91u64
+const K_DUP_SHR: U64 = 92u64
+const K_DUP_MLOAD: U64 = 93u64     // DUPn MLOAD, n >= 1
+const K_DUP_MSTORE: U64 = 94u64
+// fused: two pushes of any sort (imm: 8 bits and 40, or 24 and 24)
+const K_DUP_DUP: U64 = 95u64       // DUPn DUPm: imm n | m << 8
+const K_PUSH_PUSH: U64 = 96u64     // imm a | b << 24
+const K_PUSH_DUP: U64 = 97u64      // PUSH v DUPn: imm n | v << 8
+const K_DUP_PUSH: U64 = 98u64      // DUPn PUSH v: imm n | v << 8
+// fused: stack shuffles
+const K_NIP: U64 = 99u64           // SWAP1 POP
+const K_SWAP_POP: U64 = 100u64     // SWAPn POP, n >= 2
+const K_POP2: U64 = 101u64         // POP POP
+const K_SWAP_SWAP: U64 = 102u64    // SWAPn SWAPm: imm n | m << 8
+const K_SWAP1_MSTORE: U64 = 103u64
+const K_SWAP1_SUB: U64 = 104u64
+const K_ADD_MLOAD: U64 = 105u64
+const K_DUP_ADD_MLOAD: U64 = 106u64  // DUPn ADD MLOAD, n >= 2
+const K_DUP_SHLI: U64 = 107u64     // DUPn PUSH k SHL: imm n | k << 8
+const K_POP2_JUMP: U64 = 108u64    // POP POP JUMP
+const K_SWAP_JUMP_S: U64 = 109u64  // SWAPn PUSH JUMP: imm target | n << 24
+
+inline fun t1It(kind: U64, len: U64, imm: U64): U64 = kind | ((len & 0xFFu64) << 8) | (imm << 16)
+
+// the header of a block with static gas g that needs `need` items and may be entered up to
+// height `hi`
+inline fun t1Hdr(g: U64, need: I64, hi: I64): U64 {
+  if (g >= 0x100_0000u64 || need < 0i64 || need > 1024i64 || hi < need || hi > 1024i64) { return T1_FAILHDR }
+  (g << 16) | (need.truncU64() << 40) | ((hi -% need).truncU64() << 51)
+}
+
+// true when code offset v is a JUMPDEST by the bitmap at ja[jo .. jo + jn)
+inline fun t1IsJd(ja: &Slice<U64>, jo: U64, jn: U64, n: U64, v: U64): Bool {
+  val w = v >> 6
+  if (v >= n || w >= jn || jo > ja.len || ja.len - jo <= w) { return false }
+  ((ja[jo + w] >> (v & 63u64)) & 1u64) != 0u64
+}
+
+// the item of one instruction that is not a PUSH, DUP, SWAP or JUMPDEST: (kind, imm, how it
+// ends its block: 0 it does not, 1 it does, 2 it does and a block follows it without a
+// JUMPDEST)
+fun t1Kind(op: U32, defined: Bool, pc: U64, n: U64): (U64, U64, U64) {
+  if (!defined) { return (K_INVALID, 0u64, 1u64) }
+  when (op) {
+    OP_STOP -> (K_STOP, 0u64, 1u64)
+    OP_ADD -> (K_ADD, 0u64, 0u64)
+    OP_MUL -> (K_MUL, 0u64, 0u64)
+    OP_SUB -> (K_SUB, 0u64, 0u64)
+    OP_DIV -> (K_DIV, 0u64, 0u64)
+    OP_SDIV -> (K_SDIV, 0u64, 0u64)
+    OP_MOD -> (K_MOD, 0u64, 0u64)
+    OP_SMOD -> (K_SMOD, 0u64, 0u64)
+    OP_ADDMOD -> (K_ADDMOD, 0u64, 0u64)
+    OP_MULMOD -> (K_MULMOD, 0u64, 0u64)
+    OP_SIGNEXTEND -> (K_SIGNEXTEND, 0u64, 0u64)
+    OP_LT -> (K_LT, 0u64, 0u64)
+    OP_GT -> (K_GT, 0u64, 0u64)
+    OP_SLT -> (K_SLT, 0u64, 0u64)
+    OP_SGT -> (K_SGT, 0u64, 0u64)
+    OP_EQ -> (K_EQ, 0u64, 0u64)
+    OP_ISZERO -> (K_ISZERO, 0u64, 0u64)
+    OP_AND -> (K_AND, 0u64, 0u64)
+    OP_OR -> (K_OR, 0u64, 0u64)
+    OP_XOR -> (K_XOR, 0u64, 0u64)
+    OP_NOT -> (K_NOT, 0u64, 0u64)
+    OP_BYTE -> (K_BYTE, 0u64, 0u64)
+    OP_SHL -> (K_SHL, 0u64, 0u64)
+    OP_SHR -> (K_SHR, 0u64, 0u64)
+    OP_SAR -> (K_SAR, 0u64, 0u64)
+    OP_KECCAK256 -> (K_KECCAK, 0u64, 0u64)
+    OP_ADDRESS -> (K_ENV, ENV_ADDRESS, 0u64)
+    OP_ORIGIN -> (K_ENV, ENV_ORIGIN, 0u64)
+    OP_CALLER -> (K_ENV, ENV_CALLER, 0u64)
+    OP_CALLVALUE -> (K_ENV, ENV_CALLVALUE, 0u64)
+    OP_GASPRICE -> (K_ENV, ENV_GASPRICE, 0u64)
+    OP_COINBASE -> (K_ENV, ENV_COINBASE, 0u64)
+    OP_TIMESTAMP -> (K_ENV, ENV_TIMESTAMP, 0u64)
+    OP_NUMBER -> (K_ENV, ENV_NUMBER, 0u64)
+    OP_PREVRANDAO -> (K_ENV, ENV_PREVRANDAO, 0u64)
+    OP_GASLIMIT -> (K_ENV, ENV_GASLIMIT, 0u64)
+    OP_CHAINID -> (K_ENV, ENV_CHAINID, 0u64)
+    OP_BASEFEE -> (K_ENV, ENV_BASEFEE, 0u64)
+    OP_BLOBBASEFEE -> (K_ENV, ENV_BLOBBASEFEE, 0u64)
+    OP_CALLDATALOAD -> (K_CALLDATALOAD, 0u64, 0u64)
+    OP_CALLDATASIZE -> (K_CALLDATASIZE, 0u64, 0u64)
+    OP_CODESIZE -> (K_PUSH, n, 0u64)
+    OP_PC -> (K_PUSH, pc, 0u64)
+    OP_POP -> (K_POP, 0u64, 0u64)
+    OP_MLOAD -> (K_MLOAD, 0u64, 0u64)
+    OP_MSTORE -> (K_MSTORE, 0u64, 0u64)
+    OP_MSTORE8 -> (K_MSTORE8, 0u64, 0u64)
+    OP_MSIZE -> (K_MSIZE, 0u64, 0u64)
+    OP_SLOAD -> (K_SLOAD, 0u64, 0u64)
+    OP_SSTORE -> (K_SSTORE, 0u64, 2u64)
+    OP_JUMP -> (K_JUMP, 0u64, 1u64)
+    OP_JUMPI -> (K_JUMPI, 0u64, 2u64)
+    OP_GAS -> (K_GAS, 0u64, 2u64)
+    OP_RETURN, OP_REVERT -> (K_COLD, 0u64, 1u64)
+    OP_BLOCKHASH, OP_BALANCE, OP_SELFBALANCE, OP_EXTCODESIZE, OP_EXTCODECOPY, OP_EXTCODEHASH,
+    OP_CALL, OP_CALLCODE, OP_DELEGATECALL, OP_STATICCALL, OP_CREATE, OP_CREATE2, OP_SELFDESTRUCT -> (K_WORLD, 0u64, 2u64)
+    else -> (K_COLD, 0u64, 0u64)
+  }
+}
+
+// Compiles the analyzed code cpad (the code and 33 zero bytes, JUMPDEST bitmap at
+// ja[jo .. jo + jn)) into the items ja[so .. so + n), which must be zero and must not
+// overlap the bitmap. Returns the header of the block at offset 0, or T_FULL when the
+// buffers do not fit.
+fun t1Compile(cpad: &Slice<U8>, ja: &mut Slice<U64>, jo: U64, jn: U64, so: U64): U64 {
+  if (cpad.len < 33u64) { return T_FULL }
+  val n = cpad.len - 33u64
+  if (so > ja.len || ja.len - so < n || n > 0xFFFF_FFFFu64) { return T_FULL }
+  var hdr0 = T1_NOHDR
+  // where the header of the running block goes: an item, n for hdr0, above n for nowhere
+  var lead = n
+  var g = 0u64
+  var d = 0i64
+  var need = 0i64
+  var hi = 1024i64
+  // the last five instructions of the running block, nearest first: offset (T1_NONE: none),
+  // opcode, the value of a PUSH below 2^48 (else T1_NONE), the instruction's own item
+  var p1 = T1_NONE
+  var o1 = 0u32
+  var v1 = T1_NONE
+  var i1 = 0u64
+  var m1 = false                     // o1 pushes 2^160 - 1
+  var p2 = T1_NONE
+  var o2 = 0u32
+  var v2 = T1_NONE
+  var i2 = 0u64
+  var p3 = T1_NONE
+  var o3 = 0u32
+  var v3 = T1_NONE
+  var i3 = 0u64
+  var p4 = T1_NONE
+  var o4 = 0u32
+  var v4 = T1_NONE
+  var p5 = T1_NONE
+  var o5 = 0u32
+  var v5 = T1_NONE
+  var pc = 0u64
+  for (k in 0u64 until n) {
+    if (pc >= n) { break }
+    val op = cpad[pc].toU32()
+    if (op == OP_JUMPDEST) {
+      val hb = t1Hdr(g, need, hi)
+      if (lead == n) { hdr0 = hb } else if (lead < n) { ja[so + lead] = ja[so + lead] | hb }
+      lead = pc
+      g = 1u64
+      d = 0i64
+      need = 0i64
+      hi = 1024i64
+      ja[so + pc] = K_JUMPDEST
+      p1 = T1_NONE
+      p2 = T1_NONE
+      p3 = T1_NONE
+      p4 = T1_NONE
+      p5 = T1_NONE
+      m1 = false
+      pc = pc +% 1u64
+    } else {
+      val info = OPTAB[op & 255u32]
+      val defined = (info >> 40) != 0u64
+      var plen = 0u64
+      var kind = K_COLD
+      var imm = 0u64
+      var term = 0u64
+      var pv = T1_NONE
+      var pm = false
+      if (op >= 0x5Fu32 && op <= 0x7Fu32) {
+        plen = (op - 0x5Fu32).toU64()
+        val v = if (plen == 0u64) { z256() } else { pushValue(cpad, pc +% 1u64, plen) }
+        if (fits64(v) && v.w0 < 0x1_0000_0000_0000u64) {
+          kind = K_PUSH
+          imm = v.w0
+          pv = v.w0
+        } else if (plen == 32u64) {
+          kind = K_PUSH32
+        } else {
+          kind = K_PUSHW
+          pm = v.w0 == T1_NONE && v.w1 == T1_NONE && v.w2 == 0xFFFF_FFFFu64 && v.w3 == 0u64
+        }
+      } else if (op >= 0x80u32 && op <= 0x8Fu32) {
+        imm = (op - 0x7Fu32).toU64()
+        kind = if (imm == 1u64) { K_DUP1 } else { K_DUP }
+      } else if (op >= 0x90u32 && op <= 0x9Fu32) {
+        imm = (op - 0x8Fu32).toU64()
+        kind = if (imm == 1u64) { K_SWAP1 } else { K_SWAP }
+      } else {
+        val (k0, i0, t0) = t1Kind(op, defined, pc, n)
+        kind = k0
+        imm = i0
+        term = t0
+        if (k0 == K_PUSH) { pv = i0 }
+      }
+      if (defined) {
+        // the block's stack bounds and static gas (the world layer charges a world op's)
+        val pops = ((info >> 16) & 0xFFu64).truncI64()
+        val lim = ((info >> 24) & 0x7FFu64).truncI64()
+        if (pops -% d > need) { need = pops -% d }
+        if (lim -% d < hi) { hi = lim -% d }
+        d = d +% ((info >> 44) & 0x1Fu64).truncI64() -% pops
+        if (kind != K_WORLD) { g = g +% (info & 0xFFFFu64) }
+      }
+      val end = pc +% 1u64 +% plen
+      val own = t1It(kind, 1u64 +% plen, imm)
+      ja[so + pc] = own
+      // fusions: the item of an earlier instruction becomes the item of the run ending here
+      if (p1 < pc) {
+        val isDup = op >= 0x80u32 && op <= 0x8Fu32
+        val isSwap = op >= 0x90u32 && op <= 0x9Fu32
+        val dn = (op -% 0x7Fu32).toU64()          // n when the instruction is DUPn
+        val sn = (op -% 0x8Fu32).toU64()          // n when it is SWAPn
+        val dup1 = o1 >= 0x80u32 && o1 <= 0x8Fu32
+        val swap1 = o1 >= 0x90u32 && o1 <= 0x9Fu32
+        val jdst = v1 < 0x10_0000u64 && t1IsJd(ja, jo, jn, n, v1)
+        var f = K_BAD
+        var fi = 0u64
+        var took = false                          // the run takes o1 from a run that ends with it
+        if (v1 != T1_NONE) {
+          fi = v1
+          took = true
+          when (op) {
+            OP_ADD -> { f = K_ADDI }
+            OP_SUB -> { f = K_RSUBI }
+            OP_MUL -> { f = K_MULI }
+            OP_AND -> { f = K_ANDI }
+            OP_OR -> { f = K_ORI }
+            OP_EQ -> { f = K_EQI }
+            OP_LT -> { f = K_ILT }
+            OP_GT -> { f = K_IGT }
+            OP_SHL -> { f = K_SHLI }
+            OP_SHR -> { f = K_SHRI }
+            OP_SAR -> { f = K_SARI }
+            OP_MLOAD -> { f = K_MLOADI }
+            OP_MSTORE -> { f = K_MSTOREI }
+            OP_JUMP -> { if (jdst) { f = K_JUMP_S } }
+            OP_JUMPI -> { if (jdst) { f = K_JUMPI_S } }
+            else -> {
+              took = false
+              if (pv != T1_NONE && kind == K_PUSH && v1 < 0x100_0000u64 && pv < 0x100_0000u64) {
+                f = K_PUSH_PUSH
+                fi = v1 | (pv << 24)
+              } else if (isDup && v1 < 0x100_0000_0000u64) {
+                f = K_PUSH_DUP
+                fi = dn | (v1 << 8)
+              }
+            }
+          }
+        } else if (m1) {
+          if (op == OP_AND) { f = K_MASK160 }
+        } else if (dup1) {
+          val n1 = (o1 -% 0x7Fu32).toU64()
+          fi = n1
+          if (op == OP_MLOAD) {
+            f = K_DUP_MLOAD
+          } else if (isDup) {
+            f = K_DUP_DUP
+            fi = n1 | (dn << 8)
+          } else if (pv != T1_NONE && kind == K_PUSH && pv < 0x100_0000_0000u64) {
+            f = K_DUP_PUSH
+            fi = n1 | (pv << 8)
+          } else if (n1 >= 2u64) {
+            when (op) {
+              OP_ADD -> { f = K_DUP_ADD }
+              OP_SUB -> { f = K_DUP_SUB }
+              OP_MUL -> { f = K_DUP_MUL }
+              OP_LT -> { f = K_DUP_LT }
+              OP_GT -> { f = K_DUP_GT }
+              OP_SLT -> { f = K_DUP_SLT }
+              OP_SGT -> { f = K_DUP_SGT }
+              OP_EQ -> { f = K_DUP_EQ }
+              OP_AND -> { f = K_DUP_AND }
+              OP_OR -> { f = K_DUP_OR }
+              OP_SHL -> { f = K_DUP_SHL }
+              OP_SHR -> { f = K_DUP_SHR }
+              OP_MSTORE -> { f = K_DUP_MSTORE }
+              else -> {}
+            }
+          }
+        } else if (swap1) {
+          val n1 = (o1 -% 0x8Fu32).toU64()
+          fi = n1
+          if (isSwap) {
+            f = K_SWAP_SWAP
+            fi = n1 | (sn << 8)
+          } else if (op == OP_POP) {
+            f = if (n1 == 1u64) { K_NIP } else { K_SWAP_POP }
+            took = true
+          } else if (n1 == 1u64) {
+            took = true
+            when (op) {
+              OP_JUMP -> { f = K_SWAP1_JUMP }
+              OP_MSTORE -> { f = K_SWAP1_MSTORE }
+              OP_SUB -> { f = K_SWAP1_SUB }
+              else -> {}
+            }
+          }
+        } else if (o1 == OP_POP) {
+          if (op == OP_POP) { f = K_POP2 } else if (op == OP_JUMP) { f = K_POP_JUMP }
+        } else if (o1 == OP_ADD) {
+          if (op == OP_MLOAD) { f = K_ADD_MLOAD }
+        }
+        if (f != K_BAD) {
+          ja[so + p1] = t1It(f, end -% p1, fi)
+          // a PUSH that is an operand here, a SWAP that is consumed here: the instruction
+          // before it keeps to itself (it may have been paired with this one)
+          if (took && p2 < p1) { ja[so + p2] = i2 }
+        }
+        if (p2 < p1) {
+          val l2 = end -% p2
+          val dup2 = o2 >= 0x80u32 && o2 <= 0x8Fu32
+          val n2 = (o2 -% 0x7Fu32).toU64()
+          if (v2 != T1_NONE && o1 == OP_SWAP1 && op == OP_SUB) {
+            // PUSH v SWAP1 SUB: top - v
+            ja[so + p2] = t1It(K_SUBI, l2, v2)
+            if (p3 < p2) { ja[so + p3] = i3 }
+          } else if (op == OP_MLOAD && o1 == OP_ADD && dup2 && n2 >= 2u64) {
+            ja[so + p2] = t1It(K_DUP_ADD_MLOAD, l2, n2)
+          } else if (op == OP_SHL && v1 < 256u64 && dup2) {
+            ja[so + p2] = t1It(K_DUP_SHLI, l2, n2 | (v1 << 8))
+          } else if (op == OP_JUMP && o1 == OP_POP && o2 == OP_POP) {
+            ja[so + p2] = t1It(K_POP2_JUMP, l2, 0u64)
+          } else if (op == OP_JUMP && jdst && o2 >= 0x90u32 && o2 <= 0x9Fu32) {
+            ja[so + p2] = t1It(K_SWAP_JUMP_S, l2, v1 | ((o2 -% 0x8Fu32).toU64() << 24))
+          } else if (op == OP_JUMPI && jdst) {
+            // what decides the jump: the comparison c (with its two operands b, a before
+            // it), negated when an ISZERO follows it
+            var neg = 0u64
+            var pc0 = p2
+            var oc = o2
+            var pb = p3
+            var ob = o3
+            var vb = v3
+            var pa = p4
+            var oa = o4
+            var va = v4
+            if (o2 == OP_ISZERO) {
+              ja[so + p2] = t1It(K_JZ, l2, v1)
+              neg = 7u64
+              pc0 = p3
+              oc = o3
+              pb = p4
+              ob = o4
+              vb = v4
+              pa = p5
+              oa = o5
+              va = v5
+              if (p3 < p2 && o3 >= 0x80u32 && o3 <= 0x8Fu32) {
+                ja[so + p3] = t1It(K_DJZ, end -% p3, v1 | ((o3 -% 0x7Fu32).toU64() << 24))
+              }
+            } else if (o2 == OP_OR) {
+              ja[so + p2] = t1It(K_JOR, l2, v1)
+            } else if (o2 == OP_AND) {
+              ja[so + p2] = t1It(K_JAND, l2, v1)
+            } else if (dup2) {
+              ja[so + p2] = t1It(K_DJNZ, l2, v1 | (n2 << 24))
+            }
+            val cc0 = when (oc) {
+              OP_LT -> 1u64
+              OP_EQ -> 2u64
+              OP_GT -> 4u64
+              OP_SLT -> 9u64
+              OP_SGT -> 12u64
+              else -> 0u64
+            }
+            if (cc0 != 0u64 && pc0 < p1 && (pc0 == p2 || p2 < p1)) {
+              val cj = v1 | ((cc0 ^ neg) << 20)
+              ja[so + pc0] = t1It(K_CJ, end -% pc0, cj)
+              if (pb < pc0) {
+                val bdup = ob >= 0x80u32 && ob <= 0x8Fu32
+                val adup = oa >= 0x80u32 && oa <= 0x8Fu32
+                val bn = (ob -% 0x7Fu32).toU64()
+                val an = (oa -% 0x7Fu32).toU64()
+                if (bdup) {
+                  ja[so + pb] = t1It(K_CJ_D, end -% pb, cj | (bn << 24))
+                  if (pa < pb) {
+                    if (adup) {
+                      // the second DUP reads the first's copy (DUP1) or one item less deep
+                      val xd = if (bn == 1u64) { an } else { bn -% 1u64 }
+                      ja[so + pa] = t1It(K_CJ_DD, end -% pa, cj | (an << 24) | (xd << 29))
+                    } else if (va < 0x8_0000u64 && bn >= 2u64) {
+                      ja[so + pa] = t1It(K_CJ_ID, end -% pa, cj | ((bn - 1u64) << 24) | (va << 29))
+                    }
+                  }
+                } else if (vb != T1_NONE && pa < pb && adup) {
+                  if (vb < 0x8_0000u64) {
+                    ja[so + pa] = t1It(K_CJ_DI, end -% pa, cj | (an << 24) | (vb << 29))
+                  } else if (cc0 == 2u64 && neg == 0u64 && an == 1u64 && vb < 0x1_0000_0000u64 && v1 < 0x1_0000u64) {
+                    ja[so + pa] = t1It(K_SELJ, end -% pa, v1 | (vb << 16))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (term != 0u64) {
+        val hb = t1Hdr(g, need, hi)
+        if (lead == n) { hdr0 = hb } else if (lead < n) { ja[so + lead] = ja[so + lead] | hb }
+        lead = if (term == 2u64) { pc } else { n +% 1u64 }
+        g = 0u64
+        d = 0i64
+        need = 0i64
+        hi = 1024i64
+        p1 = T1_NONE
+        p2 = T1_NONE
+        p3 = T1_NONE
+        p4 = T1_NONE
+        p5 = T1_NONE
+        m1 = false
+      } else {
+        p5 = p4
+        o5 = o4
+        v5 = v4
+        p4 = p3
+        o4 = o3
+        v4 = v3
+        p3 = p2
+        o3 = o2
+        v3 = v2
+        i3 = i2
+        p2 = p1
+        o2 = o1
+        v2 = v1
+        i2 = i1
+        p1 = pc
+        o1 = op
+        v1 = pv
+        i1 = own
+        m1 = pm
+      }
+      pc = end
+    }
+  }
+  val hb = t1Hdr(g, need, hi)
+  if (lead == n) { hdr0 = hb } else if (lead < n) { ja[so + lead] = ja[so + lead] | hb }
+  hdr0
+}
+
+// ---- the loop ----
+
+// the gas and memory size after making [off, off + len) addressable (len > 0): (status, gas,
+// msize)
+inline fun t1Mem(mem: &mut Slice<U8>, msize: U64, gas: U64, off: U256, len: U64): (U64, U64, U64) {
+  val o = off.w0
+  if ((off.w1 | off.w2 | off.w3) == 0u64 && o <= msize && msize - o >= len) { return (0u64, gas, msize) }
+  memExpand(mem, msize, gas, off, u256(len))
+}
+
+inline fun t1Mul(a: U256, b: U256): U256 {
+  if ((a.w1 | a.w2 | a.w3 | b.w1 | b.w2 | b.w3) == 0u64) {
+    val p = mulWide(a.w0, b.w0)
+    return U256(lo64(p), hi64(p), 0u64, 0u64)
+  }
+  mul256(a, b)
+}
+
+inline fun t1Div(a: U256, b: U256): U256 {
+  if ((a.w1 | a.w2 | a.w3 | b.w1 | b.w2 | b.w3) == 0u64) {
+    val dv = b.w0
+    if (dv == 0u64) { return z256() }
+    return u256(a.w0 / dv)
+  }
+  div256(a, b)
+}
+
+inline fun t1Mod(a: U256, b: U256): U256 {
+  if ((a.w1 | a.w2 | a.w3 | b.w1 | b.w2 | b.w3) == 0u64) {
+    val dv = b.w0
+    if (dv == 0u64) { return z256() }
+    return u256(a.w0 % dv)
+  }
+  if (b.w3 >= 0x8000_0000_0000_0000u64) { return if (lt256(a, b)) { a } else { sub256(a, b) } }
+  mod256(a, b)
+}
+
+inline fun t1Bool(c: Bool): U256 = u256(if (c) { 1u64 } else { 0u64 })
+
+// S[k] (k >= 1) with the top in t
+inline fun t1S(stk: &Array<U64, 4096>, t: U256, sp: U64, k: U64): U256 =
+  if (k == 1u64) { t } else { sget(stk, sp -% k) }
+
+// a cmp b for the comparison cc of a fused conditional jump: bit 0 jumps when a < b, bit 1
+// when a = b, bit 2 when a > b, bit 3 compares signed
+inline fun t1Cc(cc: U64, a: U256, b: U256): Bool {
+  if (eq256(a, b)) { return (cc & 2u64) != 0u64 }
+  val lt = if ((cc & 8u64) != 0u64) { slt256(a, b) } else { lt256(a, b) }
+  (cc & (if (lt) { 1u64 } else { 4u64 })) != 0u64
+}
+
+// t1Br with the target given apart from the item
+inline fun t1Bj(taken: Bool, dst: U64, x: U64, pc: U64): (U64, U64, U64) {
+  if (taken) { return (dst, dst, dst +% 1u64) }
+  val q = pc +% ((x >> 8) & 0xFFu64)
+  (q -% 1u64, q, q)
+}
+
+// where a conditional jump of item x at pc goes: (the item with the next block's header,
+// the offset the byte loop would continue at, the next item)
+inline fun t1Br(taken: Bool, x: U64, pc: U64): (U64, U64, U64) {
+  if (taken) {
+    val dst = x >> 16
+    return (dst, dst, dst +% 1u64)
+  }
+  val q = pc +% ((x >> 8) & 0xFFu64)
+  (q -% 1u64, q, q)
+}
+
+// Runs a frame on the schedule sc (the items of cpad's code, hdr0 the header of the block at
+// offset 0) from the state in res, as evmResume does (src/interp.clvr), and with its
+// results. ST_DEOPT: nothing ran since the state in res, which is at the start of a block
+// (or where this loop cannot start); evmResume continues from it.
+fun evmRunT1(sc: &Slice<U64>, hdr0: U64, cpad: &Slice<U8>, input: &Slice<U8>, env: &Slice<U64>,
+             stk: &mut Array<U64, 4096>, mem: &mut Slice<U8>, st: &mut Slice<U64>, tt: &mut Slice<U64>,
+             logs: &mut Slice<U64>, ldata: &mut Slice<U8>, rd: &Slice<U8>, jr: &mut Slice<U64>,
+             kc: &mut Slice<U64>, res: &mut Slice<U64>): U64 {
+  if (res.len < R_LEN) { return ST_HOST_WS }
+  if (cpad.len < 33u64) { return ST_DEOPT }
+  val n = cpad.len - 33u64
+  if (sc.len < n) { return ST_DEOPT }
+  var pc = res[R_PC]
+  var sp = res[R_SP]
+  if (sp > 1024u64) { sp = 1024u64 }
+  val gas0 = res[R_GAS]
+  // the header of the block that starts at pc: the code's first, a JUMPDEST's own (its item
+  // enters it), or the one after a world op
+  var eh = T1_NOHDR
+  if (pc == 0u64) {
+    eh = hdr0
+  } else if (pc < n && (sc[pc] & 127u64) == K_JUMPDEST) {
+    eh = T1_NOHDR
+  } else if (pc >= 1u64 && pc <= n && (sc[pc - 1u64] & 127u64) == K_WORLD) {
+    eh = sc[pc - 1u64]
+  } else {
+    return ST_DEOPT
+  }
+  val eg = (eh >> 16) & 0xFF_FFFFu64
+  if (sp -% ((eh >> 40) & 0x7FFu64) > (eh >> 51) || gas0 < eg) { return ST_DEOPT }
+  var gas = gas0 -% eg
+  var cs: Array<U64, 16> = [0u64; 16]
+  var mm: Array<U64, 10> = [0u64; 10]
+  cs[4] = res[R_REFUND]
+  cs[7] = res[R_LOGS]
+  cs[8] = res[R_LOGBYTES]
+  cs[11] = res[R_SELF]
+  cs[12] = res[R_RDLEN]
+  cs[13] = res[R_STATIC]
+  val self = res[R_SELF]
+  var msize = res[R_MSIZE]
+  var t = sget(stk, sp -% 1u64)
+  // every item but the last of a run stands for an instruction whose static gas (at least 1)
+  // the block's header charged
+  val iters = if (gas0 >= 0x7FFF_FFFF_FFFF_FFF0u64) { T1_NONE } else { gas0 *% 2u64 +% 4u64 }
+  var status = ST_HOST_WS
+  for (it in 0u64 until iters) {
+    if (pc >= n) { status = ST_STOP; break }
+    val x = sc[pc]
+    // a block to enter after this item: the item with its header, the offset the byte loop
+    // would continue at, the next item
+    var hx = T1_NONE
+    var dp = 0u64
+    var np = 0u64
+    when (x & 127u64) {
+      K_JUMPDEST -> {
+        val bg = (x >> 16) & 0xFF_FFFFu64
+        if (sp -% ((x >> 40) & 0x7FFu64) > (x >> 51) || gas < bg) { status = ST_DEOPT; break }
+        gas = gas -% bg
+        pc = pc +% 1u64
+      }
+      K_PUSH -> {
+        sset(stk, sp -% 1u64, t)
+        t = u256(x >> 16)
+        sp = sp +% 1u64
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_PUSHW -> {
+        sset(stk, sp -% 1u64, t)
+        val l = (x >> 8) & 0xFFu64
+        t = pushValue(cpad, pc +% 1u64, l -% 1u64)
+        sp = sp +% 1u64
+        pc = pc +% l
+      }
+      K_PUSH32 -> {
+        sset(stk, sp -% 1u64, t)
+        val p = pc + 1u64
+        t = U256(cpad.loadBe64(p + 24u64), cpad.loadBe64(p + 16u64), cpad.loadBe64(p + 8u64), cpad.loadBe64(p))
+        sp = sp +% 1u64
+        pc = pc +% 33u64
+      }
+      K_DUP1 -> {
+        sset(stk, sp -% 1u64, t)
+        sp = sp +% 1u64
+        pc = pc +% 1u64
+      }
+      K_DUP -> {
+        sset(stk, sp -% 1u64, t)
+        t = sget(stk, sp -% (x >> 16))
+        sp = sp +% 1u64
+        pc = pc +% 1u64
+      }
+      K_SWAP1 -> {
+        val i = sp -% 2u64
+        val a = sget(stk, i)
+        sset(stk, i, t)
+        t = a
+        pc = pc +% 1u64
+      }
+      K_SWAP -> {
+        val i = sp -% 1u64 -% (x >> 16)
+        val a = sget(stk, i)
+        sset(stk, i, t)
+        t = a
+        pc = pc +% 1u64
+      }
+      K_POP -> {
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 1u64
+      }
+      K_ADD -> { t = add256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SUB -> { t = sub256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_MUL -> { t = t1Mul(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_DIV -> { t = t1Div(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SDIV -> { t = sdiv256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_MOD -> { t = t1Mod(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SMOD -> { t = smod256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_ADDMOD -> {
+        t = addmod256(t, sget(stk, sp -% 2u64), sget(stk, sp -% 3u64))
+        sp = sp -% 2u64
+        pc = pc +% 1u64
+      }
+      K_MULMOD -> {
+        t = mulmod256Cached(t, sget(stk, sp -% 2u64), sget(stk, sp -% 3u64), mm)
+        sp = sp -% 2u64
+        pc = pc +% 1u64
+      }
+      K_SIGNEXTEND -> { t = signextend256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_LT -> { t = t1Bool(lt256(t, sget(stk, sp -% 2u64))); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_GT -> { t = t1Bool(lt256(sget(stk, sp -% 2u64), t)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SLT -> { t = t1Bool(slt256(t, sget(stk, sp -% 2u64))); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SGT -> { t = t1Bool(slt256(sget(stk, sp -% 2u64), t)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_EQ -> { t = t1Bool(eq256(t, sget(stk, sp -% 2u64))); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_ISZERO -> { t = t1Bool(isZero(t)); pc = pc +% 1u64 }
+      K_AND -> { t = and256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_OR -> { t = or256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_XOR -> { t = xor256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_NOT -> { t = not256(t); pc = pc +% 1u64 }
+      K_BYTE -> { t = byte256(t, sget(stk, sp -% 2u64)); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SHL -> { t = shl256(sget(stk, sp -% 2u64), t); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SHR -> { t = shr256(sget(stk, sp -% 2u64), t); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_SAR -> { t = sar256(sget(stk, sp -% 2u64), t); sp = sp -% 1u64; pc = pc +% 1u64 }
+      K_KECCAK -> {
+        val len = sget(stk, sp -% 2u64)
+        if (isZero(len)) {
+          t = U256(0x7bfad8045d85a470u64, 0xe500b653ca82273bu64, 0x927e7db2dcc703c0u64, 0xc5d2460186f7233cu64)
+        } else {
+          if (!fits64(len) || len.w0 > MAX_MEM) { status = ST_OOG; break }
+          val dg = words(len.w0) *% 6u64
+          if (gas < dg) { status = ST_OOG; break }
+          val (ms, g2, m2) = t1Mem(mem, msize, gas -% dg, t, len.w0)
+          if (ms != 0u64) { status = ms; break }
+          gas = g2
+          msize = m2
+          t = if (len.w0 == 64u64) { keccak64(mem, t.w0, kc) } else { keccak256Of(mem, t.w0, len.w0) }
+        }
+        sp = sp -% 1u64
+        pc = pc +% 1u64
+      }
+      K_ENV -> {
+        sset(stk, sp -% 1u64, t)
+        t = envWord(env, x >> 16)
+        sp = sp +% 1u64
+        pc = pc +% 1u64
+      }
+      K_CALLDATALOAD -> { t = loadPadded(input, t); pc = pc +% 1u64 }
+      K_CALLDATASIZE -> {
+        sset(stk, sp -% 1u64, t)
+        t = u256(input.len)
+        sp = sp +% 1u64
+        pc = pc +% 1u64
+      }
+      K_MLOAD -> {
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, t, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        t = memLoad(mem, t.w0)
+        pc = pc +% 1u64
+      }
+      K_MSTORE -> {
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, t, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        memStore(mem, t.w0, sget(stk, sp -% 2u64))
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 1u64
+      }
+      K_MSTORE8 -> {
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, t, 1u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        if (t.w0 < mem.len) { mem[t.w0] = sget(stk, sp -% 2u64).w0.truncU8() }
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 1u64
+      }
+      K_MSIZE -> {
+        sset(stk, sp -% 1u64, t)
+        t = u256(msize)
+        sp = sp +% 1u64
+        pc = pc +% 1u64
+      }
+      K_SLOAD -> {
+        val b = tFind(st, self, t, true)
+        if (b == T_FULL) { status = ST_HOST_TABLE; break }
+        val f = tFlags(st, b)
+        if ((f & T_WARM) == 0u64) {
+          if (gas < 2100u64) { status = ST_OOG; break }
+          gas = gas -% 2100u64
+          if (!jWord(st, J_ST, b, f | T_WARM, jr)) { status = ST_HOST_WS; break }
+        } else {
+          if (gas < 100u64) { status = ST_OOG; break }
+          gas = gas -% 100u64
+        }
+        t = tWord(st, b, 6u64)
+        pc = pc +% 1u64
+      }
+      K_GAS -> {
+        sset(stk, sp -% 1u64, t)
+        t = u256(gas)
+        sp = sp +% 1u64
+        hx = pc
+        dp = pc +% 1u64
+        np = dp
+      }
+      K_JUMP -> {
+        val dw = t.w0
+        val wide = (t.w1 | t.w2 | t.w3) != 0u64
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        if (wide || dw >= n) { status = ST_BAD_JUMP; break }
+        if ((sc[dw] & 127u64) != K_JUMPDEST) { status = ST_BAD_JUMP; break }
+        hx = dw
+        dp = dw
+        np = dw +% 1u64
+      }
+      K_SWAP1_JUMP -> {
+        val dst = sget(stk, sp -% 2u64)
+        sp = sp -% 1u64
+        val dw = dst.w0
+        if (!fits64(dst) || dw >= n) { status = ST_BAD_JUMP; break }
+        if ((sc[dw] & 127u64) != K_JUMPDEST) { status = ST_BAD_JUMP; break }
+        hx = dw
+        dp = dw
+        np = dw +% 1u64
+      }
+      K_POP_JUMP -> {
+        val dst = sget(stk, sp -% 2u64)
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        val dw = dst.w0
+        if (!fits64(dst) || dw >= n) { status = ST_BAD_JUMP; break }
+        if ((sc[dw] & 127u64) != K_JUMPDEST) { status = ST_BAD_JUMP; break }
+        hx = dw
+        dp = dw
+        np = dw +% 1u64
+      }
+      K_JUMPI -> {
+        val dw = t.w0
+        val wide = (t.w1 | t.w2 | t.w3) != 0u64
+        val c = sget(stk, sp -% 2u64)
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        if (!isZero(c)) {
+          if (wide || dw >= n) { status = ST_BAD_JUMP; break }
+          if ((sc[dw] & 127u64) != K_JUMPDEST) { status = ST_BAD_JUMP; break }
+          hx = dw
+          dp = dw
+          np = dw +% 1u64
+        } else {
+          hx = pc
+          dp = pc +% 1u64
+          np = dp
+        }
+      }
+      K_JUMP_S -> {
+        hx = x >> 16
+        dp = hx
+        np = hx +% 1u64
+      }
+      K_JUMPI_S -> {
+        val c = !isZero(t)
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        val (a, b, e) = t1Br(c, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_JZ -> {
+        val c = isZero(t)
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        val (a, b, e) = t1Br(c, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_CJ -> {
+        val c = t1Cc((x >> 36) & 15u64, t, sget(stk, sp -% 2u64))
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_CJ_D -> {
+        val c = t1Cc((x >> 36) & 15u64, t1S(stk, t, sp, (x >> 40) & 31u64), t)
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_CJ_DD -> {
+        val c = t1Cc((x >> 36) & 15u64, t1S(stk, t, sp, (x >> 45) & 0x7_FFFFu64), t1S(stk, t, sp, (x >> 40) & 31u64))
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_CJ_ID -> {
+        val c = t1Cc((x >> 36) & 15u64, t1S(stk, t, sp, (x >> 40) & 31u64), u256((x >> 45) & 0x7_FFFFu64))
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_CJ_DI -> {
+        val c = t1Cc((x >> 36) & 15u64, u256((x >> 45) & 0x7_FFFFu64), t1S(stk, t, sp, (x >> 40) & 31u64))
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_SELJ -> {
+        val c = fits64(t) && t.w0 == (x >> 32)
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xFFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_DJZ -> {
+        val c = isZero(t1S(stk, t, sp, (x >> 40) & 31u64))
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_DJNZ -> {
+        val c = !isZero(t1S(stk, t, sp, (x >> 40) & 31u64))
+        val (a, b, e) = t1Bj(c, (x >> 16) & 0xF_FFFFu64, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_JOR -> {
+        val c = !isZero(or256(t, sget(stk, sp -% 2u64)))
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        val (a, b, e) = t1Br(c, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_JAND -> {
+        val c = !isZero(and256(t, sget(stk, sp -% 2u64)))
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        val (a, b, e) = t1Br(c, x, pc)
+        hx = a; dp = b; np = e
+      }
+      K_DUP_ADD_MLOAD -> {
+        val off = add256(sget(stk, sp -% (x >> 16)), t)
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, off, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        t = memLoad(mem, off.w0)
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_DUP_SHLI -> {
+        val v = t1S(stk, t, sp, (x >> 16) & 0xFFu64)
+        sset(stk, sp -% 1u64, t)
+        t = shl256(v, u256(x >> 24))
+        sp = sp +% 1u64
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_POP2_JUMP -> {
+        val dst = sget(stk, sp -% 3u64)
+        sp = sp -% 3u64
+        t = sget(stk, sp -% 1u64)
+        val dw = dst.w0
+        if (!fits64(dst) || dw >= n) { status = ST_BAD_JUMP; break }
+        if ((sc[dw] & 127u64) != K_JUMPDEST) { status = ST_BAD_JUMP; break }
+        hx = dw
+        dp = dw
+        np = dw +% 1u64
+      }
+      K_SWAP_JUMP_S -> {
+        val i = sp -% 1u64 -% (x >> 40)
+        val a = sget(stk, i)
+        sset(stk, i, t)
+        t = a
+        hx = (x >> 16) & 0xFF_FFFFu64
+        dp = hx
+        np = hx +% 1u64
+      }
+      K_ADDI -> { t = add256(t, u256(x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_SUBI -> { t = sub256(t, u256(x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_RSUBI -> { t = sub256(u256(x >> 16), t); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_MULI -> { t = t1Mul(t, u256(x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_ANDI -> { t = u256(t.w0 & (x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_ORI -> { t = U256(t.w0 | (x >> 16), t.w1, t.w2, t.w3); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_EQI -> { t = t1Bool(fits64(t) && t.w0 == (x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_ILT -> { t = t1Bool(!fits64(t) || (x >> 16) < t.w0); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_IGT -> { t = t1Bool(fits64(t) && t.w0 < (x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_SHLI -> { t = shl256(t, u256(x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_SHRI -> { t = shr256(t, u256(x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_SARI -> { t = sar256(t, u256(x >> 16)); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_MASK160 -> { t = U256(t.w0, t.w1, t.w2 & 0xFFFF_FFFFu64, 0u64); pc = pc +% ((x >> 8) & 0xFFu64) }
+      K_MLOADI -> {
+        sset(stk, sp -% 1u64, t)
+        val off = x >> 16
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, u256(off), 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        t = memLoad(mem, off)
+        sp = sp +% 1u64
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_MSTOREI -> {
+        val off = x >> 16
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, u256(off), 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        memStore(mem, off, t)
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_DUP_ADD -> { t = add256(sget(stk, sp -% (x >> 16)), t); pc = pc +% 2u64 }
+      K_DUP_SUB -> { t = sub256(sget(stk, sp -% (x >> 16)), t); pc = pc +% 2u64 }
+      K_DUP_MUL -> { t = t1Mul(sget(stk, sp -% (x >> 16)), t); pc = pc +% 2u64 }
+      K_DUP_LT -> { t = t1Bool(lt256(sget(stk, sp -% (x >> 16)), t)); pc = pc +% 2u64 }
+      K_DUP_GT -> { t = t1Bool(lt256(t, sget(stk, sp -% (x >> 16)))); pc = pc +% 2u64 }
+      K_DUP_SLT -> { t = t1Bool(slt256(sget(stk, sp -% (x >> 16)), t)); pc = pc +% 2u64 }
+      K_DUP_SGT -> { t = t1Bool(slt256(t, sget(stk, sp -% (x >> 16)))); pc = pc +% 2u64 }
+      K_DUP_EQ -> { t = t1Bool(eq256(sget(stk, sp -% (x >> 16)), t)); pc = pc +% 2u64 }
+      K_DUP_AND -> { t = and256(sget(stk, sp -% (x >> 16)), t); pc = pc +% 2u64 }
+      K_DUP_OR -> { t = or256(sget(stk, sp -% (x >> 16)), t); pc = pc +% 2u64 }
+      K_DUP_SHL -> { t = shl256(t, sget(stk, sp -% (x >> 16))); pc = pc +% 2u64 }
+      K_DUP_SHR -> { t = shr256(t, sget(stk, sp -% (x >> 16))); pc = pc +% 2u64 }
+      K_DUP_MLOAD -> {
+        sset(stk, sp -% 1u64, t)
+        val off = sget(stk, sp -% (x >> 16))
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, off, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        t = memLoad(mem, off.w0)
+        sp = sp +% 1u64
+        pc = pc +% 2u64
+      }
+      K_DUP_MSTORE -> {
+        val off = sget(stk, sp -% (x >> 16))
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, off, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        memStore(mem, off.w0, t)
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 2u64
+      }
+      K_DUP_DUP -> {
+        sset(stk, sp -% 1u64, t)
+        sset(stk, sp, sget(stk, sp -% ((x >> 16) & 0xFFu64)))
+        t = sget(stk, sp +% 1u64 -% (x >> 24))
+        sp = sp +% 2u64
+        pc = pc +% 2u64
+      }
+      K_PUSH_PUSH -> {
+        sset(stk, sp -% 1u64, t)
+        sset(stk, sp, u256((x >> 16) & 0xFF_FFFFu64))
+        t = u256(x >> 40)
+        sp = sp +% 2u64
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_PUSH_DUP -> {
+        sset(stk, sp -% 1u64, t)
+        sset(stk, sp, u256(x >> 24))
+        t = sget(stk, sp +% 1u64 -% ((x >> 16) & 0xFFu64))
+        sp = sp +% 2u64
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_DUP_PUSH -> {
+        sset(stk, sp -% 1u64, t)
+        sset(stk, sp, sget(stk, sp -% ((x >> 16) & 0xFFu64)))
+        t = u256(x >> 24)
+        sp = sp +% 2u64
+        pc = pc +% ((x >> 8) & 0xFFu64)
+      }
+      K_NIP -> { sp = sp -% 1u64; pc = pc +% 2u64 }
+      K_SWAP_POP -> {
+        sset(stk, sp -% 1u64 -% (x >> 16), t)
+        sp = sp -% 1u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 2u64
+      }
+      K_POP2 -> {
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 2u64
+      }
+      K_SWAP_SWAP -> {
+        val i = sp -% 1u64 -% ((x >> 16) & 0xFFu64)
+        val a = sget(stk, i)
+        sset(stk, i, t)
+        val j = sp -% 1u64 -% (x >> 24)
+        t = sget(stk, j)
+        sset(stk, j, a)
+        pc = pc +% 2u64
+      }
+      K_SWAP1_MSTORE -> {
+        val off = sget(stk, sp -% 2u64)
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, off, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        memStore(mem, off.w0, t)
+        sp = sp -% 2u64
+        t = sget(stk, sp -% 1u64)
+        pc = pc +% 2u64
+      }
+      K_SWAP1_SUB -> { t = sub256(sget(stk, sp -% 2u64), t); sp = sp -% 1u64; pc = pc +% 2u64 }
+      K_ADD_MLOAD -> {
+        val off = add256(t, sget(stk, sp -% 2u64))
+        val (ms, g2, m2) = t1Mem(mem, msize, gas, off, 32u64)
+        if (ms != 0u64) { status = ms; break }
+        gas = g2
+        msize = m2
+        t = memLoad(mem, off.w0)
+        sp = sp -% 1u64
+        pc = pc +% 2u64
+      }
+      K_SSTORE, K_COLD -> {
+        sset(stk, sp -% 1u64, t)
+        cs[0] = pc; cs[1] = sp; cs[2] = gas; cs[3] = msize
+        coldOp(cpad[pc].toU32(), cs, cpad, sc.sub(0u64, 0u64), input, env, stk, mem, st, tt, logs, ldata, rd, jr)
+        sp = cs[1]; gas = cs[2]; msize = cs[3]
+        t = sget(stk, sp -% 1u64)
+        if (cs[9] != 0u64) { status = cs[10]; break }
+        if ((x & 127u64) == K_SSTORE) {
+          hx = pc
+          dp = pc +% 1u64
+          np = dp
+        } else {
+          pc = pc +% 1u64
+        }
+      }
+      K_WORLD -> {
+        // as the byte loop: its static gas must be there (the world layer charges it)
+        if (gas < (OPTAB[cpad[pc].toU32() & 255u32] & 0xFFFFu64)) { status = ST_OOG; break }
+        status = ST_WORLD
+        break
+      }
+      K_STOP -> { status = ST_STOP; break }
+      K_INVALID -> { status = ST_INVALID; break }
+      K_BAD -> { status = ST_HOST_WS; break }
+      else -> { status = ST_HOST_WS; break }
+    }
+    val hv = hx
+    if (hv != T1_NONE) {
+      if (hv >= sc.len) { status = ST_HOST_WS; break }
+      val h = sc[hv]
+      val bg = (h >> 16) & 0xFF_FFFFu64
+      if (sp -% ((h >> 40) & 0x7FFu64) > (h >> 51) || gas < bg) {
+        pc = dp
+        status = ST_DEOPT
+        break
+      }
+      gas = gas -% bg
+      pc = np
+    }
+  }
+  sset(stk, sp -% 1u64, t)
+  if (status >= ST_OOG && status < ST_HOST_WS) { gas = 0u64 }
+  res[R_STATUS] = status
+  res[R_GAS] = gas
+  res[R_REFUND] = cs[4]
+  res[R_RETOFF] = cs[5]
+  res[R_RETLEN] = cs[6]
+  res[R_LOGS] = cs[7]
+  res[R_LOGBYTES] = cs[8]
+  res[R_PC] = pc
+  res[R_SP] = sp
+  res[R_MSIZE] = msize
+  status
+}

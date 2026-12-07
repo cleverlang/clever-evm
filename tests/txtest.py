@@ -9,7 +9,7 @@ to each other, to themselves, to the identity precompile and to absent accounts,
 CREATE2 of init code built in memory, SELFDESTRUCT, BALANCE / EXTCODE* / SELFBALANCE and
 RETURNDATA*; and one transaction (a call, or a contract creation).
 
-    tests/txtest.py [--n N] [--seed S] [--keep FILE]
+    tests/txtest.py [--n N] [--seed S] [--keep FILE] [--fork cancun|prague] [--multi N] [--fused]
 """
 import argparse
 import os
@@ -29,6 +29,7 @@ OURS = os.path.join(ROOT, "out", "test", "txdriver")
 
 SENDER = "20" * 20
 MULTI = 1          # set by --multi N: up to N transactions in a row on the same state
+FUSED = False      # set by --fused: most code is tests/difftest.py's gen_fused (Tier-1 fusions)
 CONTRACTS = ["a1" * 20, "b2" * 20, "c3" * 20, "d4" * 20]
 ABSENT = ["e5" * 20, "f6" * 20]
 
@@ -258,7 +259,9 @@ def contract_code(r, depth=0):
     out = []
     for _ in range(r.randint(1, 8)):
         k = r.random()
-        if k < 0.35:
+        if FUSED and k < 0.6:
+            out += list(dt.gen_fused(r, len(out), r.random() < 0.3)[:-1])   # drop the STOP tail
+        elif k < 0.35:
             out += call_snippet(r)
         elif k < 0.5:
             out += create_snippet(r)
@@ -342,8 +345,10 @@ def main():
     ap.add_argument("--driver", default=OURS, help="the C driver, or a .wasm module (run by tests/wasm/txrun.mjs)")
     ap.add_argument("--fork", default="cancun", choices=["cancun", "prague"])
     ap.add_argument("--multi", type=int, default=1)
+    ap.add_argument("--fused", action="store_true", help="code mostly of the runs Tier 1 fuses")
     a = ap.parse_args()
-    global PRAGUE, MULTI
+    global PRAGUE, MULTI, FUSED
+    FUSED = a.fused
     PRAGUE = a.fork == "prague"
     MULTI = a.multi
     r = random.Random(a.seed)

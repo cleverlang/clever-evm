@@ -2,7 +2,9 @@ out/
 deps/clever/clever
 deps/fixtures/*
 !deps/fixtures/SHA256
-ref/*/target/
+ref/*/target
 bench/*/target/
 __pycache__/
 *.pyc
+deps/evm2
+ref/evm2/evm2ref-*

@@ -1,0 +1,6 @@
+package evm
+// The status of a precompile run (src/vm/precomp.clvr): PC_OK; PC_FAIL (an exceptional halt:
+// all the call's gas is consumed); or PC_UNSUPPORTED (the transaction stops with ST_UNSUPPORTED).
+const PC_OK: U64 = 0u64
+const PC_FAIL: U64 = 1u64
+const PC_UNSUPPORTED: U64 = 2u64

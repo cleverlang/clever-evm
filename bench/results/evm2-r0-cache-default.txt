@@ -1,0 +1,111 @@
+weth                               gas      51318  clever        1.12 us  evm2        0.61 us  evm2/clever  0.55x  loss
+fibonacci-calldata                 gas      84203  clever       19.45 us  evm2       11.15 us  evm2/clever  0.57x  loss
+onchain-lm-v2                      gas  456640284  clever   190916.33 us  evm2    98250.92 us  evm2/clever  0.51x  loss
+snailtracer                        gas  205087902  clever    33539.13 us  evm2    19512.74 us  evm2/clever  0.58x  loss
+burntpix                           gas   92419348  clever    26703.85 us  evm2    14645.06 us  evm2/clever  0.55x  loss
+erc20_transfer                     gas   13529850  clever     2912.51 us  evm2      922.55 us  evm2/clever  0.32x  loss
+factorial                          gas      87203  clever       21.54 us  evm2       11.84 us  evm2/clever  0.55x  loss
+curve-stableswap-2pool             gas     157780  clever       42.85 us  evm2       24.25 us  evm2/clever  0.57x  loss
+hash_10k                           gas    2572907  clever     1550.81 us  evm2      490.84 us  evm2/clever  0.32x  loss
+aggregation_router_v6              not run: evm2 and revm differ
+    evm2 invalid_InvalidNonce_{_expected:_39,_got:_0_}
+    revm revert 594151 - 0
+airdrop                            gas      23435  clever        0.38 us  evm2        0.34 us  evm2/clever  0.88x  loss
+balancer_vault                     gas      61668  clever       13.22 us  evm2       11.11 us  evm2/clever  0.84x  loss
+bswap64                            gas      21986  clever        0.62 us  evm2        0.47 us  evm2/clever  0.76x  loss
+bswap64_opt                        gas      21836  clever        0.57 us  evm2        0.44 us  evm2/clever  0.77x  loss
+counter                            gas      43363  clever        0.37 us  evm2        0.32 us  evm2/clever  0.87x  loss
+curve_3pool                        gas      59630  clever       12.16 us  evm2        7.53 us  evm2/clever  0.62x  loss
+curve_tricrypto2                   gas     100307  clever       29.07 us  evm2       17.71 us  evm2/clever  0.61x  loss
+eip2935                            gas      43363  clever        0.35 us  evm2        0.30 us  evm2/clever  0.85x  loss
+eip4788                            gas      25496  clever        0.34 us  evm2        0.32 us  evm2/clever  0.93x  loss
+entry_point_v0_7                   not run: evm2 and revm differ
+    evm2 invalid_InvalidNonce_{_expected:_121781,_got:_0_}
+    revm ok 251245 - 8 7a270f29ae17e8e2304ff1245deb50c3b6206bca82928d904f3e284d35c5ffd2.5dd25d5caf743d03705e252e2f4281a04e1eb90c4360cfce44be6917f2361c43.0000000000000000000000003201a34d3a9f6ab633afecbe67cc3f16
+fiat_token                         gas      23445  clever        0.38 us  evm2        0.34 us  evm2/clever  0.89x  loss
+precompile-blake2/precompile/blake2/100k_rounds gas     122716  clever      666.63 us  evm2      601.13 us  evm2/clever  0.90x  loss
+precompile-blake2/precompile/blake2/1024_rounds gas      23716  clever        7.04 us  evm2        6.38 us  evm2/clever  0.91x  loss
+precompile-blake2/precompile/blake2/10_rounds gas      22702  clever        0.28 us  evm2        0.29 us  evm2/clever  1.02x  tie
+precompile-blake2/precompile/blake2/12_rounds gas      22704  clever        0.30 us  evm2        0.30 us  evm2/clever  1.01x  tie
+precompile-blake2/precompile/blake2/200k_rounds gas     222716  clever     1339.56 us  evm2     1200.73 us  evm2/clever  0.90x  loss
+precompile-blake2/precompile/blake2/2_rounds gas      22694  clever        0.23 us  evm2        0.24 us  evm2/clever  1.06x  win
+precompile-blake2/precompile/blake2/4_rounds gas      22864  clever        0.24 us  evm2        0.25 us  evm2/clever  1.06x  win
+precompile-blake2/precompile/blake2/512_rounds gas      23204  clever        3.65 us  evm2        3.32 us  evm2/clever  0.91x  loss
+precompile-blake2/precompile/blake2/64_rounds gas      22756  clever        0.64 us  evm2        0.61 us  evm2/clever  0.95x  loss
+precompile-blake2/precompile/blake2/ethpandaops gas      22693  clever        0.22 us  evm2        0.24 us  evm2/clever  1.07x  win
+precompile-bls12-381/precompile/bls12_381/g1_add gas      24328  clever        0.22 us  evm2        0.21 us  evm2/clever  0.98x  tie
+precompile-bls12-381/precompile/bls12_381/g1_msm_1 gas      23176  clever        0.21 us  evm2        0.21 us  evm2/clever  1.01x  tie
+precompile-bls12-381/precompile/bls12_381/g1_msm_128 gas     298736  clever        2.56 us  evm2        0.43 us  evm2/clever  0.17x  loss
+precompile-bls12-381/precompile/bls12_381/g1_msm_2 gas      25352  clever        0.22 us  evm2        0.21 us  evm2/clever  0.95x  loss
+precompile-bls12-381/precompile/bls12_381/g1_msm_256 gas     576232  clever        4.98 us  evm2        0.67 us  evm2/clever  0.13x  loss
+precompile-bls12-381/precompile/bls12_381/g2_add gas      27644  clever        0.25 us  evm2        0.21 us  evm2/clever  0.87x  loss
+precompile-bls12-381/precompile/bls12_381/g2_msm_1 gas      24840  clever        0.22 us  evm2        0.21 us  evm2/clever  0.95x  loss
+precompile-bls12-381/precompile/bls12_381/g2_msm_128 gas     510780  clever        4.55 us  evm2        0.62 us  evm2/clever  0.14x  loss
+precompile-bls12-381/precompile/bls12_381/g2_msm_2 gas      28656  clever        0.26 us  evm2        0.21 us  evm2/clever  0.84x  loss
+precompile-bls12-381/precompile/bls12_381/g2_msm_256 gas    1000668  clever        8.96 us  evm2        1.05 us  evm2/clever  0.12x  loss
+precompile-bls12-381/precompile/bls12_381/map_fp2_to_g2 gas      22664  clever        0.21 us  evm2        0.22 us  evm2/clever  1.03x  win
+precompile-bls12-381/precompile/bls12_381/map_fp_to_g1 gas      21832  clever        0.21 us  evm2        0.22 us  evm2/clever  1.05x  win
+precompile-bls12-381/precompile/bls12_381/pairing_1 gas      25980  clever        0.24 us  evm2        0.22 us  evm2/clever  0.93x  loss
+precompile-bls12-381/precompile/bls12_381/pairing_16 gas     100596  clever        0.92 us  evm2        0.28 us  evm2/clever  0.30x  loss
+precompile-bls12-381/precompile/bls12_381/pairing_2 gas      30984  clever        0.28 us  evm2        0.22 us  evm2/clever  0.78x  loss
+precompile-bls12-381/precompile/bls12_381/pairing_8 gas      60876  clever        0.55 us  evm2        0.24 us  evm2/clever  0.44x  loss
+precompile-bls12-381/precompile/bls12_381/g1_add/ethpandaops gas      24316  clever        0.22 us  evm2        0.21 us  evm2/clever  0.96x  loss
+precompile-bls12-381/precompile/bls12_381/g1_msm/ethpandaops gas      23140  clever        0.21 us  evm2        0.22 us  evm2/clever  1.02x  tie
+precompile-bls12-381/precompile/bls12_381/g2_add/ethpandaops gas      27656  clever        0.25 us  evm2        0.22 us  evm2/clever  0.86x  loss
+precompile-bls12-381/precompile/bls12_381/g2_msm/ethpandaops gas      24804  clever        0.22 us  evm2        0.21 us  evm2/clever  0.96x  loss
+precompile-bls12-381/precompile/bls12_381/map_fp_to_g1/ethpandaops gas      21832  clever        0.20 us  evm2        0.21 us  evm2/clever  1.04x  win
+precompile-bls12-381/precompile/bls12_381/map_fp2_to_g2/ethpandaops gas      22664  clever        0.20 us  evm2        0.21 us  evm2/clever  1.04x  win
+precompile-bls12-381/precompile/bls12_381/pairing/ethpandaops gas      25980  clever        0.24 us  evm2        0.21 us  evm2/clever  0.91x  loss
+precompile-bn254/precompile/bn254/add gas      23198  clever        1.71 us  evm2        1.44 us  evm2/clever  0.84x  loss
+precompile-bn254/precompile/bn254/mul gas      28536  clever       28.34 us  evm2       19.63 us  evm2/clever  0.69x  loss
+precompile-bn254/precompile/bn254/pairing gas     140120  clever     1291.30 us  evm2      324.66 us  evm2/clever  0.25x  loss
+precompile-bn254/precompile/bn254/add/ethpandaops gas      23198  clever        1.71 us  evm2        1.43 us  evm2/clever  0.84x  loss
+precompile-bn254/precompile/bn254/mul/ethpandaops gas      28536  clever       28.39 us  evm2       19.88 us  evm2/clever  0.70x  loss
+precompile-bn254/precompile/bn254/pairing/ethpandaops gas    7589276  clever    89208.44 us  evm2    18846.40 us  evm2/clever  0.21x  loss
+precompile-ecrecover/precompile/ecrecover gas      25676  clever       14.78 us  evm2       14.04 us  evm2/clever  0.95x  loss
+precompile-ecrecover/precompile/ecrecover/ethpandaops gas      25676  clever       12.46 us  evm2       13.47 us  evm2/clever  1.08x  win
+precompile-identity/precompile/identity/size_0 gas      21015  clever        0.18 us  evm2        0.22 us  evm2/clever  1.17x  win
+precompile-identity/precompile/identity/size_32 gas      21530  clever        0.19 us  evm2        0.22 us  evm2/clever  1.16x  win
+precompile-identity/precompile/identity/size_256 gas      25135  clever        0.21 us  evm2        0.23 us  evm2/clever  1.07x  win
+precompile-identity/precompile/identity/size_1024 gas      37471  clever        0.30 us  evm2        0.25 us  evm2/clever  0.84x  loss
+precompile-identity/precompile/identity/ethpandaops gas      21530  clever        0.19 us  evm2        0.22 us  evm2/clever  1.17x  win
+precompile-kzg-point-evaluation/precompile/kzg_point_evaluation gas      73988  clever      857.06 us  evm2      413.72 us  evm2/clever  0.48x  loss
+precompile-kzg-point-evaluation/precompile/kzg_point_evaluation/ethpandaops gas      74072  clever      857.89 us  evm2      413.02 us  evm2/clever  0.48x  loss
+precompile-modexp/precompile/modexp/marius_1_even gas      25641  clever       61.79 us  evm2       25.99 us  evm2/clever  0.42x  loss
+precompile-modexp/precompile/modexp/mod_1024_exp_2 gas      59281  clever       51.80 us  evm2       27.50 us  evm2/clever  0.53x  loss
+precompile-modexp/precompile/modexp/mod_even_32b_exp_256 gas      24304  clever       32.71 us  evm2        7.73 us  evm2/clever  0.24x  loss
+precompile-modexp/precompile/modexp/mod_even_8b_exp_896 gas      23754  clever       18.92 us  evm2        5.07 us  evm2/clever  0.27x  loss
+precompile-modexp/precompile/modexp/mod_odd_256b_exp_1024 gas     380844  clever     3380.80 us  evm2      586.92 us  evm2/clever  0.17x  loss
+precompile-modexp/precompile/modexp/ethpandaops gas      24316  clever       39.19 us  evm2        8.01 us  evm2/clever  0.20x  loss
+precompile-p256verify/precompile/p256verify gas      23560  clever        0.21 us  evm2        0.21 us  evm2/clever  1.02x  tie
+precompile-p256verify/precompile/p256verify/ethpandaops gas      23536  clever        0.21 us  evm2        0.22 us  evm2/clever  1.02x  tie
+precompile-ripemd160/precompile/ripemd160/size_0 gas      21600  clever        0.32 us  evm2        0.36 us  evm2/clever  1.15x  win
+precompile-ripemd160/precompile/ripemd160/size_32 gas      22232  clever        0.33 us  evm2        0.36 us  evm2/clever  1.12x  win
+precompile-ripemd160/precompile/ripemd160/size_64 gas      22864  clever        0.45 us  evm2        0.50 us  evm2/clever  1.12x  win
+precompile-ripemd160/precompile/ripemd160/size_256 gas      26656  clever        0.87 us  evm2        0.94 us  evm2/clever  1.08x  win
+precompile-ripemd160/precompile/ripemd160/size_1024 gas      41800  clever        2.54 us  evm2        2.68 us  evm2/clever  1.05x  win
+precompile-ripemd160/precompile/ripemd160/ethpandaops gas      22864  clever        0.45 us  evm2        0.50 us  evm2/clever  1.11x  win
+precompile-sha256/precompile/sha256/size_0 gas      21060  clever        0.21 us  evm2        0.25 us  evm2/clever  1.20x  win
+precompile-sha256/precompile/sha256/size_32 gas      21584  clever        0.21 us  evm2        0.25 us  evm2/clever  1.17x  win
+precompile-sha256/precompile/sha256/size_64 gas      22108  clever        0.22 us  evm2        0.26 us  evm2/clever  1.17x  win
+precompile-sha256/precompile/sha256/size_256 gas      25252  clever        0.29 us  evm2        0.31 us  evm2/clever  1.07x  win
+precompile-sha256/precompile/sha256/size_1024 gas      37804  clever        0.60 us  evm2        0.53 us  evm2/clever  0.89x  loss
+precompile-sha256/precompile/sha256/ethpandaops gas      22108  clever        0.22 us  evm2        0.26 us  evm2/clever  1.18x  win
+push0_proxy                        gas      23652  clever        0.38 us  evm2        0.32 us  evm2/clever  0.84x  loss
+seaport                            gas      24051  clever        0.53 us  evm2        0.38 us  evm2/clever  0.71x  loss
+succinct_staking                   gas      49735  clever        4.01 us  evm2        2.43 us  evm2/clever  0.61x  loss
+uniswap_v2_pair                    gas      23568  clever        0.45 us  evm2        0.39 us  evm2/clever  0.88x  loss
+uniswap_v3_pool                    gas      33062  clever        3.05 us  evm2        2.09 us  evm2/clever  0.69x  loss
+uniswap_v4_pool_manager            not run: evm2 and revm differ
+    evm2 invalid_InvalidNonce_{_expected:_3,_got:_0_}
+    revm ok 100521 000000000000000000000000000000000000000000000000000000000002cf98 1 dd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438.792eb2838c16f85722a3453c8f227f6dc8117d111ab2e579b7bb9b414a
+univ2_router                       gas      22601  clever        0.69 us  evm2        0.52 us  evm2/clever  0.76x  loss
+universal_router                   not run: evm2 and revm differ
+    evm2 invalid_InvalidNonce_{_expected:_15990,_got:_0_}
+    revm ok 116932 - 2 40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f.db4c4d91f12ce76f5c9ac0eae193cf3b4d6684cd5f09bf35d03dd9ae6d8a43b1.00000000000000000000000066a9893cc07d91d95644aedd05d03f95
+usdc_proxy                         gas      28144  clever        0.55 us  evm2        0.42 us  evm2/clever  0.76x  loss
+usdt                               not run: evm2 and revm differ
+    evm2 invalid_InvalidNonce_{_expected:_1,_got:_0_}
+    revm ok 41285 - 1 ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef.000000000000000000000000d6b798604297535729c65a177f188695d48ee7b3.00000000000000000000000009f0b5c8d9e0f11e7a90b200c1bc3a358
+
+23 wins, 7 ties, 64 losses over 94 cases; 5 not run
