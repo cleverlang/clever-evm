@@ -109,7 +109,7 @@ def main():
     ap.add_argument("--evm2", default=os.path.join(ROOT, "ref", "evm2-nocache", "target", "release", "evm2ref-nocache"))
     ap.add_argument("--revm", default=os.path.join(ROOT, "ref", "revm", "target", "release", "revmref"))
     ap.add_argument("--guillotine", default=os.path.join(ROOT, "out", "bench", "guillotineref"))
-    ap.add_argument("--kingfisher", default="/Users/betterclever/projects/clever/clever-evm/deps/needlefish/zig-out/bin/evm-compare")
+    ap.add_argument("--kingfisher", default=os.environ.get("KINGFISHER_BIN", os.path.join(ROOT, "deps", "needlefish", "zig-out", "bin", "evm-compare")))
     ap.add_argument("--json", help="write JSON results")
     a = ap.parse_args()
     if a.baseline and not os.path.isfile(a.baseline):
