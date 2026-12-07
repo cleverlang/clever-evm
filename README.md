@@ -4,7 +4,7 @@ An Ethereum execution engine written in [Clever](https://github.com/cleverlang/c
 the Cancun and Prague (Pectra) EVM, every precompile 0x01-0x11, strict RLP, the Merkle
 Patricia Trie and the state root. Every export is `@noabort(strict)`. There is no `unsafe`,
 no heap and no trap site in the C or Wasm build. It ships as one C file with its header
-(`dist/`) and two Wasm builds, and it runs unchanged inside clever-zkvm's RV32IM executor.
+(`dist/`) and two Wasm builds.
 
 v0.2.0 adds three opt-in parts, all in Clever too:
 
@@ -17,7 +17,7 @@ v0.2.0 adds three opt-in parts, all in Clever too:
 
 | | |
 |---|---|
-| Speed | Paradigm's 9-fixture chart, 8 engines, every Keccak cache off. The JIT's geometric-mean speedup: **1.56x vs Kingfisher JIT**, **2.06x vs Guillotine JIT**, **6.85x vs evm2**, **12.30x vs revm 27.1**. It is faster than every other engine on all 9 fixtures (8/9 by more than 3% against Kingfisher JIT; `hash_10k` is 1.03x). See [BENCHMARKS.md](BENCHMARKS.md) |
+| Speed | Paradigm's 9-fixture chart, 8 engines, every Keccak cache off. The JIT's geometric-mean speedup: **1.56x vs Kingfisher JIT**, **2.06x vs Guillotine JIT**, **6.85x vs evm2's interpreter**, **12.30x vs revm 27.1**. It is faster than every other engine on all 9 fixtures (8/9 by more than 3% against Kingfisher JIT; `hash_10k` is 1.03x). See [BENCHMARKS.md](BENCHMARKS.md) |
 | ecrecover | 12.47 us (`precompile-ecrecover`) and 11.23 us (`ethpandaops`). That is 1.008x the geometric mean of Kingfisher JIT, 1.12x Guillotine JIT and 1.23x revm. Kingfisher's interpreter is still faster on both fixtures (0.98x) |
 | Post-quantum | An ERC-20-style token transfer authorised by an ML-DSA-44 signature runs end to end on the JIT in **13.87 us (72,112 tx/s on one core)**. revm's classical `ecrecover` transaction takes 14.83 us. ML-DSA-65: 20.62 us (48,501 tx/s) |
 | Scope | Every Cancun/Prague opcode. Calls, creates, EIP-6780 self-destruct. Transactions of types 0-4: EIP-1559, 2930, 4844, 3651, 3860, 7610, 7623 and 7702. All precompiles: ecrecover, sha256, ripemd160, identity, modexp, alt_bn128 add/mul/pairing, blake2f, KZG point evaluation, and the seven BLS12-381 operations of EIP-2537 including map-to-curve. Strict RLP, MPT and the state root |
@@ -25,7 +25,6 @@ v0.2.0 adds three opt-in parts, all in Clever too:
 | Proofs | **190 laws proven** by Clever's kernel (bit-blasting with LRAT certificates, and Lean 4.34), each on its own. No `sorry`, and no axiom beyond the set that cleverlang's `tools/proof_audit.lean` allows (`CLEVER_PROOF_AUDIT`). 90 engine laws (`src/laws/laws.clvr`), 71 JIT laws (`src/laws/jit_laws.clvr`: encodings, gas and refund fast paths, carries) and 29 precompile laws (`src/laws/precomp_laws.clvr`: BN254 / BLS12-381 field inversion, curve equations, group axioms). 4 negative controls, one per tactic, are rejected. 9 more laws are **tested, not proven** (`src/laws/tested.clvr`) |
 | Official vectors | execution-spec-tests v5.4.0 state tests, Cancun + Prague: **35,716 pass, 0 fail, 0 skip**, on the interpreter and on the JIT (`tests/eest.py`) |
 | Differential | Against revm 27.1.0 and alloy-rlp / alloy-trie, under ASan/UBSan and in both Wasm builds. **20,189 / 20,189** `ecrecover` transactions match revm, on the interpreter and on the JIT. The 9 chart fixtures match revm's output, gas, logs and post-state (`tests/chart_parity.py`). **202 / 202** `STATICCALL` checks of the PQ precompiles pass on both drivers: ACVP ML-DSA sigVer and ML-KEM encap/decap vectors, plus length, gas and fork boundaries (`bench/pq_evm_bench.py`) |
-| zkVM | `tools/build_rv32.sh`: the engine as a clever-zkvm guest, RV32IM only. For v0.2.0 that is 1,313,605 instructions, all in the zkVM ISA. `tools/run_rv32.sh` runs a transaction and its state root in clever-zkvm's executor. In R3 that took about 370k cycles with the native build's gas and root; the executor run was not repeated for v0.2.0 |
 
 Start with [docs/DESIGN.md](docs/DESIGN.md) for the architecture, the status codes, the
 buffer sizing rules and the status table.
@@ -80,3 +79,10 @@ The compiler is CleverLang `main` at `a28cb5ee` (0.2.1; `deps/clever/COMMIT`). P
 (`tools/heavy.sh`) part by part, so do not wrap it in heavy.sh. Third-party bugs found while
 testing go only to the private disclosure inbox, never into this repository; none have been
 found so far.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
+
+The benchmark programs under `deps/evmbench/` come from ipsilon/evm-benchmarks and keep their
+upstream license.
