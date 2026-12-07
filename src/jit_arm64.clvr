@@ -2282,7 +2282,10 @@ private fun emitStubs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
       val back: U64 = emitWord(words, state, A_B)
       patchBranch(words, state, back, rejoinWord)
     } else {
-      patchBranch(words, state, branchWord, state[WORDCOUNT_S])
+      val slow = state[WORDCOUNT_S]
+      patchBranch(words, state, branchWord, slow)
+      if (extraBranch1 != 0u64) { patchBranch(words, state, extraBranch1, slow) }
+      if (extraBranch2 != 0u64) { patchBranch(words, state, extraBranch2, slow) }
       fallback(words, state, targetPc, gasCredit)
     }
   }
@@ -4092,6 +4095,69 @@ private fun trySmallMul(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, x:
   materialize(words, state, source)
   val out = pushResultReuse(words, state, bits, true, source, false, 0u64)
   emitWord(words, state, jitEncodeAddShifted(valueReg(state, out, 0u64), valueReg(state, source, 0u64), ctz(power)))
+  true
+}
+
+// Keep a signed memory operand and its product in emitter scratch registers
+// when the adjacent addition can update a dead accumulator in place.
+private fun tryLoadMulAdd(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                          stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
+                          stubCount: &mut U64, stubPoolUsed: &mut U64, pc: U64, gasCredit: U64): Bool {
+  if (stubCount >= MAX_STUBS || stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S]) > STUB_POOL_CAP) { return false }
+  val top = state[HEIGHT_S] -% 1u64
+  val off = state[STACK_S + (top & 127u64)]
+  val factor = state[STACK_S + ((top -% 1u64) & 127u64)]
+  val acc = state[STACK_S + ((top -% 2u64) & 127u64)]
+  if (!isKnownSigned64(state, factor) || valueBits(state, factor) == 0u64 ||
+      limbs(state, acc) != 4u64 || valueRefs(state, acc) != 1u64 || valuePins(state, acc) != 0u64 ||
+      valueBacking(state, acc) == CONSTANT) { return false }
+  setValuePins(state, off, valuePins(state, off) +% 1u64)
+  setValuePins(state, factor, valuePins(state, factor) +% 1u64)
+  setValuePins(state, acc, valuePins(state, acc) +% 1u64)
+  materialize(words, state, off)
+  materialize(words, state, factor)
+  materialize(words, state, acc)
+  val offReg = valueReg(state, off, 0u64)
+  val factorReg = valueReg(state, factor, 0u64)
+  val badOff = guardMemOperand(words, state, off)
+  if (offReg == A_ZR) {
+    loadImmediate(words, state, T0, 32u64)
+  } else {
+    emitImm(words, state, A_ADD, T0, offReg, 32u64)
+  }
+  emitReg(words, state, A_SUBS, A_ZR, MSIZE, T0)
+  val badWindow = emitWord(words, state, A_BCOND | A_LO)
+  emitReg(words, state, A_ADD, ADDR, MEMORY, offReg)
+  emitPair(words, state, A_LDP, T0, T1, ADDR, 16i64, TARGET)
+  emitRev(words, state, T1, T1)
+  emitShift(words, state, A_ASRV, TARGET, T1, 63u64)
+  emitReg(words, state, A_SUBS, A_ZR, T0, TARGET)
+  emitPair(words, state, A_LDP, ADDR, T0, ADDR, 0i64, T0)
+  emitWord(words, state, jitEncodeCcmpEq(ADDR, TARGET))
+  emitWord(words, state, jitEncodeCcmpEq(T0, TARGET))
+  val wide = emitWord(words, state, A_BCOND | A_NE)
+  stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, wide,
+                              STUB_KIND_FALLBACK, pc, gasCredit, state[HEIGHT_S], badOff, badWindow)
+  stubCount = stubCount +% 1u64
+  emitReg(words, state, A_MUL, T0, T1, factorReg)
+  emitReg(words, state, A_SMULH, T1, T1, factorReg)
+  emitShift(words, state, A_ASRV, ADDR, T1, 63u64)
+  unpin(state, off)
+  unpin(state, factor)
+  unpin(state, acc)
+  popValue(state)
+  popValue(state)
+  popValue(state)
+  val out = pushResultReuse(words, state, 256u64, true, acc, false, 0u64)
+  for (i in 0u64 until 4u64) {
+    val insn = if (i == 0u64) { A_ADDS } else if (i == 3u64) { A_ADC } else { A_ADCS }
+    val limb = if (i == 0u64) { T0 } else if (i == 1u64) { T1 } else { ADDR }
+    val r = valueReg(state, out, i)
+    emitReg(words, state, insn, r, r, limb)
+  }
+  unpin(state, off)
+  unpin(state, factor)
+  unpin(state, acc)
   true
 }
 
@@ -6373,7 +6439,9 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                           }
                         }
                       }
-                      if (!sroaHit) {
+                      val loadMulAdd = deferHigh && pc +% 2u64 < curLast && readByte(code, pc +% 2u64) == OP_ADD &&
+                        tryLoadMulAdd(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, remaining +% cost)
+                      if (!sroaHit && !loadMulAdd) {
                         var trackStore: Bool = false
                         var storeOff: U64 = 0u64
                         var storeVal: U64 = 128u64
@@ -6425,7 +6493,10 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                           }
                         }
                       }
-                      if (deferHigh) {
+                      if (loadMulAdd) {
+                        remaining = remaining -% 8u64
+                        pc = pc +% 2u64
+                      } else if (deferHigh) {
                         binaryOp(words, state, mulMeta, mulCount, OP_MUL)
                         state[RAW_LOAD_S] = 128u64
                         remaining = remaining -% 5u64

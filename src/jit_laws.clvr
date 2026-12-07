@@ -1534,3 +1534,16 @@ law jit_keccak_pair_bitwise(a0: U64, a1: U64, b0: U64, b1: U64, c0: U64, c1: U64
     lo64(y) == (a0 ^ (b0 & ~c0)) && hi64(y) == (a1 ^ (b1 & ~c1))
 }
   proof by bv
+
+law jit_signed_mac_carry(a: U256, productLo: U64, productHi: U64): {
+  val sign = 0u64 -% (productHi >> 63u64)
+  val (lo, c0) = addCarry(a.w0, productLo, false)
+  val (hi, c1) = addCarry(a.w1, productHi, c0)
+  val (ext2, c2) = addCarry(a.w2, sign, c1)
+  val (ext3, _) = addCarry(a.w3, sign, c2)
+  eq256(U256(lo, hi, ext2, ext3), add256(a, U256(productLo, productHi, sign, sign)))
+}
+  proof by lean:
+    intro a lo hi
+    delta «evm::add256» «evm::eq256»
+    simp
