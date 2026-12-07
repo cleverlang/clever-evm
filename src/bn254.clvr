@@ -6,8 +6,9 @@ package evm
 
 // BN-254 fields and the D-type sextic twist used by historical Zcash.
 // u² = -1, v³ = 9 + u, w² = v. Untwisting sends (x, y) to (xw², yw³).
-instance BnFp =
-  MontField(4, [0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029])
+const BN_FP_MODULUS: Array<U64, 4> =
+  [0x3c208c16d87cfd47u64, 0x97816a916871ca8du64, 0xb85045b68181585du64, 0x30644e72e131a029u64]
+instance BnFp = MontField(4, BN_FP_MODULUS)
 instance BnFr =
   MontField(4, [0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029])
 instance BnFp2 =
@@ -28,6 +29,14 @@ instance BnFp6 = CubicExt(
 )
 instance BnFp12 = QuadExt(BnFp6, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2)
+
+fun bnFpFromLimbs(x: Array<U64, 4>): BnFp.Checked {
+  val (_, b0) = subBorrow(x[0], BN_FP_MODULUS[0], false)
+  val (_, b1) = subBorrow(x[1], BN_FP_MODULUS[1], b0)
+  val (_, b2) = subBorrow(x[2], BN_FP_MODULUS[2], b1)
+  val (_, b3) = subBorrow(x[3], BN_FP_MODULUS[3], b2)
+  if (b3) { BnFp.Checked(true, BnFp.toMont(x)) } else { BnFp.Checked(false, BnFp.ZERO) }
+}
 
 instance BnG1 = ShortWeierstrass(BnFp, BnFr, [0; 4], [3, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0],
   [0; 4], [0; 4], [0; 4], [0; 4], [0; 4], [0; 4])

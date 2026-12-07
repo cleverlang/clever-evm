@@ -1,0 +1,139 @@
+package evm
+
+// Experimental addresses and flat gas charges for fork 2, which otherwise uses Prague.
+// ML-DSA takes compact FIPS 204 pk || M' || sig and returns a 32-byte Boolean.
+// M' is the message representative passed to FIPS 204 Verify_internal (Algorithm 8).
+// For pure ML-DSA, pass 0x00 || len(context) || context || message as M'.
+// The 16 KiB message limit bounds the hashing cost of the flat gas schedule.
+// ML-KEM takes ek || m for deterministic encapsulation, or dk || ct for decapsulation.
+// Encapsulation returns ct || ss. Decapsulation returns ss, including implicit rejection.
+// Every ML-KEM input and result is public EVM data. Coin generation and key secrecy
+// belong to the application outside of EVM execution.
+//
+// Address  Operation           Gas     Input sizes in bytes     Return size
+// 0x12     ML-DSA-44 verify    15000   1312 + |M'| + 2420        32
+// 0x13     ML-DSA-65 verify    22000   1952 + |M'| + 3309        32
+// 0x14     ML-DSA-87 verify    30000   2592 + |M'| + 4627        32
+// 0x15     ML-KEM-768 encaps   10000   1184 + 32                1120
+// 0x16     ML-KEM-768 decaps   14000   2400 + 1088                32
+// 0x17     ML-KEM-1024 encaps  14000   1568 + 32                1600
+// 0x18     ML-KEM-1024 decaps  18000   3168 + 1568                32
+// Malformed ML-DSA input returns zero at the fixed charge. Malformed ML-KEM input
+// or a sampling failure ends the call exceptionally at the supplied gas limit.
+const PQ_FIRST: U64 = 0x12u64
+const PQ_LAST: U64 = 0x18u64
+const PQ_MAX_MESSAGE: U64 = 16384u64
+
+fun pqDsa44(src: &Slice<U8>, n: U64): Bool {
+  if (n < 3732u64 || n > 3732u64 + PQ_MAX_MESSAGE || n > src.len) { return false }
+  var pk: Array<U8, 1312> = [0u8; 1312]
+  var sig: Array<U8, 2420> = [0u8; 2420]
+  pk.copyFrom(src.sub(0u64, 1312u64))
+  sig.copyFrom(src.sub(n - 2420u64, 2420u64))
+  mldsa44VerifyInternal(pk, src.sub(1312u64, n - 3732u64), sig)
+}
+
+fun pqDsa65(src: &Slice<U8>, n: U64): Bool {
+  if (n < 5261u64 || n > 5261u64 + PQ_MAX_MESSAGE || n > src.len) { return false }
+  var pk: Array<U8, 1952> = [0u8; 1952]
+  var sig: Array<U8, 3309> = [0u8; 3309]
+  pk.copyFrom(src.sub(0u64, 1952u64))
+  sig.copyFrom(src.sub(n - 3309u64, 3309u64))
+  mldsa65VerifyInternal(pk, src.sub(1952u64, n - 5261u64), sig)
+}
+
+fun pqDsa87(src: &Slice<U8>, n: U64): Bool {
+  if (n < 7219u64 || n > 7219u64 + PQ_MAX_MESSAGE || n > src.len) { return false }
+  var pk: Array<U8, 2592> = [0u8; 2592]
+  var sig: Array<U8, 4627> = [0u8; 4627]
+  pk.copyFrom(src.sub(0u64, 2592u64))
+  sig.copyFrom(src.sub(n - 4627u64, 4627u64))
+  mldsa87VerifyInternal(pk, src.sub(2592u64, n - 7219u64), sig)
+}
+
+fun pqKem768Encaps(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  if (n != 1216u64 || src.len < n || out.len < 1120u64) { return false }
+  var ek: Array<U8, 1184> = [0u8; 1184]
+  ek.copyFrom(src.sub(0u64, 1184u64))
+  if (!mlkem768CheckEk(ek)) { return false }
+  var m: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { m[i] = src[1184u64 + i] }
+  var ct: Array<U8, 1088> = [0u8; 1088]
+  var ss: Array<Secret<U8>, 32> = [0u8; 32]
+  if (!mlkem768Encaps(ct, ss, ek, m)) { return false }
+  out.sub(0u64, 1088u64).copyFrom(ct)
+  for (i in 0u64 until 32u64) { out[1088u64 + i] = declassify(ss[i]) }
+  true
+}
+
+fun pqKem768Decaps(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  if (n != 3488u64 || src.len < n || out.len < 32u64) { return false }
+  var dk: Array<Secret<U8>, 2400> = [0u8; 2400]
+  for (i in 0u64 until 2400u64) { dk[i] = src[i] }
+  if (!mlkem768CheckDk(dk)) { return false }
+  var ct: Array<U8, 1088> = [0u8; 1088]
+  ct.copyFrom(src.sub(2400u64, 1088u64))
+  var ss: Array<Secret<U8>, 32> = [0u8; 32]
+  if (!mlkem768Decaps(ss, dk, ct)) { return false }
+  for (i in 0u64 until 32u64) { out[i] = declassify(ss[i]) }
+  true
+}
+
+fun pqKem1024Encaps(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  if (n != 1600u64 || src.len < n || out.len < 1600u64) { return false }
+  var ek: Array<U8, 1568> = [0u8; 1568]
+  ek.copyFrom(src.sub(0u64, 1568u64))
+  if (!mlkem1024CheckEk(ek)) { return false }
+  var m: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { m[i] = src[1568u64 + i] }
+  var ct: Array<U8, 1568> = [0u8; 1568]
+  var ss: Array<Secret<U8>, 32> = [0u8; 32]
+  if (!mlkem1024Encaps(ct, ss, ek, m)) { return false }
+  out.sub(0u64, 1568u64).copyFrom(ct)
+  for (i in 0u64 until 32u64) { out[1568u64 + i] = declassify(ss[i]) }
+  true
+}
+
+fun pqKem1024Decaps(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
+  if (n != 4736u64 || src.len < n || out.len < 32u64) { return false }
+  var dk: Array<Secret<U8>, 3168> = [0u8; 3168]
+  for (i in 0u64 until 3168u64) { dk[i] = src[i] }
+  if (!mlkem1024CheckDk(dk)) { return false }
+  var ct: Array<U8, 1568> = [0u8; 1568]
+  ct.copyFrom(src.sub(3168u64, 1568u64))
+  var ss: Array<Secret<U8>, 32> = [0u8; 32]
+  if (!mlkem1024Decaps(ss, dk, ct)) { return false }
+  for (i in 0u64 until 32u64) { out[i] = declassify(ss[i]) }
+  true
+}
+
+fun pqPrecompile(addr: U64, src: &Slice<U8>, n: U64, gas: U64, out: &mut Slice<U8>): (U64, U64, U64) {
+  if (addr < PQ_FIRST || addr > PQ_LAST) { return (PC_UNSUPPORTED, 0u64, 0u64) }
+  val cost = when (addr) {
+    0x12u64 -> 15000u64
+    0x13u64 -> 22000u64
+    0x14u64 -> 30000u64
+    0x15u64 -> 10000u64
+    0x16u64 -> 14000u64
+    0x17u64 -> 14000u64
+    else -> 18000u64
+  }
+  if (gas < cost || out.len < 32u64) { return (PC_FAIL, gas, 0u64) }
+  if (addr <= 0x14u64) {
+    val valid = when (addr) {
+      0x12u64 -> pqDsa44(src, n)
+      0x13u64 -> pqDsa65(src, n)
+      else -> pqDsa87(src, n)
+    }
+    out.sub(0u64, 32u64).fill(0u8)
+    out[31] = valid.toU8()
+    return (PC_OK, cost, 32u64)
+  }
+  val len = when (addr) {
+    0x15u64 -> if (pqKem768Encaps(src, n, out)) { 1120u64 } else { 0u64 }
+    0x16u64 -> if (pqKem768Decaps(src, n, out)) { 32u64 } else { 0u64 }
+    0x17u64 -> if (pqKem1024Encaps(src, n, out)) { 1600u64 } else { 0u64 }
+    else -> if (pqKem1024Decaps(src, n, out)) { 32u64 } else { 0u64 }
+  }
+  if (len == 0u64) { (PC_FAIL, gas, 0u64) } else { (PC_OK, cost, len) }
+}

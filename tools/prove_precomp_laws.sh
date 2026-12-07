@@ -17,7 +17,7 @@ for n in "${names[@]}"; do
   d=out/precomplawrun/$n
   rm -rf "$d"
   mkdir -p "$d"
-  for f in montfield safegcd towers weierstrass bn254 bls12381; do
+  for f in montfield safegcd towers weierstrass bn254 bls12381 u256 secp256k1; do
     ln -s "$here/src/$f.clvr" "$d/$f.clvr"
   done
   printf '[package]\nname = "evm"\n' > "$d/clever.toml"

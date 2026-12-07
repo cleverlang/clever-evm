@@ -254,6 +254,26 @@ inline fun b2mix(v: &mut Array<U64, 16>, a: U64, b: U64, c: U64, d: U64, x: U64,
   v[ib] = rotr(v[ib] ^ v[ic], 63u32)
 }
 
+fun b2ManyRounds(v: &mut Array<U64, 16>, m: &Array<U64, 16>, rounds: U64) {
+  // Precompute the public message schedule once for long invocations.
+  var schedule: Array<U64, 160> = [0u64; 160]
+  for (i in 0u64 until 160u64) { schedule[i] = m[B2_SIGMA[i].toU64() & 15u64] }
+  var row = 0u64
+  for (r in 0u64 until rounds) {
+    if (row >= 10u64) { row = 0u64 }
+    val s = row << 4
+    b2mix(v, 0u64, 4u64, 8u64, 12u64, schedule[s], schedule[s + 1u64])
+    b2mix(v, 1u64, 5u64, 9u64, 13u64, schedule[s + 2u64], schedule[s + 3u64])
+    b2mix(v, 2u64, 6u64, 10u64, 14u64, schedule[s + 4u64], schedule[s + 5u64])
+    b2mix(v, 3u64, 7u64, 11u64, 15u64, schedule[s + 6u64], schedule[s + 7u64])
+    b2mix(v, 0u64, 5u64, 10u64, 15u64, schedule[s + 8u64], schedule[s + 9u64])
+    b2mix(v, 1u64, 6u64, 11u64, 12u64, schedule[s + 10u64], schedule[s + 11u64])
+    b2mix(v, 2u64, 7u64, 8u64, 13u64, schedule[s + 12u64], schedule[s + 13u64])
+    b2mix(v, 3u64, 4u64, 9u64, 14u64, schedule[s + 14u64], schedule[s + 15u64])
+    row = row +% 1u64
+  }
+}
+
 // input: rounds (4 bytes BE), h (8 x u64 LE), m (16 x u64 LE), t (2 x u64 LE), f (1 byte)
 fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
   if (src.len < 213u64 || out.len < 64u64) { return }
@@ -272,16 +292,20 @@ fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
   v[12] = v[12] ^ t0
   v[13] = v[13] ^ t1
   if (last) { v[14] = ~v[14] }
-  for (r in 0u64 until rounds) {
-    val s = (r % 10u64) << 4
-    b2mix(v, 0u64, 4u64, 8u64, 12u64, m[B2_SIGMA[s].toU64() & 15u64], m[B2_SIGMA[s + 1u64].toU64() & 15u64])
-    b2mix(v, 1u64, 5u64, 9u64, 13u64, m[B2_SIGMA[s + 2u64].toU64() & 15u64], m[B2_SIGMA[s + 3u64].toU64() & 15u64])
-    b2mix(v, 2u64, 6u64, 10u64, 14u64, m[B2_SIGMA[s + 4u64].toU64() & 15u64], m[B2_SIGMA[s + 5u64].toU64() & 15u64])
-    b2mix(v, 3u64, 7u64, 11u64, 15u64, m[B2_SIGMA[s + 6u64].toU64() & 15u64], m[B2_SIGMA[s + 7u64].toU64() & 15u64])
-    b2mix(v, 0u64, 5u64, 10u64, 15u64, m[B2_SIGMA[s + 8u64].toU64() & 15u64], m[B2_SIGMA[s + 9u64].toU64() & 15u64])
-    b2mix(v, 1u64, 6u64, 11u64, 12u64, m[B2_SIGMA[s + 10u64].toU64() & 15u64], m[B2_SIGMA[s + 11u64].toU64() & 15u64])
-    b2mix(v, 2u64, 7u64, 8u64, 13u64, m[B2_SIGMA[s + 12u64].toU64() & 15u64], m[B2_SIGMA[s + 13u64].toU64() & 15u64])
-    b2mix(v, 3u64, 4u64, 9u64, 14u64, m[B2_SIGMA[s + 14u64].toU64() & 15u64], m[B2_SIGMA[s + 15u64].toU64() & 15u64])
+  if (rounds >= 32u64) {
+    b2ManyRounds(v, m, rounds)
+  } else {
+    for (r in 0u64 until rounds) {
+      val s = (r % 10u64) << 4
+      b2mix(v, 0u64, 4u64, 8u64, 12u64, m[B2_SIGMA[s].toU64() & 15u64], m[B2_SIGMA[s + 1u64].toU64() & 15u64])
+      b2mix(v, 1u64, 5u64, 9u64, 13u64, m[B2_SIGMA[s + 2u64].toU64() & 15u64], m[B2_SIGMA[s + 3u64].toU64() & 15u64])
+      b2mix(v, 2u64, 6u64, 10u64, 14u64, m[B2_SIGMA[s + 4u64].toU64() & 15u64], m[B2_SIGMA[s + 5u64].toU64() & 15u64])
+      b2mix(v, 3u64, 7u64, 11u64, 15u64, m[B2_SIGMA[s + 6u64].toU64() & 15u64], m[B2_SIGMA[s + 7u64].toU64() & 15u64])
+      b2mix(v, 0u64, 5u64, 10u64, 15u64, m[B2_SIGMA[s + 8u64].toU64() & 15u64], m[B2_SIGMA[s + 9u64].toU64() & 15u64])
+      b2mix(v, 1u64, 6u64, 11u64, 12u64, m[B2_SIGMA[s + 10u64].toU64() & 15u64], m[B2_SIGMA[s + 11u64].toU64() & 15u64])
+      b2mix(v, 2u64, 7u64, 8u64, 13u64, m[B2_SIGMA[s + 12u64].toU64() & 15u64], m[B2_SIGMA[s + 13u64].toU64() & 15u64])
+      b2mix(v, 3u64, 4u64, 9u64, 14u64, m[B2_SIGMA[s + 14u64].toU64() & 15u64], m[B2_SIGMA[s + 15u64].toU64() & 15u64])
+    }
   }
   for (i in 0u64 until 8u64) { out.storeLe64(i << 3, h[i] ^ v[i] ^ v[i + 8u64]) }
 }
@@ -291,6 +315,10 @@ fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
 
 // a field element: 32 big-endian bytes at src[o ..] (zero-padded), canonical (< p)
 fun bnFpAt(src: &Slice<U8>, n: U64, o: U64): BnFp.Checked {
+  if (o <= n && n - o >= 32u64 && o <= src.len && src.len - o >= 32u64) {
+    return bnFpFromLimbs([src.loadBe64(o + 24u64), src.loadBe64(o + 16u64),
+                          src.loadBe64(o + 8u64), src.loadBe64(o)])
+  }
   var b: Array<U8, 32> = [0u8; 32]
   for (i in 0u64 until 32u64) { b[i] = inByte(src, n, o +% i) }
   BnFp.fromBytes(b)
@@ -338,12 +366,10 @@ fun bnPutG1(out: &mut Slice<U8>, p: BnG1.Point) {
   if (out.len < 64u64) { return }
   val a = BnG1.toAffine(p)
   if (!a.ok) { out.sub(0u64, 64u64).fill(0u8); return }
-  val xb = BnFp.toBytes(a.p.x)
-  val yb = BnFp.toBytes(a.p.y)
-  for (i in 0u64 until 32u64) {
-    out[i] = xb[i]
-    out[32u64 + i] = yb[i]
-  }
+  val x = BnFp.fromMont(a.p.x)
+  val y = BnFp.fromMont(a.p.y)
+  putBe32(out, 0u64, U256(x[0], x[1], x[2], x[3]))
+  putBe32(out, 32u64, U256(y[0], y[1], y[2], y[3]))
 }
 
 fun ecadd(src: &Slice<U8>, n: U64, out: &mut Slice<U8>): Bool {
@@ -535,6 +561,7 @@ fun runPrecompile(addr: U64, fork: U64, src: &Slice<U8>, n: U64, gas: U64, out: 
     else -> {
       // EIP-2537 (Prague only; before it these addresses are plain empty accounts)
       if (fork >= 1u64 && addr >= 0x0Bu64 && addr <= 0x11u64) { bls2537(addr, src, n, gas, out, ws) }
+      else if (fork == FORK_PQ && addr >= PQ_FIRST && addr <= PQ_LAST) { pqPrecompile(addr, src, n, gas, out) }
       else { (PC_UNSUPPORTED, 0u64, 0u64) }
     }
   }

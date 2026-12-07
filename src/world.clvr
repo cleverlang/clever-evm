@@ -304,6 +304,7 @@ const CX_HOST: U64 = 5u64
 const CX_CLEANUP: U64 = 6u64
 const FORK_CANCUN: U64 = 0u64
 const FORK_PRAGUE: U64 = 1u64
+const FORK_PQ: U64 = 2u64
 
 inline fun fw(fs: &Slice<U64>, f: U64, i: U64): U64 = rdw(fs, f *% FS_W +% i)
 inline fun fset(fs: &mut Slice<U64>, f: U64, i: U64, v: U64) { wrw(fs, f *% FS_W +% i, v) }
@@ -1066,7 +1067,7 @@ fun evmTransact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, 
   var cx: Array<U64, 8> = [0u64; 8]
   var kc: Array<U64, 1> = [0u64; 1]         // no Keccak digest cache (honest uncached)
   cx[CX_FORK] = fork
-  cx[CX_NPRE] = if (fork >= FORK_PRAGUE) { 0x11u64 } else { 0x0Au64 }
+  cx[CX_NPRE] = if (fork == FORK_PQ) { PQ_LAST } else if (fork >= FORK_PRAGUE) { 0x11u64 } else { 0x0Au64 }
   var ok: Array<Bool, 1> = [true]
   val ttype = tx[0]
   val gasLimit = tx[1]

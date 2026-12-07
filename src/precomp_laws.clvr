@@ -113,6 +113,26 @@ fun bls12381FieldInvRoundtripOk(): Bool {
   okFp && okFp2
 }
 
+// Exercise signed redundant inputs and both pseudo-Mersenne folds against the
+// 4x64 field reference, including the cross-limb and modulus boundaries.
+fun secpFe52Boundary(x: U256, y: U256): Bool {
+  val a = fe52FromWord(x)
+  val b = fe52FromWord(y)
+  val sum = fe52Add(a, b)
+  val diff = fe52Sub(a, b)
+  val product = fe52Mul(sum, diff)
+  val square = fe52Sqr(diff)
+  val oldsum = fe4Add(x, y)
+  val olddiff = fe4Sub(x, y)
+  eq256(fe52Norm(a), fe4Norm(x)) &&
+  eq256(fe52Norm(fe52Neg(a)), fe4Neg(x)) &&
+  eq256(fe52Norm(fe52Dbl(a)), fe4Norm(fe4Dbl(x))) &&
+  eq256(fe52Norm(fe52Half(a)), fe4Norm(fe4Half(x))) &&
+  eq256(fe52Norm(product), fe4Norm(fe4Mul(oldsum, olddiff))) &&
+  eq256(fe52Norm(square), fe4Norm(fe4Sqr(olddiff))) &&
+  fe52IsZero(fe52Sub(a, a))
+}
+
 // ==== Precompile Algebraic Laws (Lean 4 Kernel Verified) ====
 
 law precomp_bn254_g1_group_laws(): bn254G1GroupLawsOk()
@@ -152,5 +172,54 @@ law precomp_bn254_fp_fp2_inv_roundtrip(): bn254FieldInvRoundtripOk()
     rfl
 
 law precomp_bls12381_fp_fp2_inv_roundtrip(): bls12381FieldInvRoundtripOk()
+  proof by lean:
+    rfl
+
+// Signed radix decomposition used before multiplication by the reduction constant.
+law secp_fe52_split52(v: I128):
+  (((v >> 52) << 52) +% (v & 0xFFFFFFFFFFFFFi128)) == v
+  proof by bv
+
+law secp_fe52_split48(v: I128):
+  (((v >> 48) << 48) +% (v & 0xFFFFFFFFFFFFi128)) == v
+  proof by bv
+
+law secp_fe52_fold_constant():
+  FE52_R260 == (FE_R.truncI64() << 4)
+  proof by lean:
+    rfl
+
+law secp_fe52_boundary_max():
+  secpFe52Boundary(U256(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64),
+                   U256(0xFFFFFFFEFFFFFC2Fu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64))
+  proof by lean:
+    rfl
+
+law secp_fe52_boundary_signed():
+  secpFe52Boundary(U256(0x000FFFFFFFFFFFFFu64, 0x1234567812345678u64, 0x8000000000000000u64, 0u64),
+                   U256(0u64, 0x1234567812345678u64, 0x8000000000000001u64, 0x8000000000000000u64))
+  proof by lean:
+    rfl
+
+law secp_fe52_zero_modulus():
+  fe52IsZero(fe52FromWord(U256(FE_P0, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64)))
+  proof by lean:
+    rfl
+
+// Arithmetic right shift by five covers the whole signed range [-2^58, 2^58).
+// Widening before or after add, subtract or double gives the same value.
+law secp_fe52_lazy_limb_exact(v: I64, w: I64): {
+  val a = v >> 5
+  val b = w >> 5
+  (a +% b).toI128() == a.toI128() +% b.toI128() &&
+  (a -% b).toI128() == a.toI128() -% b.toI128() &&
+  (a << 1).toI128() == a.toI128() +% a.toI128()
+}
+  proof by bv
+
+law precomp_bn254_limb_encoding():
+  bnFpFromLimbs([1u64, 0u64, 0u64, 0u64]).ok &&
+  BnFp.eq(bnFpFromLimbs([1u64, 0u64, 0u64, 0u64]).v, BnFp.ONE) &&
+  !bnFpFromLimbs(BN_FP_MODULUS).ok
   proof by lean:
     rfl

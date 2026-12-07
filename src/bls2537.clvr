@@ -661,10 +661,10 @@ fun blsMultiMiller(px: &Array<Array<U64, 6>, 8>, py: &Array<Array<U64, 6>, 8>,
 // a padded field element at src[o .. o + 64)
 fun bls64At(src: &Slice<U8>, o: U64): Bls12Fp.Checked {
   if (o > src.len || src.len - o < 64u64) { return Bls12Fp.Checked(false, Bls12Fp.ZERO) }
-  var top = 0u8
-  for (i in 0u64 until 16u64) { top = top | src[o + i] }
-  val c = blsFpAt(src, o + 16u64, false)
-  Bls12Fp.Checked(c.ok && top == 0u8, c.v)
+  if ((src.loadBe64(o) | src.loadBe64(o + 8u64)) != 0u64) {
+    return Bls12Fp.Checked(false, Bls12Fp.ZERO)
+  }
+  blsFpAt(src, o + 16u64, false)
 }
 
 fun blsG1At(src: &Slice<U8>, o: U64, subgroup: Bool): (Bool, Bls12G1.Point) {
@@ -697,8 +697,8 @@ fun blsG2At(src: &Slice<U8>, o: U64, subgroup: Bool): (Bool, Bls12G2.Point) {
 fun blsPutFp(out: &mut Slice<U8>, o: U64, a: Array<U64, 6>) {
   if (o > out.len || out.len - o < 64u64) { return }
   out.sub(o, 16u64).fill(0u8)
-  val b = Bls12Fp.toBytes(a)
-  for (i in 0u64 until 48u64) { out[o + 16u64 + i] = b[i] }
+  val b = Bls12Fp.fromMont(a)
+  for (i in 0u64 until 6u64) { out.storeBe64(o + 16u64 + (i << 3), b[5u64 - i]) }
 }
 
 fun blsPutG1(out: &mut Slice<U8>, p: Bls12G1.Point) {
@@ -721,6 +721,9 @@ fun blsPutG2(out: &mut Slice<U8>, q: Bls12G2.Point) {
 
 // 32 big-endian bytes at src[o ..] as 4 little-endian limbs
 fun blsScalarAt(src: &Slice<U8>, o: U64): Array<U64, 4> {
+  if (o <= src.len && src.len - o >= 32u64) {
+    return [src.loadBe64(o + 24u64), src.loadBe64(o + 16u64), src.loadBe64(o + 8u64), src.loadBe64(o)]
+  }
   var k: Array<U64, 4> = [0u64; 4]
   for (i in 0u64 until 32u64) {
     val j = 31u64 - i

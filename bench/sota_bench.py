@@ -101,6 +101,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--only", help="comma-separated fixture names")
     ap.add_argument("--chart", action="store_true", help="9 Paradigm launch chart fixtures")
+    ap.add_argument("--fixture-dir", default=os.path.join(ROOT, "out", "bench"),
+                    help="directory for generated transaction fixtures")
     ap.add_argument("--clever-interp", default=os.path.join(ROOT, "out", "bench", "txbench"))
     ap.add_argument("--clever-jit", default=os.path.join(ROOT, "out", "bench", "txbench-jit"))
     ap.add_argument("--baseline", help="previous Clever JIT binary to time in the same rounds")
@@ -114,7 +116,7 @@ def main():
         ap.error(f"baseline binary missing: {a.baseline}")
 
     only = set(a.only.split(",")) if a.only else None
-    os.makedirs(os.path.join(ROOT, "out", "bench"), exist_ok=True)
+    os.makedirs(a.fixture_dir, exist_ok=True)
 
     engines = []
     if os.path.exists(a.revm):
@@ -157,8 +159,8 @@ def main():
         if (only and name not in only and base not in only) or (a.chart and base not in evm2run.CHART):
             continue
         slug = "".join(c if c.isalnum() else "_" for c in name)
-        path = os.path.join(ROOT, "out", "bench", "sota_" + slug + ".txt")
-        jpath = os.path.join(ROOT, "out", "bench", "sota_" + slug + ".json")
+        path = os.path.join(a.fixture_dir, "sota_" + slug + ".txt")
+        jpath = os.path.join(a.fixture_dir, "sota_" + slug + ".json")
         open(path, "w").write(line + "\n")
         if os.path.exists(a.kingfisher):
             write_kf_workload(name, line, jpath)

@@ -59,7 +59,7 @@ def fixture_lines():
         for case, t in d.items():
             name = f if len(d) == 1 else f"{f}/{case}"
             tx = t["transaction"]
-            posts = next(iter(t["post"].values()))
+            fork, posts = next(iter(t["post"].items()))
             ix = posts[0]["indexes"]
             sender = h(tx["sender"]).rjust(40, "0")
             accs = []
@@ -72,7 +72,8 @@ def fixture_lines():
             value = h(tx.get("value", ["0x0"])[ix.get("value", 0)])
             gas = min(int(tx["gasLimit"][ix.get("gas", 0)], 16), 1 << 36)   # under the block gas limit (2^40)
             data = hb(tx["data"][ix.get("data", 0)])
-            yield name, ";".join(accs) + f"|{sender},{to},{value},{gas},{data}"
+            prefix = "P!" if fork == "Prague" else ""
+            yield name, prefix + ";".join(accs) + f"|{sender},{to},{value},{gas},{data}"
 
 
 def one(cmd, text=None):

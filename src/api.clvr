@@ -100,8 +100,8 @@ export fun clever_evm_storage_put(at: &mut Slice<U64>, st: &mut Slice<U64>, a: &
   tPut(st, b, U256(k[0], k[1], k[2], k[3]), U256(v[0], v[1], v[2], v[3]))
 }
 
-// one transaction: see evmTransact (src/world.clvr); fork 0 Cancun, 1 Prague; auths: EIP-7702
-// authorizations, 24 words each (tx[31] of them)
+// One transaction: fork 0 Cancun, 1 Prague, 2 experimental PQ on Prague (src/pq_precomp.clvr).
+// auths contains tx[31] EIP-7702 authorizations of 24 words each.
 @noabort(strict)
 export fun clever_evm_transact(fork: U64, tx: &Slice<U64>, cdata: &Slice<U8>, al: &Slice<U64>, auths: &Slice<U64>,
                                env: &mut Slice<U64>,

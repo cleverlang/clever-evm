@@ -252,6 +252,10 @@ fn run_tx(line: &str) -> String {
 fn txbench(path: &str, iters: u64) {
     let line = std::fs::read_to_string(path).unwrap();
     let line = line.trim();
+    let (spec, line) = match line.strip_prefix("P!") {
+        Some(rest) => (SpecId::PRAGUE, rest),
+        None => (SpecId::CANCUN, line),
+    };
     let (accs, txs) = line.split_once('|').unwrap();
     let mut db = CacheDB::<EmptyDB>::default();
     for a in accs.split(';').filter(|a| !a.is_empty()) {
@@ -280,7 +284,9 @@ fn txbench(path: &str, iters: u64) {
         txe.value = word(t[2]);
         txe
     };
-    let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(cfg()).build_mainnet();
+    let mut c = cfg();
+    c.spec = spec;
+    let mut evm = Context::mainnet().with_db(db).with_block(block()).with_cfg(c).build_mainnet();
     let mut used = 0u64;
     let mut status: &'static str = "";
     for _ in 0..(iters / 10).max(1) {
