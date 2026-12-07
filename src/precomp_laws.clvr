@@ -189,6 +189,73 @@ law secp_fe52_fold_constant():
   proof by lean:
     rfl
 
+// The high word of the first Solinas fold is at most FE_R. Its product
+// with FE_R occupies at most 65 bits, so one final carry can be folded.
+law secp_fe4_fold_bound(high: U64):
+  if (high > FE_R) { true } else { hi64(mulWide(high, FE_R)) <= 1u64 }
+  proof by bv
+
+law secp_fe4_table_pack(w0: U64, w1: U64, w2: U64, w3: U64): {
+  val word = U256(w0, w1, w2, w3)
+  val packed = fe52Pack(fe52FromWord(word))
+  packed.w0 == w0 && packed.w1 == w1 && packed.w2 == w2 && packed.w3 == w3
+}
+  proof by lean:
+    intro w0 w1 w2 w3
+    delta «evm::fe52Pack» «evm::fe52FromWord» «evm::FE52_MASK»
+    simp only [Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+    repeat' apply And.intro
+    all_goals
+      apply UInt64.toBitVec_inj.mp
+      apply BitVec.eq_of_getLsbD_eq_iff.mpr
+      intro i hi
+      simp only [UInt64.toBitVec_and, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftRight,
+        BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', BitVec.getLsbD_and, BitVec.getLsbD_or,
+        BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_ofNat]
+      revert hi
+      iterate 64
+        cases i
+        · intro h
+          simp
+        rename_i i
+      intro hi
+      omega
+
+law secp_fe4_reduce_max(): {
+  val max = 0xFFFFFFFFFFFFFFFFu64
+  eq256(fe4Norm(fe4Reduce(max, max, max, max, max, max, max, max)),
+        U256(0x000007A2000E90A0u64, 1u64, 0u64, 0u64))
+}
+  proof by lean:
+    rfl
+
+law secp_fe4_reduce_no_final_carry(): {
+  val max = 0xFFFFFFFFFFFFFFFFu64
+  eq256(fe4Norm(fe4Reduce(0u64, 0u64, 0u64, 0u64, max, max, max, max)),
+        U256(0x000007A1000E8CD0u64, 1u64, 0u64, 0u64))
+}
+  proof by lean:
+    rfl
+
+law secp_fe4_square_max(): {
+  val max = 0xFFFFFFFFFFFFFFFFu64
+  val a = U256(max, max, max, max)
+  val expected = U256(0x000007A0000E8900u64, 1u64, 0u64, 0u64)
+  eq256(fe4Norm(fe4Sqr(a)), expected) && eq256(fe4Norm(fe4Mul(a, a)), expected)
+}
+  proof by lean:
+    rfl
+
+law secp_fe4_interleaved_inverse_and_squares(): {
+  val r = u256(2u64)
+  val x = u256(3u64)
+  val (inverse, squared) = secp4InvOrderSqr88(r, x)
+  eq256(inverse, secp4InvMod(r, N62_0, N62_1, N62_2, N62_3, N62_4, N_INV62)) &&
+  eq256(squared, fe4SqrN(x, 88u32))
+}
+  proof by lean:
+    rfl
+
 law secp_fe52_boundary_max():
   secpFe52Boundary(U256(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64),
                    U256(0xFFFFFFFEFFFFFC2Fu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64))

@@ -1,8 +1,7 @@
 package evm
 
-// secp256k1 recovery (EIP-1 / EIP-7702). Field operations use unsigned 5x52 limbs,
-// the 253-squaring square-root chain and Jacobian formulas for a = 0. Order
-// arithmetic and the 62-bit variable-time Safegcd inverse operate on 4x64 words.
+// secp256k1 recovery (EIP-1 / EIP-7702). The field and order arithmetic use four 64-bit limbs with a 62-bit
+// variable-time Safegcd inverse. Point operations use Jacobian formulas for a = 0.
 // GLV simultaneous wNAF uses w=13 for G and phi(G), w=5 for R and phi(R).
 
 const FE_R: U64 = 0x1000003D1u64
@@ -68,54 +67,31 @@ inline fun fe4IsZero(a: U256): Bool =
                 a.w2 == 0xFFFF_FFFF_FFFF_FFFFu64 && a.w3 == 0xFFFF_FFFF_FFFF_FFFFu64)
 
 inline fun fe4Add(a: U256, b: U256): U256 {
-  val (s0, c0) = addCarry(a.w0, b.w0, false)
-  val (s1, c1) = addCarry(a.w1, b.w1, c0)
-  val (s2, c2) = addCarry(a.w2, b.w2, c1)
-  val (s3, c3) = addCarry(a.w3, b.w3, c2)
-  if (!c3) { return U256(s0, s1, s2, s3) }
-  val (r0, k0) = addCarry(s0, FE_R, false)
-  val (r1, k1) = addCarry(s1, 0u64, k0)
-  val (r2, k2) = addCarry(s2, 0u64, k1)
-  val (r3, k3) = addCarry(s3, 0u64, k2)
-  if (k3) { U256(r0 +% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
+  val (s0, s1, s2, s3, carry) = add256c(a.w0, a.w1, a.w2, a.w3, b.w0, b.w1, b.w2, b.w3)
+  if (carry == 0u64) { return U256(s0, s1, s2, s3) }
+  val (r0, r1, r2, r3, extra) = add256c(s0, s1, s2, s3, FE_R, 0u64, 0u64, 0u64)
+  val low = if (extra == 0u64) { r0 } else { r0 +% FE_R }
+  U256(low, r1, r2, r3)
 }
 
 inline fun fe4Dbl(a: U256): U256 {
-  val c3 = (a.w3 >> 63) != 0u64
-  val s0 = a.w0 << 1
-  val s1 = (a.w1 << 1) | (a.w0 >> 63)
-  val s2 = (a.w2 << 1) | (a.w1 >> 63)
-  val s3 = (a.w3 << 1) | (a.w2 >> 63)
-  if (!c3) { return U256(s0, s1, s2, s3) }
-  val (r0, k0) = addCarry(s0, FE_R, false)
-  val (r1, k1) = addCarry(s1, 0u64, k0)
-  val (r2, k2) = addCarry(s2, 0u64, k1)
-  val (r3, k3) = addCarry(s3, 0u64, k2)
-  if (k3) { U256(r0 +% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
+  fe4Add(a, a)
 }
 
 inline fun fe4Sub(a: U256, b: U256): U256 {
-  val (d0, b0) = subBorrow(a.w0, b.w0, false)
-  val (d1, b1) = subBorrow(a.w1, b.w1, b0)
-  val (d2, b2) = subBorrow(a.w2, b.w2, b1)
-  val (d3, b3) = subBorrow(a.w3, b.w3, b2)
-  if (!b3) { return U256(d0, d1, d2, d3) }
-  val (r0, k0) = subBorrow(d0, FE_R, false)
-  val (r1, k1) = subBorrow(d1, 0u64, k0)
-  val (r2, k2) = subBorrow(d2, 0u64, k1)
-  val (r3, k3) = subBorrow(d3, 0u64, k2)
-  if (k3) { U256(r0 -% FE_R, r1, r2, r3) } else { U256(r0, r1, r2, r3) }
+  val (s0, s1, s2, s3, borrow) = sub256b(a.w0, a.w1, a.w2, a.w3, b.w0, b.w1, b.w2, b.w3)
+  if (borrow == 0u64) { return U256(s0, s1, s2, s3) }
+  val (r0, r1, r2, r3, extra) = sub256b(s0, s1, s2, s3, FE_R, 0u64, 0u64, 0u64)
+  val low = if (extra == 0u64) { r0 } else { r0 -% FE_R }
+  U256(low, r1, r2, r3)
 }
 
 // a / 2 mod p for a in [0, 2^256): a / 2 when a is even, (a + p) / 2 when odd (the 257-bit
 // sum shifted right), so the result is below 2^256; branch-free
 inline fun fe4Half(a: U256): U256 {
   val m = 0u64 -% (a.w0 & 1u64)
-  val (s0, c0) = addCarry(a.w0, FE_P0 & m, false)
-  val (s1, c1) = addCarry(a.w1, m, c0)
-  val (s2, c2) = addCarry(a.w2, m, c1)
-  val (s3, c3) = addCarry(a.w3, m, c2)
-  val top = if (c3) { 0x8000_0000_0000_0000u64 } else { 0u64 }
+  val (s0, s1, s2, s3, carry) = add256c(a.w0, a.w1, a.w2, a.w3, FE_P0 & m, m, m, m)
+  val top = carry << 63u64
   U256((s0 >> 1) | (s1 << 63), (s1 >> 1) | (s2 << 63), (s2 >> 1) | (s3 << 63), (s3 >> 1) | top)
 }
 
@@ -131,90 +107,29 @@ inline fun fe4Neg(a: U256): U256 {
 
 // Reduce 512-bit (t0..t7) mod p = 2^256 - FE_R -> [0, 2^256)
 inline fun fe4Reduce(t0: U64, t1: U64, t2: U64, t3: U64, t4: U64, t5: U64, t6: U64, t7: U64): U256 {
-  val s0 = t0.toU128() +% mulWide(t4, FE_R)
-  val u0 = lo64(s0)
-  val s1 = t1.toU128() +% mulWide(t5, FE_R) +% hi64(s0).toU128()
-  val u1 = lo64(s1)
-  val s2 = t2.toU128() +% mulWide(t6, FE_R) +% hi64(s1).toU128()
-  val u2 = lo64(s2)
-  val s3 = t3.toU128() +% mulWide(t7, FE_R) +% hi64(s2).toU128()
-  val u3 = lo64(s3)
-  val cc = hi64(s3)
+  // lo + FE_R * hi < (FE_R + 1) * 2^256, so cc <= FE_R.
+  val (u0, u1, u2, u3, cc) = mulAdd4x1(t4, t5, t6, t7, FE_R, t0, t1, t2, t3)
   val p = mulWide(cc, FE_R)
-  val (r0, k0) = addCarry(u0, lo64(p), false)
-  val (r1, k1) = addCarry(u1, hi64(p), k0)
-  val (r2, k2) = addCarry(u2, 0u64, k1)
-  val (r3, k3) = addCarry(u3, 0u64, k2)
-  if (!k3) { return U256(r0, r1, r2, r3) }
-  val (q0, c0) = addCarry(r0, FE_R, false)
-  val (q1, c1) = addCarry(r1, 0u64, c0)
-  val (q2, c2) = addCarry(r2, 0u64, c1)
-  val (q3, _) = addCarry(r3, 0u64, c2)
+  val (r0, r1, r2, r3, carry) = add256c(u0, u1, u2, u3, lo64(p), hi64(p), 0u64, 0u64)
+  if (carry == 0u64) { return U256(r0, r1, r2, r3) }
+  val (q0, q1, q2, q3, _) = add256c(r0, r1, r2, r3, FE_R, 0u64, 0u64, 0u64)
   U256(q0, q1, q2, q3)
 }
 
 // 4x64 multiplication mod p: 16 + 5 = 21 mulWide, row-by-row for low register pressure
 @inline(always)
 fun fe4Mul(a: U256, b: U256): U256 {
-  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
-  // Row 0: a * b.w0
-  val b0 = b.w0
-  var p = mulWide(a0, b0); val t0 = lo64(p)
-  p = mulWide(a1, b0) +% hi64(p).toU128(); var t1 = lo64(p)
-  p = mulWide(a2, b0) +% hi64(p).toU128(); var t2 = lo64(p)
-  p = mulWide(a3, b0) +% hi64(p).toU128(); var t3 = lo64(p); var t4 = hi64(p)
-  // Row 1: + a * b.w1
-  val b1 = b.w1
-  p = mulWide(a0, b1) +% t1.toU128(); t1 = lo64(p)
-  p = mulWide(a1, b1) +% t2.toU128() +% hi64(p).toU128(); t2 = lo64(p)
-  p = mulWide(a2, b1) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
-  p = mulWide(a3, b1) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p); var t5 = hi64(p)
-  // Row 2: + a * b.w2
-  val b2 = b.w2
-  p = mulWide(a0, b2) +% t2.toU128(); t2 = lo64(p)
-  p = mulWide(a1, b2) +% t3.toU128() +% hi64(p).toU128(); t3 = lo64(p)
-  p = mulWide(a2, b2) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p)
-  p = mulWide(a3, b2) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p); var t6 = hi64(p)
-  // Row 3: + a * b.w3
-  val b3 = b.w3
-  p = mulWide(a0, b3) +% t3.toU128(); t3 = lo64(p)
-  p = mulWide(a1, b3) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p)
-  p = mulWide(a2, b3) +% t5.toU128() +% hi64(p).toU128(); t5 = lo64(p)
-  p = mulWide(a3, b3) +% t6.toU128() +% hi64(p).toU128(); t6 = lo64(p); val t7 = hi64(p)
+  val (t0, p1, p2, p3, p4) = mulAdd4x1(a.w0, a.w1, a.w2, a.w3, b.w0, 0u64, 0u64, 0u64, 0u64)
+  val (t1, q2, q3, q4, q5) = mulAdd4x1(a.w0, a.w1, a.w2, a.w3, b.w1, p1, p2, p3, p4)
+  val (t2, r3, r4, r5, r6) = mulAdd4x1(a.w0, a.w1, a.w2, a.w3, b.w2, q2, q3, q4, q5)
+  val (t3, t4, t5, t6, t7) = mulAdd4x1(a.w0, a.w1, a.w2, a.w3, b.w3, r3, r4, r5, r6)
   fe4Reduce(t0, t1, t2, t3, t4, t5, t6, t7)
 }
 
 // 4x64 squaring mod p: 10 + 5 = 15 mulWide
 @inline(always)
 fun fe4Sqr(a: U256): U256 {
-  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
-  // Off-diagonal: a0*(a1,a2,a3), a1*(a2,a3), a2*a3
-  var p = mulWide(a0, a1); var t1 = lo64(p)
-  p = mulWide(a0, a2) +% hi64(p).toU128(); var t2 = lo64(p)
-  p = mulWide(a0, a3) +% hi64(p).toU128(); var t3 = lo64(p); var t4 = hi64(p)
-  p = mulWide(a1, a2) +% t3.toU128(); t3 = lo64(p)
-  p = mulWide(a1, a3) +% t4.toU128() +% hi64(p).toU128(); t4 = lo64(p); var t5 = hi64(p)
-  p = mulWide(a2, a3) +% t5.toU128(); t5 = lo64(p); var t6 = hi64(p)
-  // Double t1..t6 into t1..t7
-  var t7 = t6 >> 63
-  t6 = (t6 << 1) | (t5 >> 63)
-  t5 = (t5 << 1) | (t4 >> 63)
-  t4 = (t4 << 1) | (t3 >> 63)
-  t3 = (t3 << 1) | (t2 >> 63)
-  t2 = (t2 << 1) | (t1 >> 63)
-  t1 = t1 << 1
-  // Add diagonals a0^2, a1^2, a2^2, a3^2
-  val d0 = mulWide(a0, a0); val t0 = lo64(d0)
-  val (u1, c1) = addCarry(t1, hi64(d0), false); t1 = u1
-  val d1 = mulWide(a1, a1)
-  val (u2, c2) = addCarry(t2, lo64(d1), c1); t2 = u2
-  val (u3, c3) = addCarry(t3, hi64(d1), c2); t3 = u3
-  val d2 = mulWide(a2, a2)
-  val (u4, c4) = addCarry(t4, lo64(d2), c3); t4 = u4
-  val (u5, c5) = addCarry(t5, hi64(d2), c4); t5 = u5
-  val d3 = mulWide(a3, a3)
-  val (u6, c6) = addCarry(t6, lo64(d3), c5); t6 = u6
-  val (u7, _) = addCarry(t7, hi64(d3), c6); t7 = u7
+  val (t0, t1, t2, t3, t4, t5, t6, t7) = sqr256(a.w0, a.w1, a.w2, a.w3)
   fe4Reduce(t0, t1, t2, t3, t4, t5, t6, t7)
 }
 
@@ -223,7 +138,11 @@ fun fe4Sqr(a: U256): U256 {
 // Variable-time divsteps for public inputs. Batch shifts, then cancel up to
 // six low bits with a short inverse of the odd pivot. The divsteps and
 // interleaved field products are adapted from libsecp256k1 (see secp256k1-license.txt).
-fun secp4Divsteps(eta0: I64, f0: I64, g0: I64): Array<I64, 5> {
+@inline(always)
+fun secp4Divsteps(eta0: I64, f0: I64, g0: I64, root: U256, budget: U32,
+                  interleave: Bool): (Array<I64, 5>, U256, U32) {
+  var squared = root
+  var left = budget
   var eta = eta0
   var f = f0.truncU64()
   var g = g0.truncU64()
@@ -239,6 +158,10 @@ fun secp4Divsteps(eta0: I64, f0: I64, g0: I64): Array<I64, 5> {
     v = v << (zeros & 63u64)
     remaining = remaining -% zeros
     eta = eta -% zeros.truncI64()
+    if (interleave && left != 0u32) {
+      squared = fe4Sqr(squared)
+      left = left -% 1u32
+    }
     if (remaining == 0u64) { break }
     val swap = eta < 0i64
     if (swap) {
@@ -259,11 +182,15 @@ fun secp4Divsteps(eta0: I64, f0: I64, g0: I64): Array<I64, 5> {
     q = q +% u *% w
     r = r +% v *% w
   }
-  [eta, u.truncI64(), v.truncI64(), q.truncI64(), r.truncI64()]
+  ([eta, u.truncI64(), v.truncI64(), q.truncI64(), r.truncI64()], squared, left)
 }
 
-fun secp4InvMod(a: U256, m0: I64, m1: I64, m2: I64, m3: I64, m4: I64, minv: I64): U256 {
-  if (isZero(a)) { return z256() }
+@inline(always)
+fun secp4InvWalk(a: U256, m0: I64, m1: I64, m2: I64, m3: I64, m4: I64, minv: I64,
+                 root: U256, budget: U32, interleave: Bool): (U256, U256, U32) {
+  var squared = root
+  var left = budget
+  if (isZero(a)) { return (z256(), root, budget) }
   var f0 = m0; var f1 = m1; var f2 = m2; var f3 = m3; var f4 = m4
   var g0 = a.w0.truncI64() & M62
   var g1 = ((a.w0 >> 62) | (a.w1 << 2)).truncI64() & M62
@@ -276,7 +203,9 @@ fun secp4InvMod(a: U256, m0: I64, m1: I64, m2: I64, m3: I64, m4: I64, minv: I64)
   var limbs = 5u64
   var negative = false
   for (it in 0u32 until 12u32) {
-    val t = secp4Divsteps(eta, f0, g0)
+    val (t, next, remaining) = secp4Divsteps(eta, f0, g0, squared, left, interleave)
+    squared = next
+    left = remaining
     eta = t[0]; val u = t[1]; val v = t[2]; val q = t[3]; val r = t[4]
     // updateDe in registers
     val sd = d4 >> 63; val se = e4 >> 63
@@ -366,8 +295,21 @@ fun secp4InvMod(a: U256, m0: I64, m1: I64, m2: I64, m3: I64, m4: I64, minv: I64)
   r0 = r0 +% (m0 & add2); r1 = r1 +% (m1 & add2); r2 = r2 +% (m2 & add2); r3 = r3 +% (m3 & add2); r4 = r4 +% (m4 & add2)
   r1 = r1 +% (r0 >> 62); r0 = r0 & M62; r2 = r2 +% (r1 >> 62); r1 = r1 & M62
   r3 = r3 +% (r2 >> 62); r2 = r2 & M62; r4 = r4 +% (r3 >> 62); r3 = r3 & M62
-  U256((r0 | (r1 << 62)).truncU64(), ((r1 >> 2) | (r2 << 60)).truncU64(),
+  val inverse = U256((r0 | (r1 << 62)).truncU64(), ((r1 >> 2) | (r2 << 60)).truncU64(),
        ((r2 >> 4) | (r3 << 58)).truncU64(), ((r3 >> 6) | (r4 << 56)).truncU64())
+  (inverse, squared, left)
+}
+
+fun secp4InvMod(a: U256, m0: I64, m1: I64, m2: I64, m3: I64, m4: I64, minv: I64): U256 {
+  val (inverse, _, _) = secp4InvWalk(a, m0, m1, m2, m3, m4, minv, z256(), 0u32, false)
+  inverse
+}
+
+// The square chain and the order inverse are independent. Run one square per
+// divstep iteration and finish any of the 88 squares left after the inverse.
+fun secp4InvOrderSqr88(a: U256, root: U256): (U256, U256) {
+  val (inverse, squared, left) = secp4InvWalk(a, N62_0, N62_1, N62_2, N62_3, N62_4, N_INV62, root, 88u32, true)
+  (inverse, fe4SqrN(squared, left))
 }
 
 // ---- Scalar mod n & GLV ----
@@ -6687,7 +6629,6 @@ const SECP4_PHIG_X: Array<SecpFe, 2048> = [
 
 inline fun loadTbl52(tbl: &Array<SecpFe, 2048>, idx: U64): SecpFe = tbl[idx & 2047u64]
 
-inline fun loadTbl4(tbl: &Array<SecpFe, 2048>, idx: U64): U256 = fe52Norm(loadTbl52(tbl, idx))
 
 
 // ---- Jacobian a = 0 group law (4x64, in-place &mut) ----
@@ -6697,6 +6638,7 @@ data KJac4(val x: U256, val y: U256, val z: U256, val inf: Bool)
 // Doubling for a = 0 in 3M + 4S and six additions (libsecp256k1's secp256k1_gej_double): the
 // usual 2P = (9X^4 - 8XY^2, 3X^2(4XY^2 - X3) - 8Y^4, 2YZ) scaled by 1/2, i.e. with
 // L = 3X^2/2 and T = XY^2: X3 = L^2 - 2T, Y3 = L(T - X3) - Y^4, Z3 = YZ
+@inline(always)
 fun jac4Dbl(p: KJac4): KJac4 {
   if (p.inf) { return p }
   val x2 = fe4Sqr(p.x)                          // X^2
@@ -6732,7 +6674,7 @@ fun jac4AddMixed(p: KJac4, qx: U256, qy0: U256, neg: Bool): KJac4 {
   KJac4(x3, y3, z3, false)
 }
 
-// Field elements use five nonnegative radix-2^52 limbs. A bound of m
+// The field-law reference uses five nonnegative radix-2^52 limbs. A bound of m
 // means the low limbs are at most m*(2^52-1) and the fifth limb is at
 // most m*(2^48+2^43). Products produce limbs of bound 1. The curve
 // formulas use bounds below 16, with a multiple of p to offset subtraction.
@@ -6743,7 +6685,6 @@ const FE52_TOP: U64 = 0xFFFFFFFFFFFFu64
 const FE52_R260: U64 = 0x1000003D10u64
 const FE52_P0: U64 = 0xFFFFEFFFFFC2Fu64
 const FE52_ZERO: SecpFe = SecpFe(0u64, 0u64, 0u64, 0u64, 0u64)
-const FE52_ONE: SecpFe = SecpFe(1u64, 0u64, 0u64, 0u64, 0u64)
 
 inline fun fe52FromWord(a: U256): SecpFe =
   SecpFe(a.w0 & FE52_MASK,
@@ -6836,109 +6777,77 @@ fun fe52Sqr(a: SecpFe): SecpFe {
          lo64(low3) & FE52_MASK, lo64(low3 >> 52) +% (lo64(high4) & FE52_TOP))
 }
 
-fun fe52SqrN(a: SecpFe, n: U32): SecpFe {
-  var r = a
-  for (i in 0u32 until n) { r = fe52Sqr(r) }
-  r
+// Repack canonical radix-2^52 limbs from the affine generator tables.
+inline fun fe52Pack(a: SecpFe): U256 {
+  U256(a.a0 | (a.a1 << 52), (a.a1 >> 12) | (a.a2 << 40), (a.a2 >> 24) | (a.a3 << 28),
+       (a.a3 >> 36) | (a.a4 << 16))
 }
 
-fun fe52Sqrt(a: SecpFe): (Bool, SecpFe) {
-  val x2 = fe52Mul(fe52Sqr(a), a)
-  val x3 = fe52Mul(fe52Sqr(x2), a)
-  val x6 = fe52Mul(fe52SqrN(x3, 3u32), x3)
-  val x9 = fe52Mul(fe52SqrN(x6, 3u32), x3)
-  val x11 = fe52Mul(fe52SqrN(x9, 2u32), x2)
-  val x22 = fe52Mul(fe52SqrN(x11, 11u32), x11)
-  val x44 = fe52Mul(fe52SqrN(x22, 22u32), x22)
-  val x88 = fe52Mul(fe52SqrN(x44, 44u32), x44)
-  val x176 = fe52Mul(fe52SqrN(x88, 88u32), x88)
-  val x220 = fe52Mul(fe52SqrN(x176, 44u32), x44)
-  val x223 = fe52Mul(fe52SqrN(x220, 3u32), x3)
-  var t = fe52Mul(fe52SqrN(x223, 23u32), x22)
-  t = fe52Mul(fe52SqrN(t, 6u32), x2)
-  t = fe52Sqr(fe52Sqr(t))
-  (fe52IsZero(fe52Sub(fe52Sqr(t), a, 3u64)), t)
-}
-
-data SecpJac(val x: SecpFe, val y: SecpFe, val z: SecpFe, val inf: Bool)
-
-// Doubling for a = 0 in 3M + 4S and six additions (libsecp256k1's secp256k1_gej_double): the
-// usual 2P = (9X^4 - 8XY^2, 3X^2(4XY^2 - X3) - 8Y^4, 2YZ) scaled by 1/2, i.e. with
-// L = 3X^2/2 and T = XY^2: X3 = L^2 - 2T, Y3 = L(T - X3) - Y^4, Z3 = YZ
-@inline(always)
-fun jac52Dbl(p: SecpJac): SecpJac {
-  if (p.inf) { return p }
-  val x2 = fe52Sqr(p.x)                          // X^2
-  val l = fe52Add(x2, fe52Half(x2))               // 3X^2 / 2
-  val s = fe52Sqr(p.y)                           // Y^2
-  val t = fe52Mul(p.x, s)                        // XY^2
-  val x3 = fe52Sub(fe52Sqr(l), fe52Dbl(t), 3u64)
-  val y3 = fe52Sub(fe52Mul(l, fe52Sub(t, x3, 5u64)), fe52Sqr(s), 2u64)
-  SecpJac(x3, y3, fe52Mul(p.y, p.z), false)
-}
+inline fun loadTbl4(tbl: &Array<SecpFe, 2048>, idx: U64): U256 =
+  fe52Pack(loadTbl52(tbl, idx))
 
 // Mixed Jacobian addition uses 8M + 3S and handles equal and opposite points.
 @inline(always)
-fun jac52AddMixed(p: SecpJac, qx: SecpFe, qy0: SecpFe, neg: Bool): SecpJac {
-  val qy = if (neg) { fe52Sub(FE52_ZERO, qy0, 4u64) } else { qy0 }
-  if (p.inf) { return SecpJac(qx, qy, FE52_ONE, false) }
-  val z1z1 = fe52Sqr(p.z)                        // 1S
-  val u2 = fe52Mul(qx, z1z1)                     // 1M
-  val s2 = fe52Mul(qy, fe52Mul(p.z, z1z1))        // 3M
-  val h = fe52Sub(u2, p.x, 7u64)
-  val r0 = fe52Sub(s2, p.y, 4u64)
-  if (fe52IsZero(h)) {
-    if (fe52IsZero(r0)) { return jac52Dbl(p) }
-    return SecpJac(FE52_ZERO, FE52_ONE, FE52_ZERO, true)
+fun jac4AddAffine(p: KJac4, qx: U256, qy0: U256, neg: Bool): KJac4 {
+  val qy = if (neg) { fe4Sub(z256(), qy0) } else { qy0 }
+  if (p.inf) { return KJac4(qx, qy, u256(1u64), false) }
+  val z1z1 = fe4Sqr(p.z)                        // 1S
+  val u2 = fe4Mul(qx, z1z1)                     // 1M
+  val s2 = fe4Mul(qy, fe4Mul(p.z, z1z1))        // 3M
+  val h = fe4Sub(u2, p.x)
+  val r0 = fe4Sub(s2, p.y)
+  if (fe4IsZero(h)) {
+    if (fe4IsZero(r0)) { return jac4Dbl(p) }
+    return KJac4(z256(), u256(1u64), z256(), true)
   }
-  val hh = fe52Sqr(h)
-  val hhh = fe52Mul(h, hh)
-  val v = fe52Mul(p.x, hh)
-  val x3 = fe52Sub(fe52Sub(fe52Sqr(r0), hhh, 2u64), fe52Dbl(v), 3u64)
-  val y3 = fe52Sub(fe52Mul(r0, fe52Sub(v, x3, 7u64)), fe52Mul(p.y, hhh), 2u64)
-  SecpJac(x3, y3, fe52Mul(p.z, h), false)
+  val hh = fe4Sqr(h)
+  val hhh = fe4Mul(h, hh)
+  val v = fe4Mul(p.x, hh)
+  val x3 = fe4Sub(fe4Sub(fe4Sqr(r0), hhh), fe4Dbl(v))
+  val y3 = fe4Sub(fe4Mul(r0, fe4Sub(v, x3)), fe4Mul(p.y, hhh))
+  KJac4(x3, y3, fe4Mul(p.z, h), false)
 }
 
 @inline(always)
 // Add an affine point to a Jacobian point on the globally scaled curve.
 // Use the translated Z for the slope and the original Z for the result.
-fun jac52AddScaled(p: SecpJac, qx: SecpFe, qy0: SecpFe, neg: Bool, zg: SecpFe, zg2: SecpFe, zg3: SecpFe): SecpJac {
-  val qy = if (neg) { fe52Neg(qy0) } else { qy0 }
-  if (p.inf) { return SecpJac(fe52Mul(qx, zg2), fe52Mul(qy, zg3), FE52_ONE, false) }
-  val zt = fe52Mul(p.z, zg)                      // 1M
-  val zt2 = fe52Sqr(zt)                          // 1S
-  val u2 = fe52Mul(qx, zt2)                      // 2M
-  val s2 = fe52Mul(qy, fe52Mul(zt, zt2))          // 4M
-  val h = fe52Sub(u2, p.x, 7u64)
-  val r0 = fe52Sub(s2, p.y, 4u64)
-  if (fe52IsZero(h)) {
-    if (fe52IsZero(r0)) { return jac52Dbl(p) }
-    return SecpJac(FE52_ZERO, FE52_ONE, FE52_ZERO, true)
+fun jac4AddScaled(p: KJac4, qx: U256, qy0: U256, neg: Bool, zg: U256, zg2: U256, zg3: U256): KJac4 {
+  val qy = if (neg) { fe4Neg(qy0) } else { qy0 }
+  if (p.inf) { return KJac4(fe4Mul(qx, zg2), fe4Mul(qy, zg3), u256(1u64), false) }
+  val zt = fe4Mul(p.z, zg)                      // 1M
+  val zt2 = fe4Sqr(zt)                          // 1S
+  val u2 = fe4Mul(qx, zt2)                      // 2M
+  val s2 = fe4Mul(qy, fe4Mul(zt, zt2))          // 4M
+  val h = fe4Sub(u2, p.x)
+  val r0 = fe4Sub(s2, p.y)
+  if (fe4IsZero(h)) {
+    if (fe4IsZero(r0)) { return jac4Dbl(p) }
+    return KJac4(z256(), u256(1u64), z256(), true)
   }
-  val hh = fe52Sqr(h)
-  val hhh = fe52Mul(h, hh)
-  val v = fe52Mul(p.x, hh)
-  val x3 = fe52Sub(fe52Sub(fe52Sqr(r0), hhh, 2u64), fe52Dbl(v), 3u64)
-  val y3 = fe52Sub(fe52Mul(r0, fe52Sub(v, x3, 7u64)), fe52Mul(p.y, hhh), 2u64)
-  SecpJac(x3, y3, fe52Mul(p.z, h), false)
+  val hh = fe4Sqr(h)
+  val hhh = fe4Mul(h, hh)
+  val v = fe4Mul(p.x, hh)
+  val x3 = fe4Sub(fe4Sub(fe4Sqr(r0), hhh), fe4Dbl(v))
+  val y3 = fe4Sub(fe4Mul(r0, fe4Sub(v, x3)), fe4Mul(p.y, hhh))
+  KJac4(x3, y3, fe4Mul(p.z, h), false)
 }
 
-fun jac52AddStep(p: SecpJac, dx: SecpFe, dy: SecpFe): (SecpJac, SecpFe) {
-  val z1z1 = fe52Sqr(p.z)
-  val u2 = fe52Mul(dx, z1z1)
-  val s2 = fe52Mul(dy, fe52Mul(p.z, z1z1))
-  val h = fe52Sub(u2, p.x, 7u64)
-  val r = fe52Sub(s2, p.y, 4u64)
-  val hh = fe52Sqr(h)
-  val hhh = fe52Mul(h, hh)
-  val v = fe52Mul(p.x, hh)
-  val x3 = fe52Sub(fe52Sub(fe52Sqr(r), hhh, 2u64), fe52Dbl(v), 3u64)
-  val y3 = fe52Sub(fe52Mul(r, fe52Sub(v, x3, 7u64)), fe52Mul(p.y, hhh), 2u64)
-  val z3 = fe52Mul(p.z, h)
-  (SecpJac(x3, y3, z3, false), h)
+fun jac4AddTableStep(p: KJac4, dx: U256, dy: U256): (KJac4, U256) {
+  val z1z1 = fe4Sqr(p.z)
+  val u2 = fe4Mul(dx, z1z1)
+  val s2 = fe4Mul(dy, fe4Mul(p.z, z1z1))
+  val h = fe4Sub(u2, p.x)
+  val r = fe4Sub(s2, p.y)
+  val hh = fe4Sqr(h)
+  val hhh = fe4Mul(h, hh)
+  val v = fe4Mul(p.x, hh)
+  val x3 = fe4Sub(fe4Sub(fe4Sqr(r), hhh), fe4Dbl(v))
+  val y3 = fe4Sub(fe4Mul(r, fe4Sub(v, x3)), fe4Mul(p.y, hhh))
+  val z3 = fe4Mul(p.z, h)
+  (KJac4(x3, y3, z3, false), h)
 }
 
-fun secp52Mul2(u1: U256, u2: U256, rx: SecpFe, ry: SecpFe): (Bool, U256, U256) {
+fun secp4Mul2(u1: U256, u2: U256, rx: U256, ry: U256): (Bool, U256, U256) {
   val (s1, sn1, s2, sn2) = sc4GlvSplit(u1)
   val (t1, tn1, t2, tn2) = sc4GlvSplit(u2)
   var ws1: Array<I16, 129> = [0i16; 129]
@@ -6955,80 +6864,105 @@ fun secp52Mul2(u1: U256, u2: U256, rx: SecpFe, ry: SecpFe): (Bool, U256, U256) {
   if (n_t2 > bits) { bits = n_t2 }
   if (bits == 0u64 || bits > 129u64) { return (false, z256(), z256()) }
 
-  val twice = jac52Dbl(SecpJac(rx, ry, FE52_ONE, false))
+  val twice = jac4Dbl(KJac4(rx, ry, u256(1u64), false))
   val d2x = twice.x
   val d2y = twice.y
   val z2 = twice.z
-  val z2_2 = fe52Sqr(z2); val z2_3 = fe52Mul(z2, z2_2)
-  var rtx: Array<SecpFe, 8> = [FE52_ZERO; 8]
-  var rty: Array<SecpFe, 8> = [FE52_ZERO; 8]
-  var zr: Array<SecpFe, 8> = [FE52_ONE; 8]
-  val r0x = fe52Mul(rx, z2_2); val r0y = fe52Mul(ry, z2_3)
+  val z2_2 = fe4Sqr(z2); val z2_3 = fe4Mul(z2, z2_2)
+  var rtx: Array<U256, 8> = [z256(); 8]
+  var rty: Array<U256, 8> = [z256(); 8]
+  var zr: Array<U256, 8> = [u256(1u64); 8]
+  val r0x = fe4Mul(rx, z2_2); val r0y = fe4Mul(ry, z2_3)
   rtx[0] = r0x; rty[0] = r0y
-  val h1 = fe52Sub(d2x, r0x, 2u64); val rr1 = fe52Sub(d2y, r0y, 2u64)
-  val hh1 = fe52Sqr(h1); val hhh1 = fe52Mul(h1, hh1); val v1 = fe52Mul(r0x, hh1)
-  val x3_1 = fe52Sub(fe52Sub(fe52Sqr(rr1), hhh1, 2u64), fe52Dbl(v1), 3u64)
-  val y3_1 = fe52Sub(fe52Mul(rr1, fe52Sub(v1, x3_1, 7u64)), fe52Mul(r0y, hhh1), 2u64)
-  var cur = SecpJac(x3_1, y3_1, h1, false)
+  val h1 = fe4Sub(d2x, r0x); val rr1 = fe4Sub(d2y, r0y)
+  val hh1 = fe4Sqr(h1); val hhh1 = fe4Mul(h1, hh1); val v1 = fe4Mul(r0x, hh1)
+  val x3_1 = fe4Sub(fe4Sub(fe4Sqr(rr1), hhh1), fe4Dbl(v1))
+  val y3_1 = fe4Sub(fe4Mul(rr1, fe4Sub(v1, x3_1)), fe4Mul(r0y, hhh1))
+  var cur = KJac4(x3_1, y3_1, h1, false)
   rtx[1] = x3_1; rty[1] = y3_1; zr[1] = h1
   for (i in 2u64 until 8u64) {
-    val (nxt, hi) = jac52AddStep(cur, d2x, d2y); cur = nxt
+    val (nxt, hi) = jac4AddTableStep(cur, d2x, d2y); cur = nxt
     rtx[i] = cur.x; rty[i] = cur.y; zr[i] = hi
   }
-  val zg = fe52Mul(z2, cur.z)
+  val zg = fe4Mul(z2, cur.z)
   var zs = zr[7]
   for (t in 0u64 until 7u64) {
     val i = 6u64 -% t
-    val zs2 = fe52Sqr(zs); val zs3 = fe52Mul(zs, zs2)
-    rtx[i] = fe52Mul(rtx[i], zs2); rty[i] = fe52Mul(rty[i], zs3)
-    if (i > 0u64) { zs = fe52Mul(zs, zr[i]) }
+    val zs2 = fe4Sqr(zs); val zs3 = fe4Mul(zs, zs2)
+    rtx[i] = fe4Mul(rtx[i], zs2); rty[i] = fe4Mul(rty[i], zs3)
+    if (i > 0u64) { zs = fe4Mul(zs, zr[i]) }
   }
-  val beta = fe52FromWord(U256(FE_BETA_0, FE_BETA_1, FE_BETA_2, FE_BETA_3))
-  var prtx: Array<SecpFe, 8> = [FE52_ZERO; 8]
-  for (i in 0u64 until 8u64) { prtx[i] = fe52Mul(rtx[i], beta) }
-  val zg2 = fe52Sqr(zg); val zg3 = fe52Mul(zg, zg2)
+  val beta = U256(FE_BETA_0, FE_BETA_1, FE_BETA_2, FE_BETA_3)
+  var prtx: Array<U256, 8> = [z256(); 8]
+  for (i in 0u64 until 8u64) { prtx[i] = fe4Mul(rtx[i], beta) }
+  val zg2 = fe4Sqr(zg); val zg3 = fe4Mul(zg, zg2)
 
-  var acc = SecpJac(FE52_ZERO, FE52_ONE, FE52_ZERO, true)
+  var acc = KJac4(z256(), u256(1u64), z256(), true)
   for (step in 0u64 until bits) {
     val i = bits - 1u64 - step
-    if (!acc.inf) { acc = jac52Dbl(acc) }
+    if (!acc.inf) { acc = jac4Dbl(acc) }
     val d1 = ws1[i]
     if (d1 != 0i16) {
       val neg = d1 < 0i16
       val mag = (if (neg) { 0i16 -% d1 } else { d1 }).truncU16().toU64() >> 1
-      acc = jac52AddScaled(acc, loadTbl52(SECP4_G_X, mag), loadTbl52(SECP4_G_Y, mag), neg, zg, zg2, zg3)
+      acc = jac4AddScaled(acc, loadTbl4(SECP4_G_X, mag), loadTbl4(SECP4_G_Y, mag), neg, zg, zg2, zg3)
     }
     val d2 = ws2[i]
     if (d2 != 0i16) {
       val neg = d2 < 0i16
       val mag = (if (neg) { 0i16 -% d2 } else { d2 }).truncU16().toU64() >> 1
-      acc = jac52AddScaled(acc, loadTbl52(SECP4_PHIG_X, mag), loadTbl52(SECP4_G_Y, mag), neg, zg, zg2, zg3)
+      acc = jac4AddScaled(acc, loadTbl4(SECP4_PHIG_X, mag), loadTbl4(SECP4_G_Y, mag), neg, zg, zg2, zg3)
     }
     val d3 = wt1[i]
     if (d3 != 0i16) {
       val neg = d3 < 0i16
       val mag = ((if (neg) { 0i16 -% d3 } else { d3 }).truncU16().toU64() >> 1) & 7u64
-      acc = jac52AddMixed(acc, rtx[mag], rty[mag], neg)
+      acc = jac4AddAffine(acc, rtx[mag], rty[mag], neg)
     }
     val d4 = wt2[i]
     if (d4 != 0i16) {
       val neg = d4 < 0i16
       val mag = ((if (neg) { 0i16 -% d4 } else { d4 }).truncU16().toU64() >> 1) & 7u64
-      acc = jac52AddMixed(acc, prtx[mag], rty[mag], neg)
+      acc = jac4AddAffine(acc, prtx[mag], rty[mag], neg)
     }
   }
   if (acc.inf) { return (false, z256(), z256()) }
-  val zTrue = fe52Mul(acc.z, zg)
-  if (fe52IsZero(zTrue)) { return (false, z256(), z256()) }
-  val zi = fe52FromWord(secp4InvMod(fe52Norm(zTrue), P62_0, P62_1, P62_2, P62_3, P62_4, P_INV62))
-  val zi2 = fe52Sqr(zi); val zi3 = fe52Mul(zi, zi2)
-  (true, fe52Norm(fe52Mul(acc.x, zi2)), fe52Norm(fe52Mul(acc.y, zi3)))
+  val zTrue = fe4Mul(acc.z, zg)
+  if (fe4IsZero(zTrue)) { return (false, z256(), z256()) }
+  val zi = secp4InvMod(fe4Norm(zTrue), P62_0, P62_1, P62_2, P62_3, P62_4, P_INV62)
+  val zi2 = fe4Sqr(zi); val zi3 = fe4Mul(zi, zi2)
+  (true, fe4Norm(fe4Mul(acc.x, zi2)), fe4Norm(fe4Mul(acc.y, zi3)))
 }
 
 inline fun be32ToU256_4(b: &Array<U8, 32>): U256 =
   U256(b.loadBe64(24u64), b.loadBe64(16u64), b.loadBe64(8u64), b.loadBe64(0u64))
 
-// Dedicated ecrecover: returns (ok, addr) for hash h, y-parity odd, (r, s), and optional EIP-2 lowS
+fun fe4SqrN(a: U256, n: U32): U256 {
+  var r = a
+  for (i in 0u32 until n) { r = fe4Sqr(r) }
+  r
+}
+
+fun fe4SqrtAndInvOrder(a: U256, rw: U256): (Bool, U256, U256) {
+  val x2 = fe4Mul(fe4Sqr(a), a)
+  val x3 = fe4Mul(fe4Sqr(x2), a)
+  val x6 = fe4Mul(fe4SqrN(x3, 3u32), x3)
+  val x9 = fe4Mul(fe4SqrN(x6, 3u32), x3)
+  val x11 = fe4Mul(fe4SqrN(x9, 2u32), x2)
+  val x22 = fe4Mul(fe4SqrN(x11, 11u32), x11)
+  val x44 = fe4Mul(fe4SqrN(x22, 22u32), x22)
+  val x88 = fe4Mul(fe4SqrN(x44, 44u32), x44)
+  val (ri, x176Start) = secp4InvOrderSqr88(rw, x88)
+  val x176 = fe4Mul(x176Start, x88)
+  val x220 = fe4Mul(fe4SqrN(x176, 44u32), x44)
+  val x223 = fe4Mul(fe4SqrN(x220, 3u32), x3)
+  var t = fe4Mul(fe4SqrN(x223, 23u32), x22)
+  t = fe4Mul(fe4SqrN(t, 6u32), x2)
+  t = fe4Sqr(fe4Sqr(t))
+  (fe4IsZero(fe4Sub(fe4Sqr(t), a)), t, ri)
+}
+
+// Returns (ok, address) for the hash, y parity, and signature, with optional EIP-2 low-S enforcement.
 fun secp256k1RecoverAddr(h: &Array<U8, 32>, odd: Bool, r: &Array<U8, 32>, s: &Array<U8, 32>,
                          lowS: Bool): (Bool, U256) {
   val rw = be32ToU256_4(r)
@@ -7038,18 +6972,17 @@ fun secp256k1RecoverAddr(h: &Array<U8, 32>, odd: Bool, r: &Array<U8, 32>, s: &Ar
     val halfN = U256(SC_HALF0, SC_HALF1, SC_HALF2, SC_HALF3)
     if (lt256(halfN, sw)) { return (false, z256()) }
   }
-  val rx = fe52FromWord(rw)
-  val rhs = fe52Add(fe52Mul(fe52Sqr(rx), rx), SecpFe(7u64, 0u64, 0u64, 0u64, 0u64))
-  val (sok, ry0) = fe52Sqrt(rhs)
-  val yn = fe52Norm(ry0)
+  val rx = rw
+  val rhs = fe4Add(fe4Mul(fe4Sqr(rx), rx), u256(7u64))
+  val (sok, ry0, ri) = fe4SqrtAndInvOrder(rhs, rw)
+  val yn = fe4Norm(ry0)
   if (!sok || isZero(yn)) { return (false, z256()) }
   val yOdd = (yn.w0 & 1u64) != 0u64
-  val ry = if (yOdd == odd) { ry0 } else { fe52Neg(ry0) }
+  val ry = if (yOdd == odd) { ry0 } else { fe4Neg(ry0) }
   val ew = sc4Reduce1(be32ToU256_4(h))
-  val ri = secp4InvMod(rw, N62_0, N62_1, N62_2, N62_3, N62_4, N_INV62)
   val u1 = sc4Mul(sc4Neg(ew), ri)
   val u2 = sc4Mul(sw, ri)
-  val (qok, qx, qy) = secp52Mul2(u1, u2, rx, ry)
+  val (qok, qx, qy) = secp4Mul2(u1, u2, rx, ry)
   if (!qok) { return (false, z256()) }
   val key: Array<U64, 8> = [
     byteSwap(qx.w3), byteSwap(qx.w2), byteSwap(qx.w1), byteSwap(qx.w0),

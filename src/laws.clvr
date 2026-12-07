@@ -599,31 +599,53 @@ law secp_fe_add_comm(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U
   eq256(fe4Add(w(a0, a1, a2, a3), w(b0, b1, b2, b3)), fe4Add(w(b0, b1, b2, b3), w(a0, a1, a2, a3)))
   proof by lean:
     intro a0 a1 a2 a3 b0 b1 b2 b3
-    have hcomm : ∀ x y : UInt64, ∀ c : Bool, addCarry64 x y c = addCarry64 y x c := by
-      intro x y c
-      unfold addCarry64
-      have hx := x.toNat_lt; have hy := y.toNat_lt
-      have hxy : x + y = y + x := UInt64.add_comm x y
-      rw [hxy]
-      cases c <;> simp only [Prod.mk.injEq, true_and, UInt64.lt_iff_toNat_lt, UInt64.toNat_add, UInt64.reduceToNat]
-      · congr 1; apply decide_eq_decide.mpr; omega
-      · congr 1; apply decide_eq_decide.mpr; omega
-    unfold «evm::fe4Add» «evm::eq256» w
-    dsimp only
-    rw [hcomm a0 b0 false, hcomm a1 b1, hcomm a2 b2, hcomm a3 b3]
-    simp
+    delta «evm::fe4Add» «evm::eq256» w
+    simp [Nat.add_comm]
 
 law secp_fe_add_zero(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(fe4Add(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
-  proof by simp
+  proof by lean:
+    intro a0 a1 a2 a3
+    have h0 := a0.toNat_lt
+    have h1 := a1.toNat_lt
+    have h2 := a2.toNat_lt
+    have h3 := a3.toNat_lt
+    have splitWords :
+        (clvLimbWord (clvLimbJoin a0 a1 a2 a3) 0, clvLimbWord (clvLimbJoin a0 a1 a2 a3) 1,
+         clvLimbWord (clvLimbJoin a0 a1 a2 a3) 2, clvLimbWord (clvLimbJoin a0 a1 a2 a3) 3,
+         clvLimbWord (clvLimbJoin a0 a1 a2 a3) 4) = (a0, a1, a2, a3, (0 : UInt64)) := by
+      simp only [Prod.mk.injEq]
+      refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> apply UInt64.toNat_inj.mp <;>
+        simp only [clvLimbWord, clvLimbJoin, Nat.shiftRight_eq_div_pow, UInt64.toNat_ofNat', UInt64.reduceToNat] <;> omega
+    have raw : clvLimb_add256c a0 a1 a2 a3 0 0 0 0 = (a0, a1, a2, a3, (0 : UInt64)) := by
+      simpa only [clvLimb_add256c, show clvLimbJoin 0 0 0 0 = 0 from rfl, Nat.add_zero] using splitWords
+    delta «evm::fe4Add» «evm::z256» «evm::eq256» w
+    simp only [raw]
+    simp
 
 law secp_fe_sub_zero(a0: U64, a1: U64, a2: U64, a3: U64):
   eq256(fe4Sub(w(a0, a1, a2, a3), z256()), w(a0, a1, a2, a3))
-  proof by simp
+  proof by lean:
+    intro a0 a1 a2 a3
+    have h0 := a0.toNat_lt
+    have h1 := a1.toNat_lt
+    have h2 := a2.toNat_lt
+    have h3 := a3.toNat_lt
+    have raw : clvLimb_sub256b a0 a1 a2 a3 0 0 0 0 = (a0, a1, a2, a3, (0 : UInt64)) := by
+      simp only [clvLimb_sub256b, show clvLimbJoin 0 0 0 0 = 0 from rfl, Nat.sub_zero, Nat.not_lt_zero,
+        if_false, Prod.mk.injEq, and_true]
+      refine ⟨?_, ?_, ?_, ?_⟩ <;> apply UInt64.toNat_inj.mp <;>
+        simp only [clvLimbWord, clvLimbJoin, Nat.shiftRight_eq_div_pow, UInt64.toNat_ofNat'] <;> omega
+    delta «evm::fe4Sub» «evm::z256» «evm::eq256» w
+    simp only [raw]
+    simp
 
 law secp_fe_sub_self(a0: U64, a1: U64, a2: U64, a3: U64):
   isZero(fe4Sub(w(a0, a1, a2, a3), w(a0, a1, a2, a3)))
-  proof by simp
+  proof by lean:
+    intro a0 a1 a2 a3
+    delta «evm::isZero» «evm::fe4Sub» w
+    simp [clvLimbWord]
 
 law secp_fe_norm_p():
   isZero(fe4Norm(secpP())) && fe4IsZero(secpP())
@@ -631,7 +653,8 @@ law secp_fe_norm_p():
 
 law secp_fe_dbl_zero():
   isZero(fe4Dbl(z256()))
-  proof by decide
+  proof by lean:
+    rfl
 
 law secp_fe_neg_zero():
   isZero(fe4Neg(z256())) && isZero(fe4Neg(secpP()))
@@ -639,29 +662,32 @@ law secp_fe_neg_zero():
 
 law secp_fe_reduce_2_256():
   eq256(fe4Norm(fe4Reduce(0u64, 0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64)), u256(FE_R))
-  proof by decide
+  proof by lean:
+    rfl
 
 law secp_fe_mul_zero(a0: U64, a1: U64, a2: U64, a3: U64):
   fe4IsZero(fe4Mul(w(a0, a1, a2, a3), z256()))
   proof by lean:
     intro a0 a1 a2 a3
-    unfold «evm::fe4Mul» «evm::fe4Reduce» «evm::fe4IsZero» «evm::isZero» «evm::z256» «evm::lo64» «evm::hi64» «evm::FE_R» «evm::FE_P0» U64.mulWide addCarry64 w
+    unfold «evm::fe4Mul» «evm::fe4Reduce» «evm::fe4IsZero» «evm::isZero» «evm::z256» «evm::lo64» «evm::hi64» «evm::FE_R» «evm::FE_P0» U64.mulWide w
     simp
 
 law secp_fe_mul_zero_lhs(b0: U64, b1: U64, b2: U64, b3: U64):
   fe4IsZero(fe4Mul(z256(), w(b0, b1, b2, b3)))
   proof by lean:
     intro b0 b1 b2 b3
-    unfold «evm::fe4Mul» «evm::fe4Reduce» «evm::fe4IsZero» «evm::isZero» «evm::z256» «evm::lo64» «evm::hi64» «evm::FE_R» «evm::FE_P0» U64.mulWide addCarry64 w
+    unfold «evm::fe4Mul» «evm::fe4Reduce» «evm::fe4IsZero» «evm::isZero» «evm::z256» «evm::lo64» «evm::hi64» «evm::FE_R» «evm::FE_P0» U64.mulWide w
     simp
 
 law secp_fe_sqr_zero():
   fe4IsZero(fe4Sqr(z256()))
-  proof by decide
+  proof by lean:
+    rfl
 
 law secp_beta_cube_one():
   eq256(fe4Norm(fe4Mul(fe4Sqr(secpBeta()), secpBeta())), u256(1u64))
-  proof by decide
+  proof by lean:
+    rfl
 
 law secp_lambda_cube_one():
   eq256(sc4Mul(sc4Mul(secpLam(), secpLam()), secpLam()), u256(1u64))
