@@ -6,7 +6,8 @@
 #                                     joined) and DIR/clever_evm.h
 #   tools/clever_c.sh --join W N OUT  OUT = W when the target has AVX-512F/VL/BW/VBMI/VBMI2, else N
 #
-# The wide profile batches four SHAKE128/256 states (keccakP1600x4) and uses 512-bit vectors.
+# The wide profile batches four SHAKE128/256 states (keccakP1600x4, 256-bit lanes) and uses
+# AVX-512 (512-bit registers in the ML-DSA NTT).
 # The narrow profile is clever-pq's tuned two- and three-way path for Arm and for x86-64
 # without AVX-512. The compiler picks one at preprocessing time, so each translation unit
 # holds exactly one copy of every function. Both profiles are checked with the same flags.

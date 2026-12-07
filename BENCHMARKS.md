@@ -189,7 +189,7 @@ was measured in its own 5-round run.
 | ecrecover transaction (clever-evm JIT) | 12.71 us | 18.82 us | 25,676 |
 | ecrecover transaction (revm 27.1) | 15.20 us | 28.42 us | 25,676 |
 
-On Zen 5, the four-way SHAKE and 512-bit kernels cut the ML-DSA-44 transfer from 26.82 us
+On Zen 5, the four-way SHAKE (`keccakP1600x4`, 256-bit lanes) and AVX-512 kernels cut the ML-DSA-44 transfer from 26.82 us
 (Wave 3, the previous clever-pq) to 15.66 us, and the ML-DSA-65 transfer from 35.86 us to
 24.04 us. The M5 Max keeps the same narrow kernels as v0.2.0, whose numbers were 13.87 us and
 20.62 us. On both machines the post-quantum transfer, including the FIPS 204 verification, is

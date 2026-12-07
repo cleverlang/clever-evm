@@ -84,9 +84,9 @@ slower than Guillotine's and Kingfisher's interpreters.
   1.40× Kingfisher and 1.51× revm there.
 - **Post-quantum precompiles** at 0x12 to 0x18: ML-DSA-44, 65 and 87 verify (FIPS 204) and
   ML-KEM-768 and 1024 (FIPS 203), from clever-pq `2566f84`. With AVX-512 they run four SHAKE
-  states at once (`keccakP1600x4`) and use 512-bit vectors. Elsewhere they use the narrow
-  two- and three-way kernels. They exist only on an experimental fork (fork 2), never on
-  Cancun or Prague.
+  states at once (`keccakP1600x4`, 256-bit lanes), with 512-bit registers in the ML-DSA NTT.
+  Elsewhere they use the narrow two- and three-way kernels. They exist only on an
+  experimental fork (fork 2), never on Cancun or Prague.
 
 ## How it's checked
 

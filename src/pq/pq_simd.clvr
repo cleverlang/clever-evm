@@ -4,6 +4,6 @@
 
 package evm
 
-// The wide (four-way SHAKE, 512-bit vector) PQ kernels. tools/clever_c.sh emits C with this
+// The wide (four-way SHAKE, AVX-512) PQ kernels. tools/clever_c.sh emits C with this
 // disabled for targets without AVX-512F/VL/BW/VBMI/VBMI2, which take the narrow kernels.
 const PQ_WIDE_SIMD: Bool = true
