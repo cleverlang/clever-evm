@@ -167,6 +167,37 @@ static void test_signed_mac(Frame *f) {
     assert(!(f->stack[2] | f->stack[3]));
 }
 
+static void test_signed_subtract_carry(Frame *f) {
+    const uint8_t code[] = {
+        0x60, 1,                         /* subtrahend */
+        0x60, 255, 0x5f, 0x0b,           /* sign-extended -1 */
+        0x03, 0x00
+    };
+    load(f, code, sizeof(code));
+    assert(run(f, sizeof(code), 100) == 0);
+    assert(f->res[8] == 1 && f->stack[0] == UINT64_MAX - 1);
+    assert(f->stack[1] == UINT64_MAX && f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+}
+
+static void test_wide_jump_destination(Frame *f) {
+    const uint8_t code[] = {0x64, 1, 0, 0, 0, 7, 0x56, 0x5b, 0};
+    load(f, code, sizeof(code));
+    assert(run(f, sizeof(code), 100) == 19);
+}
+
+static void test_taken_loop_body(Frame *f) {
+    const uint8_t code[] = {
+        0x60, 3,
+        0x5b, 0x5f, 0x81, 0x11, 0x60, 10, 0x57, 0x00,
+        0x5b, 0x60, 1, 0x90, 0x03, 0x60, 255, 0x16, 0x60, 2, 0x56,
+    };
+    load(f, code, sizeof(code));
+    assert(run(f, sizeof(code), 172) == 0);
+    outcome(f, 9, 1, 0, 0);
+    assert(f->stack[0] == 0);
+    assert(run(f, sizeof(code), 171) == 16);
+}
+
 static void test_address_add(Frame *f) {
     const uint8_t code[] = {
         0x60, 42, 0x5f, 0x52,
@@ -479,6 +510,9 @@ int main(void) {
     test_independent_keccak(&f);
     test_leaf_continuation(&f);
     test_signed_mac(&f);
+    test_signed_subtract_carry(&f);
+    test_wide_jump_destination(&f);
+    test_taken_loop_body(&f);
     test_address_add(&f);
     test_signed_shift_division(&f);
     test_log_and_halt(&f);

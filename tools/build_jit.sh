@@ -12,7 +12,10 @@ case "$mode" in all|--generate|--native) ;; *)
 esac
 case "$target" in
   Darwin/arm64) backend=arm64; cpu=-mcpu=native; cc=${CC:-clang} ;;
-  Linux/x86_64) backend=x86_64; cpu=-march=native; cc=${CC:-gcc} ;;
+  Linux/x86_64)
+    backend=x86_64; cpu=-march=native
+    if command -v clang >/dev/null 2>&1; then cc=${CC:-clang}; else cc=${CC:-gcc}; fi
+    ;;
   *) echo "build_jit: unsupported target $target" >&2; exit 2 ;;
 esac
 if [[ $mode != --generate && $host != "$target" ]]; then

@@ -48,6 +48,7 @@ uint64_t clever_jit_image_build(CleverJitProgram *p, const uint8_t *table, uint3
     if (!getenv("CLEVER_JIT_DISABLE_BMI2_ADX") &&
         __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx"))
         features |= 2;
+    if ((features & 1) && __builtin_cpu_supports("movbe")) features |= 4;
     result = evmJitCompileX86(p->code, p->len + 33, (const uint64_t *)table, 256,
                              map, image_size, p->entries, p->len,
                              p->jumps, p->len, p->bitmap, (p->len + 63) / 64,

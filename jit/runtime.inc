@@ -185,15 +185,22 @@ static uint64_t jit_storage(CleverJitFrame *f, uint8_t *key, uint8_t *value,
     if (store && (gas <= 2300 || clv_ld64(f->context + 13 * 8))) return UINT64_MAX;
     uint64_t acct = clv_ld64(f->context + 11 * 8);
     uint64_t k0 = clv_ld64(key), k1 = clv_ld64(key + 8), k2 = clv_ld64(key + 16), k3 = clv_ld64(key + 24);
-    uint64_t slot;
-    if (f->storage_mask) {
-        slot = jit_tfind_fast(f->storage, f->storage_mask, acct, k0, k1, k2, k3);
-    } else {
-        slot = jit_tFind(f->storage, f->storage_len, acct, key, false);
-    }
-    if (!slot || slot == UINT64_MAX) return UINT64_MAX;
-    uint8_t *e = f->storage + (slot << 3);
     CleverJitHotSlot *hs = f->hot_slots ? &f->hot_slots[k0 & (JIT_HOT_SLOTS - 1)] : NULL;
+    uint8_t *e;
+    uint64_t slot;
+    if (hs && hs->epoch == f->hot_epoch && hs->key[0] == k0 && hs->key[1] == k1 &&
+        hs->key[2] == k2 && hs->key[3] == k3) {
+        e = hs->entry;
+        slot = ((uintptr_t)e - (uintptr_t)f->storage) >> 3;
+    } else {
+        if (f->storage_mask) {
+            slot = jit_tfind_fast(f->storage, f->storage_mask, acct, k0, k1, k2, k3);
+        } else {
+            slot = jit_tFind(f->storage, f->storage_len, acct, key, false);
+        }
+        if (!slot || slot == UINT64_MAX) return UINT64_MAX;
+        e = f->storage + (slot << 3);
+    }
     bool journaled = hs && hs->epoch == f->hot_epoch && hs->entry == e && hs->journaled;
     uint64_t flags = clv_ld64(e);
     unsigned cold = !(flags & 2);
@@ -582,6 +589,8 @@ static uint64_t jit_helper_x86(CleverJitFrame *f, uint8_t *top, unsigned instruc
     unsigned op = instruction & 255, pops = (instruction >> 8) & 255;
     bool result = (instruction >> 16) != 0;
     uint8_t *dest = top - 32 * pops;
+    if (op == 0x54 || op == 0x55)
+        return jit_storage(f, top - 32, top - 64, dest, gas, op == 0x55);
     uint8_t args[224];
     for (unsigned i = 0; i < pops; ++i)
         __builtin_memcpy(args + 32 * i, top - 32 * (i + 1), 32);
