@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CLEVER_TV=strict
 zkvm=${ZKVM:-$PWD/../clever-zkvm}
+[[ -f $zkvm/guest/start.S ]] || { echo "rv32: no clever-zkvm guest sources at $zkvm/guest (skipped)"; exit 0; }
 L=${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}
 o=out/rv32
 mkdir -p $o
