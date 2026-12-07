@@ -1,4 +1,4 @@
-// From clever-pq-turbo at 38dd33c.
+// From clever-pq at 2566f84 (cleverlang/clever-pq PR #3), adapted for the EVM.
 // Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See pq-license.txt.
 
@@ -77,16 +77,23 @@ fun mldsa44VerifyMu(pk: &Array<U8, 1312>, mu: &Array<U8, 64>, sig: &Array<U8, 24
   for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
   dsaNtt(cHat)
 
-  var az: Array<Secret<U32>, 512> = [0u32; 512]
+  var az: Array<Secret<U32>, 1024> = [0u32; 1024]
   var t1: Array<Secret<U32>, 256> = [0u32; 256]
   var ct1: Array<Secret<U32>, 256> = [0u32; 256]
   var w1: Array<U32, 256> = [0u32; 256]
   var w1Packed: Array<U8, 768> = [0u8; 768]
 
-  for (pair in 0u64 until 2u64) {
-    if (!dsaExpandMulPair(az, z, rho, (2u64 * pair).truncU8())) { return false }
-    for (lane in 0u64 until 2u64) {
-      val i = 2u64 * pair + lane
+  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 2u64 }
+  val batches = if (PQ_WIDE_SIMD) { 1u64 } else { 2u64 }
+  for (batch in 0u64 until batches) {
+    val row = batchSize * batch
+    if (PQ_WIDE_SIMD) {
+      if (!dsaExpandMulFour(az, z, rho, row)) { return false }
+    } else {
+      if (!dsaExpandMulPair(az.sub(0u64, 512u64), z, rho, row.truncU8())) { return false }
+    }
+    for (lane in 0u64 until batchSize) {
+      val i = row + lane
       val off = 256u64 * lane
       dsaUnpackT1Shift13(t1, pk.sub(32u64 + 320u64 * i, 320u64))
       dsaNtt(t1)
@@ -158,16 +165,26 @@ fun mldsa65VerifyMu(pk: &Array<U8, 1952>, mu: &Array<U8, 64>, sig: &Array<U8, 33
   for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
   dsaNtt(cHat)
 
-  var az: Array<Secret<U32>, 768> = [0u32; 768]
+  var az: Array<Secret<U32>, 1024> = [0u32; 1024]
   var t1: Array<Secret<U32>, 256> = [0u32; 256]
   var ct1: Array<Secret<U32>, 256> = [0u32; 256]
   var w1: Array<U32, 256> = [0u32; 256]
   var w1Packed: Array<U8, 768> = [0u8; 768]
 
+  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 3u64 }
   for (batch in 0u64 until 2u64) {
-    val row = 3u64 * batch
-    if (!dsaExpandMulTriple(az, z, rho, row.truncU8())) { return false }
-    for (lane in 0u64 until 3u64) {
+    val row = batchSize * batch
+    val rows = if (PQ_WIDE_SIMD && batch != 0u64) { 2u64 } else { batchSize }
+    if (PQ_WIDE_SIMD) {
+      if (batch == 0u64) {
+        if (!dsaExpandMulFour(az, z, rho, 0u64)) { return false }
+      } else {
+        if (!dsaExpandMul65Tail(az.sub(0u64, 512u64), z, rho)) { return false }
+      }
+    } else {
+      if (!dsaExpandMulTriple(az.sub(0u64, 768u64), z, rho, row.truncU8())) { return false }
+    }
+    for (lane in 0u64 until rows) {
       val i = row + lane
       val off = 256u64 * lane
       dsaUnpackT1Shift13(t1, pk.sub(32u64 + 320u64 * i, 320u64))
@@ -240,20 +257,24 @@ fun mldsa87VerifyMu(pk: &Array<U8, 2592>, mu: &Array<U8, 64>, sig: &Array<U8, 46
   for (i in 0u64 until 256u64) { cHat[i] = cPoly[i] }
   dsaNtt(cHat)
 
-  var az: Array<Secret<U32>, 768> = [0u32; 768]
+  var az: Array<Secret<U32>, 1024> = [0u32; 1024]
   var t1: Array<Secret<U32>, 256> = [0u32; 256]
   var ct1: Array<Secret<U32>, 256> = [0u32; 256]
   var w1: Array<U32, 256> = [0u32; 256]
   var w1Packed: Array<U8, 1024> = [0u8; 1024]
 
-  for (batch in 0u64 until 3u64) {
-    val row = 3u64 * batch
-    if (batch < 2u64) {
-      if (!dsaExpandMulTriple(az, z, rho, row.truncU8())) { return false }
+  val batchSize = if (PQ_WIDE_SIMD) { 4u64 } else { 3u64 }
+  val batches = if (PQ_WIDE_SIMD) { 2u64 } else { 3u64 }
+  for (batch in 0u64 until batches) {
+    val row = batchSize * batch
+    if (PQ_WIDE_SIMD) {
+      if (!dsaExpandMulFour(az, z, rho, row)) { return false }
+    } else if (batch < 2u64) {
+      if (!dsaExpandMulTriple(az.sub(0u64, 768u64), z, rho, row.truncU8())) { return false }
     } else {
       if (!dsaExpandMulPair(az.sub(0u64, 512u64), z, rho, row.truncU8())) { return false }
     }
-    for (lane in 0u64 until 3u64) {
+    for (lane in 0u64 until batchSize) {
       val i = row + lane
       if (i < 8u64) {
         val off = 256u64 * lane

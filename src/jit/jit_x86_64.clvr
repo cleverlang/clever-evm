@@ -1,0 +1,3638 @@
+package evm
+
+import self.core.*
+
+// System V AMD64 Tier-2 JIT. The image starts with one ABI entry and a shared
+// exit. All bytecode offsets in the native entry and jump tables are byte offsets.
+private const RAX: U64 = 0u64
+private const RCX: U64 = 1u64
+private const RDX: U64 = 2u64
+private const FRAME: U64 = 3u64
+private const RSP: U64 = 4u64
+private const RBP: U64 = 5u64
+private const RSI: U64 = 6u64
+private const RDI: U64 = 7u64
+private const R8: U64 = 8u64
+private const R9: U64 = 9u64
+private const R10: U64 = 10u64
+private const R11: U64 = 11u64
+private const GAS: U64 = 12u64
+private const TOP: U64 = 13u64
+private const MEM: U64 = 14u64
+private const MSIZE: U64 = 15u64
+
+// Frame ABI checked by jit/jit_internal.h.
+private const F_STACK: U64 = 0u64
+private const F_MEMORY: U64 = 8u64
+private const F_INPUT: U64 = 16u64
+private const F_ENV: U64 = 24u64
+private const F_INPUT_LEN: U64 = 32u64
+private const F_GAS: U64 = 40u64
+private const F_PC: U64 = 48u64
+private const F_SP: U64 = 56u64
+private const F_MSIZE: U64 = 64u64
+private const F_JUMPS: U64 = 72u64
+private const F_IMAGE: U64 = 80u64
+private const F_HELPER: U64 = 88u64
+private const F_CODE_LEN: U64 = 104u64
+private const F_MEMORY_LEN: U64 = 112u64
+private const F_CONTEXT: U64 = 152u64
+private const F_LOGS: U64 = 168u64
+private const F_LOG_CAP: U64 = 176u64
+private const F_LDATA: U64 = 184u64
+private const F_LDATA_LEN: U64 = 192u64
+private const F_HOT_SLOTS: U64 = 216u64
+private const F_HOT_EPOCH: U64 = 224u64
+private const F_IS_STATIC: U64 = 240u64
+private const F_HALT: U64 = 256u64
+
+// State for the byte emitter and the forward branch patch list.
+private const POS: U64 = 0u64
+private const FAILED: U64 = 1u64
+private const EXIT: U64 = 2u64
+private const PATCHES: U64 = 3u64
+private const CODE_LEN: U64 = 4u64
+private const KECCAK32: U64 = 5u64
+private const KECCAK64: U64 = 6u64
+private const FEATURES: U64 = 7u64
+private const SINGLE32: U64 = 8u64
+private const SINGLE64: U64 = 9u64
+private const BLOCK_OPS: U64 = 64u64
+
+private const CC_B: U64 = 2u64
+private const CC_E: U64 = 4u64
+private const CC_NE: U64 = 5u64
+private const CC_A: U64 = 7u64
+private const CC_L: U64 = 12u64
+private const CC_NO: U64 = 1u64
+
+private data X86Block(val end: U64, val gas: U64, val need: U64, val growth: U64, val delta: I64)
+private data X86Segment(val begin: U64, val end: U64, val gas: U64)
+private const NO_SEGMENT: X86Segment = X86Segment(0u64, 0u64, 0u64)
+private data X86Leaf(val count: U64, val continuation: U64, val need: U64, val growth: U64,
+                     val segments: Array<X86Segment, 4>)
+private const NO_LEAF: X86Leaf = X86Leaf(0u64, 0u64, 0u64, 0u64, [NO_SEGMENT; 4])
+private data X86TraceStep(val segment: X86Segment, val exit: U64, val taken: Bool)
+private const NO_TRACE_STEP: X86TraceStep = X86TraceStep(NO_SEGMENT, 0u64, false)
+private data X86Rotation(val count: U64, val need: U64, val growth: U64, val exit: U64, val taken: Bool,
+                          val steps: Array<X86TraceStep, 4>)
+private const NO_ROTATION: X86Rotation = X86Rotation(0u64, 0u64, 0u64, 0u64, false, [NO_TRACE_STEP; 4])
+private data X86TracePath(val pc: U64, val count: U64, val bytes: U64, val need: I64, val growth: I64, val delta: I64,
+                           val steps: Array<X86TraceStep, 4>)
+private const NO_TRACE_PATH: X86TracePath = X86TracePath(0u64, 0u64, 0u64, 0i64, 0i64, 0i64, [NO_TRACE_STEP; 4])
+private data X86Load(val end: U64, val start: U64, val bytes: U64, val shift: U64, val mask: U64, val signed: Bool)
+private const FULL_LOAD: X86Load = X86Load(0u64, 0u64, 32u64, 0u64, 0xffffffffffffffffu64, false)
+private const GRAPH_PC_MASK: U64 = 65535u64
+private const CARRY_PATCH: U64 = 65536u64
+private const SAVED: Array<U64, 6> = [RBP, FRAME, GAS, TOP, MEM, MSIZE]
+
+private inline fun readByte(code: &Slice<U8>, pos: U64): U64 {
+  if (pos >= code.len) { return 0u64 }
+  code[pos].toU64()
+}
+
+private inline fun readOffset(table: &Slice<U32>, pos: U64): U64 {
+  if (pos >= table.len) { return 0u64 }
+  table[pos].toU64()
+}
+
+private inline fun writeOffset(table: &mut Slice<U32>, pos: U64, offset: U64) {
+  if (pos < table.len) { table[pos] = offset.truncU32() }
+}
+
+private inline fun opInfo(table: &Slice<U64>, op: U64): U64 {
+  if (op >= table.len) { return 0u64 }
+  table[op]
+}
+
+private inline fun put(image: &mut Slice<U8>, s: &mut Array<U64, 10>, value: U64) {
+  val pos = s[POS]
+  if (pos < image.len) {
+    image[pos] = value.truncU8()
+    s[POS] = pos +% 1u64
+  } else {
+    s[FAILED] = 1u64
+  }
+}
+
+private fun put32(image: &mut Slice<U8>, s: &mut Array<U64, 10>, value: U64) {
+  for (i in 0u64 until 4u64) {
+    put(image, s, value >> ((i *% 8u64) & 63u64))
+  }
+}
+
+private fun patch(image: &mut Slice<U8>, s: &mut Array<U64, 10>, at: U64, target: U64) {
+  if (s[FAILED] != 0u64) { return }
+  // A layout limited to INT32_MAX bytes has no out-of-range local branch.
+  if (at > image.len || image.len - at < 4u64 || target > s[POS]) {
+    s[FAILED] = 1u64
+    return
+  }
+  val value = x86Rel32(at, target)
+  for (i in 0u64 until 4u64) {
+    val pos = at +% i
+    if (pos < image.len) { image[pos] = (value >> ((i *% 8u64) & 63u64)).truncU8() }
+  }
+}
+
+private fun branch(image: &mut Slice<U8>, s: &mut Array<U64, 10>, cc: U64): U64 {
+  if (cc < 16u64) {
+    put(image, s, 0x0fu64)
+    put(image, s, 0x80u64 | cc)
+  } else {
+    put(image, s, 0xe9u64)
+  }
+  val pos = s[POS]
+  put32(image, s, 0u64)
+  pos
+}
+
+private fun jump(image: &mut Slice<U8>, s: &mut Array<U64, 10>, target: U64) {
+  val at = branch(image, s, 16u64)
+  patch(image, s, at, target)
+}
+
+// One-byte ModRM instructions, with the register field preceding the r/m field.
+private fun rr(image: &mut Slice<U8>, s: &mut Array<U64, 10>, op: U64, reg: U64, rm: U64) {
+  put(image, s, x86Rex(8u64, reg, 0u64, rm))
+  put(image, s, op)
+  put(image, s, x86ModRM(3u64, reg, rm))
+}
+
+private fun move(image: &mut Slice<U8>, s: &mut Array<U64, 10>, dest: U64, src: U64) {
+  if (dest != src) { rr(image, s, 0x8bu64, dest, src) }
+}
+
+private fun rmOp(image: &mut Slice<U8>, s: &mut Array<U64, 10>, op: U64,
+                 reg: U64, base: U64, disp: U64) {
+  put(image, s, x86Rex(8u64, reg, 0u64, base))
+  put(image, s, op)
+  memOperand(image, s, reg, base, disp)
+}
+
+private fun memOperand(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                       reg: U64, base: U64, disp: U64) {
+  val byteDisp = disp.truncI64() >= -128i64 && disp.truncI64() <= 127i64
+  val useZero = disp == 0u64 && (base & 7u64) != 5u64
+  val mode = if (useZero) { 0u64 } else if (byteDisp) { 1u64 } else { 2u64 }
+  put(image, s, x86ModRM(mode, reg, base))
+  if ((base & 7u64) == 4u64) { put(image, s, x86SIB(0u64, 4u64, base)) }
+  if (mode == 1u64) { put(image, s, disp) }
+  if (mode == 2u64) { put32(image, s, disp) }
+}
+
+private fun load(image: &mut Slice<U8>, s: &mut Array<U64, 10>, dest: U64, base: U64, disp: U64) {
+  rmOp(image, s, 0x8bu64, dest, base, disp)
+}
+
+private fun store(image: &mut Slice<U8>, s: &mut Array<U64, 10>, base: U64, disp: U64, src: U64) {
+  rmOp(image, s, 0x89u64, src, base, disp)
+}
+
+private fun addr(image: &mut Slice<U8>, s: &mut Array<U64, 10>, dest: U64, base: U64, disp: U64) {
+  if (disp == 0u64) { move(image, s, dest, base) }
+  else { rmOp(image, s, 0x8du64, dest, base, disp) }
+}
+
+private fun imm(image: &mut Slice<U8>, s: &mut Array<U64, 10>, reg: U64, value: U64) {
+  if (value <= 0xffffffffu64) {
+    if (reg >= 8u64) { put(image, s, 0x41u64) }
+    put(image, s, 0xb8u64 | (reg & 7u64))
+    put32(image, s, value)
+  } else if (value >= 0xffffffff80000000u64) {
+    rr(image, s, 0xc7u64, 0u64, reg)
+    put32(image, s, value)
+  } else {
+    put(image, s, x86Rex(8u64, 0u64, 0u64, reg))
+    put(image, s, 0xb8u64 | (reg & 7u64))
+    put32(image, s, value)
+    put32(image, s, value >> 32u64)
+  }
+}
+
+private fun aluImm(image: &mut Slice<U8>, s: &mut Array<U64, 10>, group: U64, reg: U64, value: U64) {
+  if (value.truncI64() >= -128i64 && value.truncI64() <= 127i64) {
+    rr(image, s, 0x83u64, group, reg)
+    put(image, s, value)
+  } else {
+    rr(image, s, 0x81u64, group, reg)
+    put32(image, s, value)
+  }
+}
+
+private fun shiftImm(image: &mut Slice<U8>, s: &mut Array<U64, 10>, group: U64, reg: U64, count: U64) {
+  rr(image, s, 0xc1u64, group, reg)
+  put(image, s, count)
+}
+
+private fun endbr(image: &mut Slice<U8>, s: &mut Array<U64, 10>) {
+  put32(image, s, 0xfa1e0ff3u64)
+}
+
+private fun callSub(image: &mut Slice<U8>, s: &mut Array<U64, 10>, target: U64) {
+  put(image, s, 0xe8u64)
+  val at = s[POS]
+  put32(image, s, 0u64)
+  patch(image, s, at, target)
+}
+
+private fun emitBswap(image: &mut Slice<U8>, s: &mut Array<U64, 10>, reg: U64) {
+  put(image, s, x86Rex(8u64, 0u64, 0u64, reg))
+  put(image, s, 0x0fu64)
+  put(image, s, 0xc8u64 | (reg & 7u64))
+}
+
+private fun exitAt(image: &mut Slice<U8>, s: &mut Array<U64, 10>, pc: U64) {
+  imm(image, s, RAX, pc)
+  jump(image, s, s[EXIT])
+}
+
+private fun abi(image: &mut Slice<U8>, s: &mut Array<U64, 10>) {
+  endbr(image, s)
+  for (i in 0u64 until X86_SAVED_REGS) {
+    val reg = SAVED[i % 6u64]
+    if (reg >= 8u64) { put(image, s, 0x41u64) }
+    put(image, s, 0x50u64 | (reg & 7u64))
+  }
+  aluImm(image, s, 5u64, RSP, X86_CALL_PAD +% V_SPILL_BYTES)
+  move(image, s, RBP, RSP)
+  move(image, s, FRAME, RDI)
+  load(image, s, TOP, FRAME, F_SP)
+  shiftImm(image, s, 4u64, TOP, 5u64)
+  rmOp(image, s, 0x03u64, TOP, FRAME, F_STACK)
+  load(image, s, GAS, FRAME, F_GAS)
+  load(image, s, MEM, FRAME, F_MEMORY)
+  load(image, s, MSIZE, FRAME, F_MSIZE)
+  put(image, s, 0xffu64)
+  put(image, s, x86ModRM(3u64, 4u64, RSI))
+
+  s[EXIT] = s[POS]
+  store(image, s, FRAME, F_PC, RAX)
+  store(image, s, FRAME, F_GAS, GAS)
+  store(image, s, FRAME, F_MSIZE, MSIZE)
+  rmOp(image, s, 0x2bu64, TOP, FRAME, F_STACK)
+  shiftImm(image, s, 5u64, TOP, 5u64)
+  store(image, s, FRAME, F_SP, TOP)
+  aluImm(image, s, 0u64, RSP, X86_CALL_PAD +% V_SPILL_BYTES)
+  for (i in 0u64 until X86_SAVED_REGS) {
+    val reg = SAVED[(5u64 -% i) % 6u64]
+    if (reg >= 8u64) { put(image, s, 0x41u64) }
+    put(image, s, 0x58u64 | (reg & 7u64))
+  }
+  put(image, s, 0xc3u64)
+}
+
+// SSE2 is part of the AMD64 baseline. Unaligned EVM stack slots need no ABI
+// alignment, and the two low XMM registers are caller-saved.
+private fun moveXmm(image: &mut Slice<U8>, s: &mut Array<U64, 10>, read: Bool,
+                    xmm: U64, base: U64, disp: U64) {
+  put(image, s, 0xf3u64)
+  val rex = x86Rex(0u64, xmm, 0u64, base)
+  if (rex != 0x40u64) { put(image, s, rex) }
+  put(image, s, 0x0fu64)
+  put(image, s, if (read) { 0x6fu64 } else { 0x7fu64 })
+  memOperand(image, s, xmm, base, disp)
+}
+
+private fun copyWord(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                     dest: U64, base: U64, src: U64) {
+  moveXmm(image, s, true, 0u64, base, src)
+  moveXmm(image, s, true, 1u64, base, src +% 16u64)
+  moveXmm(image, s, false, 0u64, TOP, dest)
+  moveXmm(image, s, false, 1u64, TOP, dest +% 16u64)
+}
+
+
+private fun anyLimb(image: &mut Slice<U8>, s: &mut Array<U64, 10>, src: U64, first: U64) {
+  load(image, s, RAX, TOP, src +% first *% 8u64)
+  for (i in (first +% 1u64) until 4u64) {
+    rmOp(image, s, 0x0bu64, RAX, TOP, src +% i *% 8u64)
+  }
+}
+
+private fun multiplyLegacy(image: &mut Slice<U8>, s: &mut Array<U64, 10>, a: U64, b: U64) {
+  @rolled for (i in 0u64 until 4u64) {
+    val reg = R8 +% i
+    rr(image, s, 0x33u64, reg, reg)
+  }
+  @rolled for (i in 0u64 until 4u64) {
+    for (j in 0u64 until (4u64 -% i)) {
+      load(image, s, RAX, TOP, a +% i *% 8u64)
+      rmOp(image, s, 0xf7u64, 4u64, TOP, b +% j *% 8u64) // mul r/m64
+      val k = i +% j
+      rr(image, s, 0x03u64, R8 +% k, RAX)
+      if (k < 3u64) {
+        rr(image, s, 0x13u64, R9 +% k, RDX)
+        for (carry in (k +% 2u64) until 4u64) {
+          aluImm(image, s, 2u64, R8 +% carry, 0u64)
+        }
+      }
+    }
+  }
+  @rolled for (i in 0u64 until 4u64) { store(image, s, TOP, b +% i *% 8u64, R8 +% i) }
+}
+
+private fun mulx(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                  high: U64, low: U64, slot: U64) {
+  put(image, s, 0xc4u64)
+  put(image, s, x86MulxP0(high, TOP))
+  put(image, s, x86MulxP1(low))
+  put(image, s, 0xf6u64)
+  memOperand(image, s, high, TOP, slot)
+}
+
+private fun addCarryX86(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                        overflow: Bool, dest: U64, src: U64) {
+  put(image, s, if (overflow) { 0xf3u64 } else { 0x66u64 })
+  put(image, s, x86Rex(8u64, dest, 0u64, src))
+  put(image, s, 0x0fu64)
+  put(image, s, 0x38u64)
+  put(image, s, 0xf6u64)
+  put(image, s, x86ModRM(3u64, dest, src))
+}
+
+private fun multiply128(image: &mut Slice<U8>, s: &mut Array<U64, 10>, a: U64, b: U64) {
+  load(image, s, RDX, TOP, a)
+  mulx(image, s, R8, RAX, b)
+  mulx(image, s, R9, R10, b +% 8u64)
+  load(image, s, RDX, TOP, a +% 8u64)
+  mulx(image, s, R11, RCX, b)
+  mulx(image, s, RSI, RDI, b +% 8u64)
+  rr(image, s, 0x33u64, RDX, RDX) // OF and CF start independent carry chains.
+  addCarryX86(image, s, false, R8, R10)
+  addCarryX86(image, s, true, R8, RCX)
+  addCarryX86(image, s, false, RDI, R9)
+  addCarryX86(image, s, true, RDI, R11)
+  addCarryX86(image, s, false, RSI, RDX)
+  addCarryX86(image, s, true, RSI, RDX)
+  store(image, s, TOP, b, RAX)
+  store(image, s, TOP, b +% 8u64, R8)
+  store(image, s, TOP, b +% 16u64, RDI)
+  store(image, s, TOP, b +% 24u64, RSI)
+}
+
+private fun multiplyByWord(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                           wide: U64, scalar: U64, dest: U64) {
+  load(image, s, RDX, TOP, scalar)
+  mulx(image, s, RCX, RAX, wide)
+  store(image, s, TOP, dest, RAX)
+  for (i in 1u64 until 4u64) {
+    val off = i *% 8u64
+    mulx(image, s, R8, RAX, wide +% off)
+    rr(image, s, 0x03u64, RAX, RCX)
+    if (i < 3u64) {
+      aluImm(image, s, 2u64, R8, 0u64)
+      move(image, s, RCX, R8)
+    }
+    store(image, s, TOP, dest +% off, RAX)
+  }
+}
+
+private fun multiply(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                     a: U64, b: U64, aBits: U64, bBits: U64) {
+  if ((s[FEATURES] & 2u64) == 0u64) { multiplyLegacy(image, s, a, b); return }
+  if (bBits <= 64u64) { multiplyByWord(image, s, a, b, b); return }
+  if (aBits <= 64u64) { multiplyByWord(image, s, b, a, b); return }
+  if (aBits <= 128u64 && bBits <= 128u64) { multiply128(image, s, a, b); return }
+  anyLimb(image, s, b, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wide = branch(image, s, CC_NE)
+  multiplyByWord(image, s, a, b, b)
+  val done = branch(image, s, 16u64)
+  patch(image, s, wide, s[POS])
+  multiplyLegacy(image, s, a, b)
+  patch(image, s, done, s[POS])
+}
+
+private fun envIndex(op: U64): U64 = when (op) {
+  0x30u64 -> 0u64
+  0x33u64 -> 1u64
+  0x34u64 -> 2u64
+  0x32u64 -> 3u64
+  0x3au64 -> 4u64
+  0x41u64 -> 5u64
+  0x42u64 -> 6u64
+  0x43u64 -> 7u64
+  0x44u64 -> 8u64
+  0x45u64 -> 9u64
+  0x46u64 -> 10u64
+  0x48u64 -> 11u64
+  0x4au64 -> 12u64
+  else -> 13u64
+}
+
+private inline fun immediateSize(op: U64): U64 =
+  if (op >= 0x60u64 && op <= 0x7fu64) { op -% 0x5fu64 } else { 0u64 }
+
+private fun helperOp(op: U64): Bool =
+  (op >= 4u64 && op <= 9u64) || op == 0x0bu64 || (op >= 0x1au64 && op <= 0x1du64) || op == 0x20u64 ||
+  op == 0x35u64 || op == 0x37u64 || op == 0x39u64 || op == 0x5eu64 ||
+  (op >= 0x51u64 && op <= 0x55u64) || (op >= 0xa0u64 && op <= 0xa4u64) ||
+  op == 0xf3u64 || op == 0xfdu64
+
+private fun supported(op: U64): Bool =
+  helperOp(op) || op == 0u64 || (op >= 1u64 && op <= 3u64) ||
+  (op >= 0x10u64 && op <= 0x19u64) || (op >= 0x5fu64 && op <= 0x9fu64) ||
+  op == 0x36u64 || op == 0x38u64 || op == 0x50u64 ||
+  (op >= 0x56u64 && op <= 0x5bu64) || envIndex(op) < 13u64
+
+private fun dynamic(op: U64): Bool =
+  op == 0x20u64 || op == 0x37u64 || op == 0x39u64 || op == 0x5eu64 || (op >= 0x51u64 && op <= 0x55u64) ||
+  (op >= 0xa0u64 && op <= 0xa4u64) || op == 0xf3u64 || op == 0xfdu64
+
+private fun analyze(code: &Slice<U8>, table: &Slice<U64>, begin: U64, len: U64): X86Block {
+  var end = begin
+  var need = 0i64
+  var growth = 0i64
+  var delta = 0i64
+  var gas = 0u64
+  for (i in 0u64 until BLOCK_OPS) {
+    if (end >= len) { break }
+    val op = readByte(code, end)
+    if (!supported(op) || (i != 0u64 && op == 0x5bu64)) { break }
+    val info = opInfo(table, op)
+    val pops = ((info >> 16u64) & 255u64).truncI64()
+    val pushes = ((info >> 44u64) & 31u64).truncI64()
+    val required = pops -% delta
+    if (required > 48i64 && i != 0u64) { break }
+    if (required > need) { need = required }
+    delta = delta +% pushes -% pops
+    if (delta > growth) { growth = delta }
+    gas = gas +% (info & 65535u64)
+    end = end +% 1u64 +% immediateSize(op)
+    if ((dynamic(op) && (op < 0x51u64 || op > 0x53u64)) || op == 0x56u64 || op == 0x57u64 || jitIsHalt(op)) { break }
+  }
+  X86Block(end, gas, need.truncU64(), growth.truncU64(), delta)
+}
+
+private fun isTarget(s: &Array<U64, 10>, bitmap: &Slice<U64>, pc: U64): Bool {
+  val index = pc >> 6u64
+  if (pc >= s[CODE_LEN] || index >= bitmap.len) { return false }
+  ((bitmap[index] >> (pc & 63u64)) & 1u64) != 0u64
+}
+
+private fun link(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                 entries: &Slice<U32>, patches: &mut Slice<U32>, pc: U64) {
+  if (pc >= s[CODE_LEN] || readOffset(entries, pc) == 0u64) { exitAt(image, s, pc); return }
+  linkNative(image, s, patches, pc)
+}
+
+private fun linkNative(image: &mut Slice<U8>, s: &mut Array<U64, 10>, patches: &mut Slice<U32>, destination: U64) {
+  val at = s[PATCHES] *% 2u64
+  if (at >= patches.len || patches.len - at < 2u64) { s[FAILED] = 1u64; return }
+  val source = branch(image, s, 16u64)
+  writeOffset(patches, at, source)
+  writeOffset(patches, at +% 1u64, destination)
+  s[PATCHES] = s[PATCHES] +% 1u64
+}
+
+private fun emitJump(image: &mut Slice<U8>, s: &mut Array<U64, 10>, entries: &Slice<U32>,
+                     patches: &mut Slice<U32>, bitmap: &Slice<U64>, op: U64, pc: U64,
+                     tos: U64, after: U64, target: U64, credit: U64) {
+  val dst = tos -% 32u64
+  var untaken = 0u64
+  if (op == 0x57u64) {
+    anyLimb(image, s, tos -% 64u64, 0u64)
+    rr(image, s, 0x85u64, RAX, RAX)
+    untaken = branch(image, s, CC_E)
+  }
+  if (isTarget(s, bitmap, target)) {
+    addr(image, s, TOP, TOP, after)
+    link(image, s, entries, patches, target)
+  } else {
+    anyLimb(image, s, dst, 1u64)
+    rr(image, s, 0x85u64, RAX, RAX)
+    val wide = branch(image, s, CC_NE)
+    load(image, s, RCX, TOP, dst)
+    aluImm(image, s, 7u64, RCX, s[CODE_LEN] -% 1u64)
+    val range = branch(image, s, CC_A)
+    load(image, s, RDX, FRAME, F_JUMPS)
+    put(image, s, 0x8bu64) // mov eax, dword ptr [rdx + rcx*4]
+    put(image, s, x86ModRM(0u64, RAX, RSP))
+    put(image, s, x86SIB(2u64, RCX, RDX))
+    rr(image, s, 0x85u64, RAX, RAX)
+    val absent = branch(image, s, CC_E)
+    rmOp(image, s, 0x03u64, RAX, FRAME, F_IMAGE)
+    addr(image, s, TOP, TOP, after)
+    put(image, s, 0xffu64)
+    put(image, s, x86ModRM(3u64, 4u64, RAX))
+    val slow = s[POS]
+    patch(image, s, wide, slow)
+    patch(image, s, range, slow)
+    patch(image, s, absent, slow)
+    aluImm(image, s, 0u64, GAS, credit)
+    addr(image, s, TOP, TOP, tos)
+    exitAt(image, s, pc)
+  }
+  if (untaken != 0u64) {
+    patch(image, s, untaken, s[POS])
+    addr(image, s, TOP, TOP, after)
+    link(image, s, entries, patches, pc +% 1u64)
+  }
+}
+
+private fun helper(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                   op: U64, pc: U64, tos: U64, info: U64, credit: U64) {
+  val pops = (info >> 16u64) & 255u64
+  val results = (info >> 44u64) & 31u64
+  move(image, s, RDI, FRAME)
+  addr(image, s, RSI, TOP, tos)
+  imm(image, s, RDX, op | (pops << 8u64) | (results << 16u64))
+  move(image, s, RCX, GAS)
+  move(image, s, R8, MSIZE)
+  rmOp(image, s, 0xffu64, 2u64, FRAME, F_HELPER)
+  if (dynamic(op)) {
+    aluImm(image, s, 7u64, RAX, 0xffffffffffffffffu64)
+    val success = branch(image, s, CC_NE)
+    if (credit != 0u64) { aluImm(image, s, 0u64, GAS, credit) }
+    addr(image, s, TOP, TOP, tos)
+    exitAt(image, s, pc)
+    patch(image, s, success, s[POS])
+    rr(image, s, 0x2bu64, GAS, RAX)
+    load(image, s, MSIZE, FRAME, F_MSIZE)
+  }
+}
+
+private const KECCAK_RHO: Array<U64, 25> = [
+  0u64, 1u64, 62u64, 28u64, 27u64, 36u64, 44u64, 6u64, 55u64, 20u64,
+  3u64, 10u64, 43u64, 25u64, 39u64, 41u64, 45u64, 15u64, 21u64, 8u64,
+  18u64, 2u64, 61u64, 56u64, 14u64
+]
+private const KECCAK_RC: Array<U64, 24> = [
+  0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64, 0x8000000080008000u64,
+  0x000000000000808bu64, 0x0000000080000001u64, 0x8000000080008081u64, 0x8000000000008009u64,
+  0x000000000000008au64, 0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000au64,
+  0x000000008000808bu64, 0x800000000000008bu64, 0x8000000000008089u64, 0x8000000000008003u64,
+  0x8000000000008002u64, 0x8000000000000080u64, 0x000000000000800au64, 0x800000008000000au64,
+  0x8000000080008081u64, 0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64
+]
+
+private fun evex(image: &mut Slice<U8>, s: &mut Array<U64, 10>, map: U64, op: U64,
+                 reg: U64, src: U64, rm: U64) {
+  put(image, s, 0x62u64)
+  put(image, s, x86EvexP0(map, reg, rm))
+  put(image, s, x86EvexP1(src))
+  put(image, s, x86EvexP2(src))
+  put(image, s, op)
+}
+
+private fun kXor(image: &mut Slice<U8>, s: &mut Array<U64, 10>, d: U64, a: U64, b: U64) {
+  evex(image, s, 1u64, 0xefu64, d, a, b)
+  put(image, s, x86ModRM(3u64, d, b))
+}
+
+private fun kTernary(image: &mut Slice<U8>, s: &mut Array<U64, 10>, d: U64, a: U64, b: U64, imm8: U64) {
+  evex(image, s, 3u64, 0x25u64, d, a, b)
+  put(image, s, x86ModRM(3u64, d, b))
+  put(image, s, imm8)
+}
+
+private fun kRotate(image: &mut Slice<U8>, s: &mut Array<U64, 10>, d: U64, a: U64, bits: U64) {
+  evex(image, s, 1u64, 0x72u64, 1u64, d, a)
+  put(image, s, x86ModRM(3u64, 1u64, a))
+  put(image, s, bits)
+}
+
+private fun kMove(image: &mut Slice<U8>, s: &mut Array<U64, 10>, d: U64, a: U64) {
+  evex(image, s, 1u64, 0x6fu64, d, 0u64, a)
+  put(image, s, x86ModRM(3u64, d, a))
+}
+
+private fun kBroadcastImmediate(image: &mut Slice<U8>, s: &mut Array<U64, 10>, d: U64, value: U64) {
+  imm(image, s, RAX, value)
+  evex(image, s, 2u64, 0x7cu64, d, 0u64, RAX)
+  put(image, s, x86ModRM(3u64, d, RAX))
+}
+
+private fun kAbsorb(image: &mut Slice<U8>, s: &mut Array<U64, 10>, lane: U64) {
+  evex(image, s, 2u64, 0x59u64, lane, 0u64, RDI)
+  put(image, s, x86ModRM(1u64, lane, RDI))
+  put(image, s, lane) // EVEX disp8 is scaled by the memory operand's eight bytes.
+}
+
+// The two 64-bit lanes of each XMM register are independent Keccak states.
+// Rho is applied in place and Pi renames the physical registers at compile time.
+private fun keccakP1600x2(image: &mut Slice<U8>, s: &mut Array<U64, 10>) {
+  var regs: Array<U64, 25> = [
+    0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64,
+    10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64,
+    20u64, 21u64, 22u64, 23u64, 24u64
+  ]
+  var next: Array<U64, 25> = [0u64; 25]
+  @rolled for (round in 0u64 until 24u64) {
+    @rolled for (x in 0u64 until 5u64) {
+      val c = 25u64 +% x
+      kXor(image, s, c, regs[x % 25u64], regs[(x +% 5u64) % 25u64])
+      kTernary(image, s, c, regs[(x +% 10u64) % 25u64], regs[(x +% 15u64) % 25u64], 0x96u64)
+      kXor(image, s, c, c, regs[(x +% 20u64) % 25u64])
+    }
+    @rolled for (x in 0u64 until 5u64) {
+      kRotate(image, s, 30u64, 25u64 +% ((x +% 1u64) % 5u64), 1u64)
+      val c = 25u64 +% ((x +% 4u64) % 5u64)
+      @rolled for (y in 0u64 until 5u64) {
+        val i = (x +% 5u64 *% y) % 25u64
+        val d = regs[i]
+        kTernary(image, s, d, c, 30u64, 0x96u64)
+        if (i != 0u64) { kRotate(image, s, d, d, KECCAK_RHO[i]) }
+        val pi = jitKeccakPi(x.truncU8(), y.truncU8()).toU64()
+        next[pi % 25u64] = d
+      }
+    }
+    @rolled for (y in 0u64 until 5u64) {
+      val b = y *% 5u64
+      val a0 = next[b % 25u64]
+      val a1 = next[(b +% 1u64) % 25u64]
+      val a2 = next[(b +% 2u64) % 25u64]
+      val a3 = next[(b +% 3u64) % 25u64]
+      val a4 = next[(b +% 4u64) % 25u64]
+      kMove(image, s, 25u64, a0)
+      kMove(image, s, 26u64, a1)
+      kTernary(image, s, a0, a1, a2, 0xd2u64)
+      kTernary(image, s, a1, a2, a3, 0xd2u64)
+      kTernary(image, s, a2, a3, a4, 0xd2u64)
+      kTernary(image, s, a3, a4, 25u64, 0xd2u64)
+      kTernary(image, s, a4, 25u64, 26u64, 0xd2u64)
+    }
+    kBroadcastImmediate(image, s, 31u64, KECCAK_RC[round % 24u64])
+    kXor(image, s, next[0u64], next[0u64], 31u64)
+    regs = next
+  }
+}
+
+// Private leaf subroutines. RDI is the checked input and RSI the EVM word
+// destination. The permutation uses xmm0..xmm24 with seven scratch registers.
+private fun kInsertHigh(image: &mut Slice<U8>, s: &mut Array<U64, 10>, lane: U64) {
+  put(image, s, 0xc4u64)
+  put(image, s, 0xe3u64)
+  put(image, s, 0xf9u64 ^ ((lane & 7u64) << 3u64))
+  put(image, s, 0x22u64)
+  memOperand(image, s, lane, RDX, lane *% 8u64)
+  put(image, s, 1u64)
+}
+
+private fun keccakSubs(image: &mut Slice<U8>, s: &mut Array<U64, 10>) {
+  s[KECCAK64] = s[POS]
+  for (i in 4u64 until 8u64) { kAbsorb(image, s, i) }
+  kBroadcastImmediate(image, s, 8u64, 1u64)
+  rr(image, s, 0x85u64, RDX, RDX)
+  val noHigh64 = branch(image, s, CC_E)
+  for (i in 4u64 until 8u64) { kInsertHigh(image, s, i) }
+  patch(image, s, noHigh64, s[POS])
+  val shared = branch(image, s, 16u64)
+  s[KECCAK32] = s[POS]
+  kBroadcastImmediate(image, s, 4u64, 1u64)
+  for (i in 5u64 until 9u64) { kXor(image, s, i, i, i) }
+  patch(image, s, shared, s[POS])
+  for (i in 0u64 until 4u64) { kAbsorb(image, s, i) }
+  rr(image, s, 0x85u64, RDX, RDX)
+  val noHigh = branch(image, s, CC_E)
+  for (i in 0u64 until 4u64) { kInsertHigh(image, s, i) }
+  patch(image, s, noHigh, s[POS])
+  val paired = branch(image, s, 16u64)
+  s[SINGLE32] = s[POS]
+  kBroadcastImmediate(image, s, 4u64, 1u64)
+  for (i in 5u64 until 9u64) { kXor(image, s, i, i, i) }
+  val single32 = branch(image, s, 16u64)
+  s[SINGLE64] = s[POS]
+  kBroadcastImmediate(image, s, 8u64, 1u64)
+  patch(image, s, paired, s[POS])
+  patch(image, s, single32, s[POS])
+  for (i in 9u64 until 25u64) {
+    if (i == 16u64) { kBroadcastImmediate(image, s, i, 0x8000000000000000u64) }
+    else { kXor(image, s, i, i, i) }
+  }
+  keccakP1600x2(image, s)
+  // Pi's 24-cycle has returned the first four lanes to xmm0..xmm3.
+  for (i in 0u64 until 4u64) {
+    put32(image, s, 0x7ef9e1c4u64) // vmovq rax, xmm<i>
+    put(image, s, x86ModRM(3u64, i, RAX))
+    emitBswap(image, s, RAX)
+    store(image, s, RSI, 24u64 -% 8u64 *% i, RAX)
+  }
+  rr(image, s, 0x85u64, RDX, RDX)
+  val single = branch(image, s, CC_E)
+  for (i in 0u64 until 4u64) {
+    put32(image, s, 0x16f9e3c4u64) // vpextrq rax, xmm<i>, 1
+    put(image, s, x86ModRM(3u64, i, RAX))
+    put(image, s, 1u64)
+    emitBswap(image, s, RAX)
+    store(image, s, RSI, 56u64 -% 8u64 *% i, RAX)
+  }
+  patch(image, s, single, s[POS])
+  put(image, s, 0xc5u64)
+  put(image, s, 0xf8u64)
+  put(image, s, 0x77u64) // vzeroupper
+  put(image, s, 0xc3u64)
+}
+
+private fun keccakFast(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                       tos: U64, pc: U64, info: U64, credit: U64) {
+  val off = tos -% 32u64
+  val length = tos -% 64u64
+  anyLimb(image, s, length, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wideLen = branch(image, s, CC_NE)
+  anyLimb(image, s, off, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wideOff = branch(image, s, CC_NE)
+  load(image, s, RAX, TOP, off)
+  load(image, s, RDX, TOP, length)
+  move(image, s, RCX, MSIZE)
+  rr(image, s, 0x2bu64, RCX, RAX)
+  val badOff = branch(image, s, CC_B)
+  rr(image, s, 0x3bu64, RCX, RDX)
+  val badLen = branch(image, s, CC_B)
+  move(image, s, RDI, MEM)
+  rr(image, s, 0x03u64, RDI, RAX)
+  addr(image, s, RSI, TOP, length)
+  aluImm(image, s, 7u64, RDX, 32u64)
+  val use64 = branch(image, s, CC_NE)
+  aluImm(image, s, 7u64, GAS, 6u64)
+  val cheapOog = branch(image, s, CC_B)
+  aluImm(image, s, 5u64, GAS, 6u64)
+  imm(image, s, RDX, 0u64)
+  callSub(image, s, s[KECCAK32])
+  val done32 = branch(image, s, 16u64)
+  patch(image, s, use64, s[POS])
+  aluImm(image, s, 7u64, RDX, 64u64)
+  val other = branch(image, s, CC_NE)
+  aluImm(image, s, 7u64, GAS, 12u64)
+  val expensiveOog = branch(image, s, CC_B)
+  aluImm(image, s, 5u64, GAS, 12u64)
+  imm(image, s, RDX, 0u64)
+  callSub(image, s, s[KECCAK64])
+  val done64 = branch(image, s, 16u64)
+  val slow = s[POS]
+  patch(image, s, wideLen, slow)
+  patch(image, s, wideOff, slow)
+  patch(image, s, badOff, slow)
+  patch(image, s, badLen, slow)
+  patch(image, s, other, slow)
+  patch(image, s, cheapOog, slow)
+  patch(image, s, expensiveOog, slow)
+  helper(image, s, 0x20u64, pc, tos, info, credit)
+  patch(image, s, done32, s[POS])
+  patch(image, s, done64, s[POS])
+}
+
+private fun warmStorage(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                        op: U64, pc: U64, tos: U64, info: U64, credit: U64) {
+  val key = tos -% 32u64
+  val value = tos -% 64u64
+  val storeOp = op == 0x55u64
+  var misses: Array<U64, 14> = [0u64; 14]
+  // Use the current evmResume epoch and the full key to authenticate the slot.
+  load(image, s, R9, FRAME, F_HOT_SLOTS)
+  rr(image, s, 0x85u64, R9, R9)
+  misses[0u64] = branch(image, s, CC_E)
+  load(image, s, RAX, TOP, key)
+  aluImm(image, s, 4u64, RAX, (1u64 << JIT_HOT_INDEX_BITS) -% 1u64)
+  shiftImm(image, s, 4u64, RAX, JIT_HOT_ENTRY_SHIFT)
+  rr(image, s, 0x03u64, R9, RAX)
+  load(image, s, RAX, FRAME, F_HOT_EPOCH)
+  rmOp(image, s, 0x3bu64, RAX, R9, 0u64)
+  misses[1u64] = branch(image, s, CC_NE)
+  for (i in 0u64 until 4u64) {
+    load(image, s, RAX, TOP, key +% 8u64 *% i)
+    rmOp(image, s, 0x3bu64, RAX, R9, 32u64 +% 8u64 *% i)
+    misses[(i +% 2u64) % 14u64] = branch(image, s, CC_NE)
+  }
+  load(image, s, RCX, R9, 8u64)
+  rmOp(image, s, 0xf7u64, 0u64, RCX, 0u64)
+  put32(image, s, 2u64) // T_WARM
+  misses[6u64] = branch(image, s, CC_E)
+  if (storeOp) {
+    aluImm(image, s, 7u64, GAS, 2301u64)
+    misses[7u64] = branch(image, s, CC_B)
+    load(image, s, RAX, FRAME, F_IS_STATIC)
+    rr(image, s, 0x85u64, RAX, RAX)
+    misses[8u64] = branch(image, s, CC_NE)
+    // A warm no-op does not add a journal record or change the refund.
+    moveXmm(image, s, true, 0u64, TOP, value)
+    moveXmm(image, s, true, 1u64, TOP, value +% 16u64)
+    moveXmm(image, s, true, 2u64, RCX, 48u64)
+    moveXmm(image, s, true, 3u64, RCX, 64u64)
+    put32(image, s, 0xc2740f66u64) // pcmpeqb xmm0,xmm2
+    put32(image, s, 0xcb740f66u64) // pcmpeqb xmm1,xmm3
+    put32(image, s, 0xc1db0f66u64) // pand xmm0,xmm1
+    put32(image, s, 0xc0d70f66u64) // pmovmskb eax,xmm0
+    aluImm(image, s, 7u64, RAX, 65535u64)
+    val unchanged = branch(image, s, CC_E)
+    // A second write to a dirty, journaled slot costs 100 gas when neither
+    // value is zero and the write does not restore the original value.
+    load(image, s, RAX, R9, 16u64)
+    rr(image, s, 0x85u64, RAX, RAX)
+    misses[9u64] = branch(image, s, CC_E)
+    load(image, s, R8, RCX, 48u64)
+    load(image, s, R10, TOP, value)
+    load(image, s, R11, RCX, 80u64)
+    rr(image, s, 0x85u64, R8, R8)
+    misses[10u64] = branch(image, s, CC_E)
+    rr(image, s, 0x85u64, R10, R10)
+    misses[11u64] = branch(image, s, CC_E)
+    rr(image, s, 0x3bu64, R8, R11)
+    misses[12u64] = branch(image, s, CC_E)
+    rr(image, s, 0x3bu64, R10, R11)
+    misses[13u64] = branch(image, s, CC_E)
+    moveXmm(image, s, true, 0u64, TOP, value)
+    moveXmm(image, s, true, 1u64, TOP, value +% 16u64)
+    moveXmm(image, s, false, 0u64, RCX, 48u64)
+    moveXmm(image, s, false, 1u64, RCX, 64u64)
+    patch(image, s, unchanged, s[POS])
+  } else {
+    aluImm(image, s, 7u64, GAS, 100u64)
+    misses[7u64] = branch(image, s, CC_B)
+    copyWord(image, s, key, RCX, 48u64)
+  }
+  aluImm(image, s, 5u64, GAS, 100u64)
+  val done = branch(image, s, 16u64)
+  val slow = s[POS]
+  for (i in 0u64 until 14u64) {
+    val at = misses[i % 14u64]
+    if (at != 0u64) { patch(image, s, at, slow) }
+  }
+  helper(image, s, op, pc, tos, info, credit)
+  patch(image, s, done, s[POS])
+}
+
+private fun terminalMemory(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                           op: U64, pc: U64, tos: U64, info: U64, credit: U64) {
+  val off = tos -% 32u64
+  val size = tos -% 64u64
+  anyLimb(image, s, size, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wideLen = branch(image, s, CC_NE)
+  load(image, s, RDX, TOP, size)
+  imm(image, s, RCX, 0u64)
+  rr(image, s, 0x85u64, RDX, RDX)
+  val empty = branch(image, s, CC_E)
+  anyLimb(image, s, off, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wideOff = branch(image, s, CC_NE)
+  load(image, s, RCX, TOP, off)
+  move(image, s, RAX, MSIZE)
+  rr(image, s, 0x2bu64, RAX, RCX)
+  val pastEnd = branch(image, s, CC_B)
+  rr(image, s, 0x3bu64, RAX, RDX)
+  val short = branch(image, s, CC_B)
+  patch(image, s, empty, s[POS])
+  load(image, s, R8, FRAME, F_CONTEXT)
+  store(image, s, R8, 40u64, RCX)
+  store(image, s, R8, 48u64, RDX)
+  imm(image, s, RAX, if (op == 0xf3u64) { 2u64 } else { 3u64 })
+  store(image, s, FRAME, F_HALT, RAX)
+  val done = branch(image, s, 16u64)
+  val slow = s[POS]
+  patch(image, s, wideLen, slow)
+  patch(image, s, wideOff, slow)
+  patch(image, s, pastEnd, slow)
+  patch(image, s, short, slow)
+  helper(image, s, op, pc, tos, info, credit)
+  patch(image, s, done, s[POS])
+}
+
+private fun pushU64(code: &Slice<U8>, pc: U64, n: U64): U64 {
+  var value = 0u64
+  for (i in 0u64 until n) { value = (value << 8u64) | readByte(code, pc +% 1u64 +% i) }
+  value
+}
+
+private fun pairedKeccakPc(s: &Array<U64, 10>, code: &Slice<U8>, pc: U64): U64 {
+  val len = s[CODE_LEN]
+  val lenPc = pc +% 1u64
+  if (readByte(code, lenPc) != 0x60u64) { return len }
+  val size = readByte(code, lenPc +% 1u64)
+  if (size != 32u64 && size != 64u64) { return len }
+  val offPc = lenPc +% 2u64
+  val offOp = readByte(code, offPc)
+  if (offOp < 0x5fu64 || offOp > 0x63u64) { return len }
+  val secondPc = offPc +% 1u64 +% immediateSize(offOp)
+  if (secondPc < len && readByte(code, secondPc) == 0x20u64) { return secondPc }
+  len
+}
+
+private fun pairKeccak(image: &mut Slice<U8>, s: &mut Array<U64, 10>, code: &Slice<U8>,
+                       table: &Slice<U64>, entries: &Slice<U32>, patches: &mut Slice<U32>,
+                       pc: U64, tos: U64) {
+  val secondPc = pairedKeccakPc(s, code, pc)
+  if (secondPc >= s[CODE_LEN]) { return }
+  val lenPc = pc +% 1u64
+  val lenOp = readByte(code, lenPc)
+  val size = readByte(code, lenPc +% 1u64)
+  val offPc = lenPc +% 2u64
+  val offOp = readByte(code, offPc)
+  val n = immediateSize(offOp)
+  val offset = pushU64(code, offPc, n)
+  if (offset > 0x7fffff00u64) { return }
+  val gas = (opInfo(table, lenOp) & 65535u64) +% (opInfo(table, offOp) & 65535u64) +%
+            (opInfo(table, 0x20u64) & 65535u64) +% (size >> 5u64) *% 12u64
+  // The second pair of pushes peaks one slot above the first hash's entry.
+  addr(image, s, RAX, TOP, tos)
+  rmOp(image, s, 0x2bu64, RAX, FRAME, F_STACK)
+  aluImm(image, s, 7u64, RAX, (X86_STACK_LIMIT -% 1u64) *% X86_WORD_BYTES)
+  val badStack = branch(image, s, CC_A)
+  aluImm(image, s, 7u64, GAS, gas)
+  val badGas = branch(image, s, CC_B)
+  val firstLen = tos -% 64u64
+  val firstOff = tos -% 32u64
+  anyLimb(image, s, firstLen, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wideLen = branch(image, s, CC_NE)
+  load(image, s, RAX, TOP, firstLen)
+  aluImm(image, s, 7u64, RAX, size)
+  val differentLen = branch(image, s, CC_NE)
+  anyLimb(image, s, firstOff, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wideOff = branch(image, s, CC_NE)
+  load(image, s, RDI, TOP, firstOff)
+  move(image, s, RAX, MSIZE)
+  rr(image, s, 0x2bu64, RAX, RDI)
+  val pastEnd = branch(image, s, CC_B)
+  aluImm(image, s, 7u64, RAX, size)
+  val shortFirst = branch(image, s, CC_B)
+  aluImm(image, s, 7u64, MSIZE, offset +% size)
+  val shortSecond = branch(image, s, CC_B)
+  rr(image, s, 0x03u64, RDI, MEM)
+  addr(image, s, RDX, MEM, offset)
+  addr(image, s, RSI, TOP, firstLen)
+  aluImm(image, s, 5u64, GAS, gas)
+  callSub(image, s, if (size == 32u64) { s[KECCAK32] } else { s[KECCAK64] })
+  addr(image, s, TOP, TOP, tos)
+  link(image, s, entries, patches, secondPc +% 1u64)
+  val slow = s[POS]
+  patch(image, s, badStack, slow)
+  patch(image, s, badGas, slow)
+  patch(image, s, wideLen, slow)
+  patch(image, s, differentLen, slow)
+  patch(image, s, wideOff, slow)
+  patch(image, s, pastEnd, slow)
+  patch(image, s, shortFirst, slow)
+  patch(image, s, shortSecond, slow)
+}
+
+private data LoopRecurrence(val kind: U64, val gas: U64, val need: U64, val growth: U64,
+                           val count: U64, val left: U64, val right: U64)
+private const NO_RECURRENCE: LoopRecurrence = LoopRecurrence(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+private const LOOP_LEFT: Array<U64, 4> = [RAX, RCX, RDX, RSI]
+private const LOOP_RIGHT: Array<U64, 4> = [RDI, R8, R9, R10]
+
+// Match a natural countdown loop with a pure three-word stack transform.
+// Abstract IDs 1..3 are input positions, 4 is literal one, 5 is the
+// decremented counter, 6 is the additive recurrence, and 7 is the back edge.
+// 8..10 are incremented inputs. 20..31 identify multiplication by one of those.
+private fun loopRecurrence(s: &Array<U64, 10>, code: &Slice<U8>, table: &Slice<U64>,
+                               bitmap: &Slice<U64>, start: U64, header: &X86Block): LoopRecurrence {
+  if (readByte(code, start) != 0x5bu64 || readByte(code, start +% 2u64) != 0x15u64) {
+    return NO_RECURRENCE
+  }
+  val dup = readByte(code, start +% 1u64)
+  if (dup < 0x80u64 || dup > 0x82u64) { return NO_RECURRENCE }
+  val branchPc = start +% 3u64
+  val push = readByte(code, branchPc)
+  if (push < 0x5fu64 || push > 0x67u64) { return NO_RECURRENCE }
+  val immediate = immediateSize(push)
+  val jumpPc = branchPc +% 1u64 +% immediate
+  if (jumpPc +% 1u64 != header.end || readByte(code, jumpPc) != 0x57u64 ||
+      !isTarget(s, bitmap, pushU64(code, branchPc, immediate))) { return NO_RECURRENCE }
+  val countId = dup -% 0x7fu64
+  val len = s[CODE_LEN]
+  val body = analyze(code, table, header.end, len)
+  if (body.end > len || body.end <= header.end) { return NO_RECURRENCE }
+  var values: Array<U64, 32> = [0u64; 32]
+  values[0u64] = 3u64
+  values[1u64] = 2u64
+  values[2u64] = 1u64
+  var height = 3u64
+  var pc = header.end
+  for (fuel in 0u64 until BLOCK_OPS) {
+    if (pc >= body.end) { break }
+    val op = readByte(code, pc)
+    val a = values[(height -% 1u64) & 31u64]
+    val b = values[(height -% 2u64) & 31u64]
+    if (op == 0x56u64) {
+      if (pc +% 1u64 != body.end || height != 4u64 ||
+          (a != 7u64 && (a != 4u64 || start != 1u64))) { return NO_RECURRENCE }
+      val counter = countId -% 1u64
+      if (values[(2u64 -% counter) & 31u64] != 5u64) { return NO_RECURRENCE }
+      for (id in 1u64 until 4u64) {
+        if (id != countId) {
+          val other = 6u64 -% countId -% id
+          val left = values[(3u64 -% id) & 31u64]
+          val right = values[(3u64 -% other) & 31u64]
+          val add = left == other && right == 6u64
+          val mul = left == 16u64 +% id *% 4u64 +% other && right == other +% 7u64
+          if (add || mul) {
+            val need = jitJoinWidth(3u64, jitJoinWidth(body.need, header.need))
+            val growth = jitJoinWidth(body.growth, header.growth)
+            return LoopRecurrence(if (add) { 1u64 } else { 2u64 }, header.gas +% body.gas,
+                                   need, growth, counter, id -% 1u64, other -% 1u64)
+          }
+        }
+      }
+      return NO_RECURRENCE
+    }
+    if (op >= 0x5fu64 && op <= 0x67u64) {
+      if (height >= 32u64) { return NO_RECURRENCE }
+      val n = immediateSize(op)
+      val value = pushU64(code, pc, n)
+      if (value != 1u64 && value != start) { return NO_RECURRENCE }
+      values[height & 31u64] = if (value == 1u64) { 4u64 } else { 7u64 }
+      height = height +% 1u64
+      pc = pc +% n
+    } else if (op >= 0x80u64 && op <= 0x8fu64) {
+      val depth = op -% 0x80u64
+      if (height <= depth || height >= 32u64) { return NO_RECURRENCE }
+      values[height & 31u64] = values[(height -% 1u64 -% depth) & 31u64]
+      height = height +% 1u64
+    } else if (op >= 0x90u64 && op <= 0x9fu64) {
+      val depth = op -% 0x8fu64
+      if (height <= depth) { return NO_RECURRENCE }
+      val at = (height -% 1u64 -% depth) & 31u64
+      values[(height -% 1u64) & 31u64] = values[at]
+      values[at] = a
+    } else if (op == 0x50u64) {
+      if (height == 0u64) { return NO_RECURRENCE }
+      height = height -% 1u64
+    } else if (op >= 1u64 && op <= 3u64) {
+      if (height < 2u64) { return NO_RECURRENCE }
+      var result = 0u64
+      if (op == 3u64 && a == countId && b == 4u64) { result = 5u64 }
+      if (op == 1u64 && a >= 1u64 && a <= 3u64 && b >= 1u64 && b <= 3u64 &&
+          a != b && a != countId && b != countId) { result = 6u64 }
+      if (op == 1u64 && a >= 1u64 && a <= 3u64 && b == 4u64) { result = a +% 7u64 }
+      if (op == 1u64 && b >= 1u64 && b <= 3u64 && a == 4u64) { result = b +% 7u64 }
+      if (op == 2u64 && a >= 1u64 && a <= 3u64 && b >= 8u64 && b <= 10u64) {
+        result = 16u64 +% a *% 4u64 +% b -% 7u64
+      }
+      if (op == 2u64 && b >= 1u64 && b <= 3u64 && a >= 8u64 && a <= 10u64) {
+        result = 16u64 +% b *% 4u64 +% a -% 7u64
+      }
+      if (result == 0u64) { return NO_RECURRENCE }
+      height = height -% 1u64
+      values[(height -% 1u64) & 31u64] = result
+    } else { return NO_RECURRENCE }
+    pc = pc +% 1u64
+  }
+  NO_RECURRENCE
+}
+
+private const LOOP_PRODUCT: Array<U64, 4> = [R8, R9, R10, RDI]
+
+private fun mulxReg(image: &mut Slice<U8>, s: &mut Array<U64, 10>, high: U64, low: U64, src: U64) {
+  put(image, s, 0xc4u64)
+  put(image, s, x86MulxP0(high, src))
+  put(image, s, x86MulxP1(low))
+  put(image, s, 0xf6u64)
+  put(image, s, x86ModRM(3u64, high, src))
+}
+
+private fun productPair(image: &mut Slice<U8>, s: &mut Array<U64, 10>) {
+  // The factor-range guard keeps the product of both successive factors in
+  // 64 bits. Multiplication modulo 2^256 is associative.
+  aluImm(image, s, 0u64, RSI, 2u64)
+  addr(image, s, RDX, RSI, 0xffffffffffffffffu64)
+  put(image, s, 0x48u64)
+  put(image, s, 0x0fu64)
+  put(image, s, 0xafu64)
+  put(image, s, x86ModRM(3u64, RDX, RSI))
+  mulxReg(image, s, RCX, RAX, R8)
+  move(image, s, R8, RAX)
+  for (i in 1u64 until 4u64) {
+    val limb = LOOP_PRODUCT[i & 3u64]
+    mulxReg(image, s, limb, RAX, limb)
+    rr(image, s, 0x03u64, RAX, RCX)
+    if (i < 3u64) {
+      aluImm(image, s, 2u64, limb, 0u64)
+      move(image, s, RCX, limb)
+    }
+    move(image, s, limb, RAX)
+  }
+}
+
+// A zero product stays zero. When the remaining paired iterations fit in gas,
+// advance both counters and charge them in bulk.
+private fun skipZeroProducts(image: &mut Slice<U8>, s: &mut Array<U64, 10>, gas: U64): U64 {
+  move(image, s, RAX, R8)
+  rr(image, s, 0x0bu64, RAX, R9)
+  rr(image, s, 0x0bu64, RAX, R10)
+  rr(image, s, 0x0bu64, RAX, RDI)
+  val nonzero = branch(image, s, CC_NE)
+  imm(image, s, RAX, 0xffffffffu64)
+  rr(image, s, 0x3bu64, R11, RAX)
+  val longRun = branch(image, s, CC_A)
+  move(image, s, RAX, R11)
+  aluImm(image, s, 4u64, RAX, 0xfffffffffffffffeu64)
+  rr(image, s, 0x69u64, RCX, RAX) // imul rcx, rax, static gas per iteration
+  put32(image, s, gas)
+  rr(image, s, 0x3bu64, GAS, RCX)
+  val tooCostly = branch(image, s, CC_B)
+  rr(image, s, 0x2bu64, GAS, RCX)
+  rr(image, s, 0x03u64, RSI, RAX)
+  rr(image, s, 0x2bu64, R11, RAX)
+  val done = branch(image, s, 16u64)
+  val slow = s[POS]
+  patch(image, s, nonzero, slow)
+  patch(image, s, longRun, slow)
+  patch(image, s, tooCostly, slow)
+  done
+}
+
+private fun emitLoopRecurrence(image: &mut Slice<U8>, s: &mut Array<U64, 10>, loop: &LoopRecurrence) {
+  if (loop.gas == 0u64 || (loop.kind == 2u64 && (s[FEATURES] & 2u64) == 0u64)) { return }
+  val product = loop.kind == 2u64
+  val count = 0u64 -% (loop.count +% 1u64) *% 32u64
+  val a = 0u64 -% (loop.left +% 1u64) *% 32u64
+  val b = 0u64 -% (loop.right +% 1u64) *% 32u64
+  val cost = loop.gas *% 2u64
+  addr(image, s, RAX, TOP, 0u64 -% loop.need *% X86_WORD_BYTES)
+  rmOp(image, s, 0x2bu64, RAX, FRAME, F_STACK)
+  aluImm(image, s, 7u64, RAX, (X86_STACK_LIMIT -% loop.need -% loop.growth) *% X86_WORD_BYTES)
+  val badStack = branch(image, s, CC_A)
+  aluImm(image, s, 7u64, GAS, cost)
+  val badGas = branch(image, s, CC_B)
+  anyLimb(image, s, count, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  val wide = branch(image, s, CC_NE)
+  load(image, s, R11, TOP, count)
+  aluImm(image, s, 7u64, R11, 2u64)
+  val last = branch(image, s, CC_B)
+  var wideFactor = 0u64
+  var wrapFactor = 0u64
+  var highFactor = 0u64
+  if (product) {
+    anyLimb(image, s, b, 1u64)
+    rr(image, s, 0x85u64, RAX, RAX)
+    wideFactor = branch(image, s, CC_NE)
+    load(image, s, RSI, TOP, b)
+    move(image, s, RAX, RSI)
+    rr(image, s, 0x03u64, RAX, R11)
+    wrapFactor = branch(image, s, CC_B)
+    shiftImm(image, s, 5u64, RAX, 32u64)
+    rr(image, s, 0x85u64, RAX, RAX)
+    highFactor = branch(image, s, CC_NE)
+    for (i in 0u64 until 4u64) { load(image, s, LOOP_PRODUCT[i & 3u64], TOP, a +% 8u64 *% i) }
+  } else {
+    for (i in 0u64 until 4u64) {
+      load(image, s, LOOP_LEFT[i & 3u64], TOP, a +% 8u64 *% i)
+      load(image, s, LOOP_RIGHT[i & 3u64], TOP, b +% 8u64 *% i)
+    }
+  }
+  val start = s[POS]
+  var zeroDone = 0u64
+  if (product) {
+    zeroDone = skipZeroProducts(image, s, loop.gas)
+    productPair(image, s)
+  } else {
+    // Physical roles exchange after each addition. Two bodies restore the
+    // original assignment, so the back edge has no register moves.
+    for (i in 0u64 until 4u64) {
+      rr(image, s, if (i == 0u64) { 0x03u64 } else { 0x13u64 }, LOOP_LEFT[i & 3u64], LOOP_RIGHT[i & 3u64])
+    }
+    for (i in 0u64 until 4u64) {
+      rr(image, s, if (i == 0u64) { 0x03u64 } else { 0x13u64 }, LOOP_RIGHT[i & 3u64], LOOP_LEFT[i & 3u64])
+    }
+  }
+  aluImm(image, s, 5u64, GAS, cost)
+  aluImm(image, s, 5u64, R11, 2u64)
+  aluImm(image, s, 7u64, R11, 2u64)
+  val final = branch(image, s, CC_B)
+  aluImm(image, s, 7u64, GAS, cost)
+  val back = branch(image, s, 3u64) // JAE
+  patch(image, s, back, start)
+  patch(image, s, final, s[POS])
+  if (product) {
+    patch(image, s, zeroDone, s[POS])
+    for (i in 0u64 until 4u64) { store(image, s, TOP, a +% 8u64 *% i, LOOP_PRODUCT[i & 3u64]) }
+    store(image, s, TOP, b, RSI)
+  } else {
+    for (i in 0u64 until 4u64) {
+      store(image, s, TOP, a +% 8u64 *% i, LOOP_LEFT[i & 3u64])
+      store(image, s, TOP, b +% 8u64 *% i, LOOP_RIGHT[i & 3u64])
+    }
+  }
+  store(image, s, TOP, count, R11)
+  if (product) {
+    patch(image, s, wideFactor, s[POS])
+    patch(image, s, wrapFactor, s[POS])
+    patch(image, s, highFactor, s[POS])
+  }
+  val slow = s[POS]
+  patch(image, s, badStack, slow)
+  patch(image, s, badGas, slow)
+  patch(image, s, wide, slow)
+  patch(image, s, last, slow)
+}
+
+private fun smallLog(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                     op: U64, pc: U64, tos: U64, info: U64, credit: U64) {
+  val topics = op -% 0xa0u64
+  val off = tos -% 32u64
+  val size = tos -% 64u64
+  var misses: Array<U64, 10> = [0u64; 10]
+  load(image, s, RAX, FRAME, F_IS_STATIC)
+  rr(image, s, 0x85u64, RAX, RAX)
+  misses[0u64] = branch(image, s, CC_NE)
+  anyLimb(image, s, size, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  misses[1u64] = branch(image, s, CC_NE)
+  load(image, s, RDX, TOP, size)
+  rr(image, s, 0x85u64, RDX, RDX)
+  val empty = branch(image, s, CC_E)
+  aluImm(image, s, 7u64, RDX, 32u64)
+  misses[2u64] = branch(image, s, CC_NE)
+  anyLimb(image, s, off, 1u64)
+  rr(image, s, 0x85u64, RAX, RAX)
+  misses[3u64] = branch(image, s, CC_NE)
+  load(image, s, RCX, TOP, off)
+  move(image, s, RAX, MSIZE)
+  rr(image, s, 0x2bu64, RAX, RCX)
+  misses[4u64] = branch(image, s, CC_B)
+  aluImm(image, s, 7u64, RAX, 32u64)
+  misses[5u64] = branch(image, s, CC_B)
+  rr(image, s, 0x03u64, RCX, MEM)
+  patch(image, s, empty, s[POS])
+  move(image, s, R10, RDX)
+  shiftImm(image, s, 4u64, R10, 3u64)
+  rr(image, s, 0x3bu64, GAS, R10)
+  misses[6u64] = branch(image, s, CC_B)
+  load(image, s, R11, FRAME, F_CONTEXT)
+  load(image, s, R8, R11, 56u64)
+  rmOp(image, s, 0x3bu64, R8, FRAME, F_LOG_CAP)
+  misses[7u64] = branch(image, s, 3u64) // JAE
+  load(image, s, R9, R11, 64u64)
+  move(image, s, RAX, R9)
+  rr(image, s, 0x03u64, RAX, RDX)
+  misses[9u64] = branch(image, s, CC_B)
+  rmOp(image, s, 0x3bu64, RAX, FRAME, F_LDATA_LEN)
+  misses[8u64] = branch(image, s, CC_A)
+  store(image, s, R11, 64u64, RAX)
+  addr(image, s, RAX, R8, 1u64)
+  store(image, s, R11, 56u64, RAX)
+  rr(image, s, 0x69u64, RDI, R8)
+  put32(image, s, 192u64)
+  rmOp(image, s, 0x03u64, RDI, FRAME, F_LOGS)
+  load(image, s, RAX, R11, 88u64)
+  store(image, s, RDI, 0u64, RAX)
+  imm(image, s, RAX, topics)
+  store(image, s, RDI, 8u64, RAX)
+  store(image, s, RDI, 16u64, R9)
+  store(image, s, RDI, 24u64, RDX)
+  rr(image, s, 0x2bu64, GAS, R10)
+  rr(image, s, 0x85u64, RDX, RDX)
+  val noData = branch(image, s, CC_E)
+  rmOp(image, s, 0x03u64, R9, FRAME, F_LDATA)
+  moveXmm(image, s, true, 0u64, RCX, 0u64)
+  moveXmm(image, s, true, 1u64, RCX, 16u64)
+  moveXmm(image, s, false, 0u64, R9, 0u64)
+  moveXmm(image, s, false, 1u64, R9, 16u64)
+  patch(image, s, noData, s[POS])
+  if (topics != 4u64) { put32(image, s, 0xc0ef0f66u64) }
+  for (i in 0u64 until 4u64) {
+    val dest = (i +% 1u64) *% 32u64
+    if (i < topics) {
+      val src = tos -% (i +% 3u64) *% 32u64
+      moveXmm(image, s, true, 1u64, TOP, src)
+      moveXmm(image, s, true, 2u64, TOP, src +% 16u64)
+      moveXmm(image, s, false, 1u64, RDI, dest)
+      moveXmm(image, s, false, 2u64, RDI, dest +% 16u64)
+    } else {
+      moveXmm(image, s, false, 0u64, RDI, dest)
+      moveXmm(image, s, false, 0u64, RDI, dest +% 16u64)
+    }
+  }
+  val done = branch(image, s, 16u64)
+  val slow = s[POS]
+  for (i in 0u64 until 10u64) { patch(image, s, misses[i % 10u64], slow) }
+  helper(image, s, op, pc, tos, info, credit)
+  patch(image, s, done, s[POS])
+}
+
+// Join known direct edges. An indirect or external entry can reach an
+// unobserved state, so the native block checks every width it will consume.
+private fun propagateX86Widths(s: &Array<U64, 10>, code: &Slice<U8>, table: &Slice<U64>,
+                               entries: &Slice<U32>, bitmap: &Slice<U64>, graph: &mut Slice<U64>) {
+  val len = s[CODE_LEN]
+  jitCfgWrite(graph, len, JIT_CFG_REACHED | JIT_CFG_UNKNOWN)
+  for (round in 0u64 until 8u64) {
+    var changed = false
+    var pc = 0u64
+    for (scan in 0u64 until len) {
+      if (pc >= len) { break }
+      val input = jitCfgRead(graph, len +% pc)
+      if (readOffset(entries, pc) == 0u64 || (input & JIT_CFG_REACHED) == 0u64) {
+        pc = pc +% 1u64
+      } else {
+        val block = analyze(code, table, pc, len)
+        val (fall, target, taken) = jitCfgTransferWidths(code, table, pc, block.end, len, input, true)
+        if (fall != 0u64 && block.end < len && readOffset(entries, block.end) != 0u64) {
+          jitCfgJoinWidths(graph, len +% block.end, fall, true)
+        }
+        if (isTarget(s, bitmap, target)) {
+          val joined = jitCfgJoinWidths(graph, len +% target, taken, true)
+          changed = changed || (joined && target <= pc)
+          val leaf = leafRegion(s, code, table, bitmap, pc, block, target)
+          if (leaf.count != 0u64) {
+            var output = taken
+            for (i in 0u64 until leaf.count) {
+              val segment = leaf.segments[i & 3u64]
+              val (next, _, jump) = jitCfgTransferWidths(code, table, segment.begin, segment.end, len, output, true)
+              output = next | jump
+            }
+            val joinedReturn = jitCfgJoinWidths(graph, len +% leaf.continuation, output, true)
+            changed = changed || (joinedReturn && leaf.continuation <= pc)
+          }
+        }
+        pc = block.end
+      }
+    }
+    if (!changed) { break }
+  }
+}
+
+private fun guardX86Widths(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                           input: U64, need: U64, misses: &mut Array<U64, 6>): U64 {
+  var facts = JIT_CFG_REACHED | JIT_CFG_UNKNOWN
+  for (depth in 0u64 until 6u64) {
+    if (depth >= need) { break }
+    val width = jitCfgEntryX86Width(input, depth)
+    val signed = jitCfgEntrySigned(input, depth)
+    if (width < 256u64 || signed != 0u64) {
+      val at = 0u64 -% (depth +% 1u64) *% 32u64
+      if (signed != 0u64) {
+        load(image, s, RDX, TOP, at)
+        move(image, s, RCX, RDX)
+        if (signed < 64u64) {
+          rr(image, s, 0x63u64, RCX, RCX) // movsxd rcx, ecx
+          rr(image, s, 0x33u64, RDX, RCX)
+        } else { imm(image, s, RDX, 0u64) }
+        shiftImm(image, s, 7u64, RCX, 63u64)
+        for (i in 1u64 until 4u64) {
+          load(image, s, RAX, TOP, at +% i *% 8u64)
+          rr(image, s, 0x33u64, RAX, RCX)
+          rr(image, s, 0x0bu64, RDX, RAX)
+        }
+        move(image, s, RAX, RDX)
+      } else {
+        val lane = (width -% 1u64) >> 6u64
+        val shiftBits = width & 63u64
+        if (shiftBits != 0u64) {
+          load(image, s, RAX, TOP, at +% lane *% 8u64)
+          shiftImm(image, s, 5u64, RAX, shiftBits)
+          for (i in (lane +% 1u64) until 4u64) { rmOp(image, s, 0x0bu64, RAX, TOP, at +% i *% 8u64) }
+        } else { anyLimb(image, s, at, lane +% 1u64) }
+      }
+      rr(image, s, 0x85u64, RAX, RAX)
+      misses[depth % 6u64] = branch(image, s, CC_NE)
+      val mask = 15u64 << ((depth *% 4u64) & 63u64)
+      facts = (facts & ~mask) | (input & mask)
+    }
+  }
+  facts
+}
+
+// Track jump destinations through stack-only operations. An ordinary result is
+// unknown, even if earlier bytes elsewhere in the same image happen to match it.
+private fun leafValues(code: &Slice<U8>, table: &Slice<U64>, values: &mut Array<U64, 256>,
+                       start: U64, end: U64, input: U64, fuel: U64, unknown: U64): (U64, Bool) {
+  var depth = input
+  var pc = start
+  for (i in 0u64 until fuel) {
+    if (pc >= end) { return (depth, false) }
+    val op = readByte(code, pc)
+    if (op == 0x56u64) { return (if (pc +% 1u64 == end) { depth } else { 0u64 }, true) }
+    if (op == 0x57u64 || jitIsHalt(op)) { return (0u64, false) }
+    val info = opInfo(table, op)
+    val pops = (info >> 16u64) & 255u64
+    val pushes = (info >> 44u64) & 31u64
+    if (depth < pops || depth -% pops +% pushes >= 256u64) { return (0u64, false) }
+    if (op >= 0x5fu64 && op <= 0x7fu64) {
+      val size = immediateSize(op)
+      values[depth & 255u64] = if (size <= 8u64) { pushU64(code, pc, size) } else { unknown }
+    } else if (op >= 0x80u64 && op <= 0x8fu64) {
+      values[depth & 255u64] = values[(depth -% 1u64 -% (op -% 0x80u64)) & 255u64]
+    } else if (op >= 0x90u64 && op <= 0x9fu64) {
+      val top = (depth -% 1u64) & 255u64
+      val other = (depth -% 2u64 -% (op -% 0x90u64)) & 255u64
+      val value = values[top]
+      values[top] = values[other]
+      values[other] = value
+    } else {
+      for (j in 0u64 until pushes) {
+        values[(depth -% pops +% j) & 255u64] = unknown
+      }
+    }
+    depth = depth -% pops +% pushes
+    pc = pc +% 1u64 +% immediateSize(op)
+  }
+  (if (pc == end) { depth } else { 0u64 }, false)
+}
+
+private fun leafRegion(s: &Array<U64, 10>, code: &Slice<U8>, table: &Slice<U64>,
+                       bitmap: &Slice<U64>, start: U64, call: &X86Block, dest: U64): X86Leaf {
+  val len = s[CODE_LEN]
+  if (start == dest || readByte(code, call.end -% 1u64) != 0x56u64) { return NO_LEAF }
+  val unknown = 0xffffffffffffffffu64
+  var values: Array<U64, 256> = [unknown; 256]
+  val (height, jumped) = leafValues(code, table, values, start, call.end, 96u64, BLOCK_OPS, unknown)
+  if (!jumped || height == 0u64 || values[(height -% 1u64) & 255u64] != dest) { return NO_LEAF }
+  var segments: Array<X86Segment, 4> = [NO_SEGMENT; 4]
+  var depth = height -% 1u64
+  var pc = dest
+  var remaining = 64u64
+  var delta = call.delta
+  var need = call.need.truncI64()
+  var growth = call.growth.truncI64()
+  // A second symbolic stack starts unknown at the callee. If a jump
+  // resolves only in the caller-seeded stack, it is the return edge.
+  var local: Array<U64, 256> = [unknown; 256]
+  for (i in 0u64 until 4u64) {
+    val part = analyze(code, table, pc, len)
+    if (part.end <= pc || part.end > len || part.end -% pc > remaining) { return NO_LEAF }
+    remaining = remaining -% (part.end -% pc)
+    val (next, jump) = leafValues(code, table, values, pc, part.end, depth, 64u64, unknown)
+    val (localNext, _) = leafValues(code, table, local, pc, part.end, depth, 64u64, unknown)
+    if (next == 0u64 || next != localNext) { return NO_LEAF }
+    val required = part.need.truncI64() -% delta
+    val peak = part.growth.truncI64() +% delta
+    if (required > need) { need = required }
+    if (peak > growth) { growth = peak }
+    delta = delta +% part.delta
+    segments[i & 3u64] = X86Segment(pc, part.end, part.gas)
+    if (jump) {
+      depth = next -% 1u64
+      val target = values[depth & 255u64]
+      if (target == start || target == dest || !isTarget(s, bitmap, target)) { return NO_LEAF }
+      for (j in 0u64 until (i +% 1u64)) {
+        if (segments[j & 3u64].begin == target) { return NO_LEAF }
+      }
+      if (local[depth & 255u64] == unknown) {
+        return X86Leaf(i +% 1u64, target, need.truncU64(), growth.truncU64(), segments)
+      }
+      pc = target
+    } else {
+      depth = next
+      pc = part.end
+    }
+  }
+  NO_LEAF
+}
+
+// The symbolic stack holds value IDs. A DUP shares a value, and a SWAP
+// exchanges IDs. Slots below the tracked prefix remain in the EVM frame.
+private const V_MEMORY: U64 = 0u64
+private const V_LITERAL: U64 = 1u64
+private const V_REGISTER: U64 = 2u64
+private const V_SPILL: U64 = 3u64
+private const V_EVM_WORD: U64 = 4u64
+private const V_SIGNED: U64 = 256u64
+private const V_COUNT: U64 = 2304u64
+private const V_USED: U64 = 2305u64
+private const V_HEIGHT: U64 = 2306u64
+private const V_BASE: U64 = 2307u64
+private const V_CHECKED: U64 = 2308u64
+private const V_STORES: U64 = 2312u64
+private const V_STORE_COUNT: U64 = 8u64
+private const V_NONE: U64 = 256u64
+private const V_SPILL_BYTES: U64 = 16704u64
+// RAX, RCX and RDX are scratch. XMM values use register numbers 16–31.
+private const V_REGISTERS: U64 = 0xffff0f40u64
+private const V_EDGE_SCRATCH: Array<U64, 4> = [RAX, RCX, RDX, RDI]
+
+private inline fun vField(id: U64, field: U64): U64 = 256u64 +% ((id & 255u64) << 3u64) +% (field & 7u64)
+
+private inline fun vAt(v: &Array<U64, 4096>, depth: U64): U64 =
+  v[(v[V_HEIGHT] -% 1u64 -% depth) & 255u64]
+
+private inline fun vOffset(v: &Array<U64, 4096>, slot: U64): U64 = (slot -% v[V_BASE]) *% 32u64
+
+private inline fun vLimbs(bits: U64): U64 = (bits +% 63u64) >> 6u64
+
+private fun vNew(v: &mut Array<U64, 4096>, bits: U64, kind: U64, location: U64): U64 {
+  val id = v[V_COUNT] & 255u64
+  v[V_COUNT] = v[V_COUNT] +% 1u64
+  v[vField(id, 0u64) & 4095u64] = bits
+  v[vField(id, 1u64) & 4095u64] = kind
+  v[vField(id, 2u64) & 4095u64] = location
+  v[vField(id, 3u64) & 4095u64] = 0u64
+  id
+}
+
+private fun vPush(v: &mut Array<U64, 4096>, id: U64) {
+  v[v[V_HEIGHT] & 255u64] = id
+  v[V_HEIGHT] = v[V_HEIGHT] +% 1u64
+  val field = vField(id, 3u64)
+  v[field & 4095u64] = v[field & 4095u64] +% 1u64
+}
+
+private fun vStorageLimbs(v: &Array<U64, 4096>, id: U64): U64 =
+  vLimbs(v[vField(id, 0u64) & 4095u64])
+
+private fun vUnref(v: &mut Array<U64, 4096>, id: U64) {
+  val field = vField(id, 3u64)
+  v[field & 4095u64] = v[field & 4095u64] -% 1u64
+  val kind = v[vField(id, 1u64) & 4095u64]
+  if ((kind & 255u64) == V_REGISTER && v[field & 4095u64] == 0u64) {
+    val regs = v[vField(id, 2u64) & 4095u64]
+    var used = v[V_USED]
+    for (i in 0u64 until vStorageLimbs(v, id)) {
+      used = used & ~(1u64 << ((regs >> ((i *% 5u64) & 63u64)) & 31u64))
+    }
+    v[V_USED] = used
+  }
+}
+
+private fun vDrop(v: &mut Array<U64, 4096>, n: U64) {
+  for (i in 0u64 until n) {
+    val id = vAt(v, 0u64)
+    v[V_HEIGHT] = v[V_HEIGHT] -% 1u64
+    vUnref(v, id)
+  }
+}
+
+private fun vReset(v: &mut Array<U64, 4096>, base: U64, height: U64, facts: U64) {
+  v[V_COUNT] = 0u64
+  v[V_HEIGHT] = 0u64
+  v[V_USED] = 0u64
+  for (i in 0u64 until V_STORE_COUNT) { v[(V_STORES +% i *% 2u64) & 4095u64] = V_NONE }
+  v[V_BASE] = base
+  for (i in 0u64 until height) {
+    val depth = height -% 1u64 -% i
+    val signed = jitCfgEntrySigned(facts, depth)
+    val bits = if (signed != 0u64) { signed } else { jitCfgEntryX86Width(facts, depth) }
+    val id = vNew(v, bits, V_MEMORY | (if (signed != 0u64) { V_SIGNED } else { 0u64 }), vOffset(v, i))
+    vPush(v, id)
+  }
+}
+
+private fun xmmQ(image: &mut Slice<U8>, s: &mut Array<U64, 10>, read: Bool, xmm: U64, reg: U64) {
+  if ((s[FEATURES] & 1u64) != 0u64) {
+    put(image, s, 0xc4u64)
+    put(image, s, 0xe1u64 ^ (((xmm & 8u64) << 4u64) | ((reg & 8u64) << 2u64)))
+    put(image, s, 0xf9u64)
+  } else {
+    put(image, s, 0x66u64)
+    put(image, s, x86Rex(8u64, xmm, 0u64, reg))
+    put(image, s, 0x0fu64)
+  }
+  put(image, s, if (read) { 0x7eu64 } else { 0x6eu64 })
+  put(image, s, x86ModRM(3u64, xmm, reg))
+}
+
+private fun vSpill(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>, id: U64) {
+  val regs = v[vField(id, 2u64) & 4095u64]
+  val kind = v[vField(id, 1u64) & 4095u64]
+  val off = id *% 32u64
+  var used = v[V_USED]
+  for (i in 0u64 until vStorageLimbs(v, id)) {
+    val reg = (regs >> ((i *% 5u64) & 63u64)) & 31u64
+    if (reg >= 16u64) {
+      xmmQ(image, s, true, reg -% 16u64, RCX)
+      store(image, s, RBP, off +% i *% 8u64, RCX)
+    } else { store(image, s, RBP, off +% i *% 8u64, reg) }
+    used = used & ~(1u64 << reg)
+  }
+  v[V_USED] = used
+  v[vField(id, 1u64) & 4095u64] = V_SPILL | (kind & V_SIGNED)
+  v[vField(id, 2u64) & 4095u64] = off
+}
+
+private fun vAllocate(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                      out: U64, bits: U64): U64 {
+  var regs = 0u64
+  var used = v[V_USED]
+  for (i in 0u64 until vLimbs(bits)) {
+    if ((used & V_REGISTERS) == V_REGISTERS) {
+      for (id in 0u64 until out) {
+        if ((v[vField(id, 1u64) & 4095u64] & 255u64) == V_REGISTER && v[vField(id, 3u64) & 4095u64] != 0u64) {
+          v[V_USED] = used
+          vSpill(image, s, v, id)
+          used = v[V_USED]
+          break
+        }
+      }
+    }
+    val reg = ctz(V_REGISTERS & ~used) & 31u64
+    used = used | (1u64 << reg)
+    regs = regs | (reg << ((i *% 5u64) & 63u64))
+  }
+  v[V_USED] = used
+  v[vField(out, 2u64) & 4095u64] = regs
+  regs
+}
+
+private fun vGet(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                 id: U64, limb: U64, dest: U64, saved: Bool) {
+  val meta = v[vField(id, 1u64) & 4095u64]
+  val kind = meta & 255u64
+  val loc = v[vField(id, 2u64) & 4095u64]
+  val n = vLimbs(v[vField(id, 0u64) & 4095u64])
+  val extend = limb >= n && (meta & V_SIGNED) != 0u64
+  val lane = if (extend) { 0u64 } else { limb }
+  if (limb >= n && !extend) {
+    imm(image, s, dest, 0u64)
+  } else if (kind == V_LITERAL) {
+    imm(image, s, dest, v[vField(id, 4u64 +% limb) & 4095u64])
+  } else if (kind == V_REGISTER) {
+    val src = (loc >> ((lane *% 5u64) & 63u64)) & 31u64
+    if (src >= 16u64) { xmmQ(image, s, true, src -% 16u64, dest) }
+    else { move(image, s, dest, src) }
+  } else if (kind == V_EVM_WORD) {
+    load(image, s, dest, MEM, loc +% 24u64 -% lane *% 8u64)
+    emitBswap(image, s, dest)
+  } else {
+    val off = if (saved) { 8192u64 +% id *% 32u64 } else { loc }
+    load(image, s, dest, if (kind == V_SPILL || saved) { RBP } else { TOP }, off +% lane *% 8u64)
+  }
+  if (extend && kind != V_LITERAL) { shiftImm(image, s, 7u64, dest, 63u64) }
+}
+
+private fun vGetCarry(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                      id: U64, limb: U64, dest: U64) {
+  val meta = v[vField(id, 1u64) & 4095u64]
+  val extend = limb != 0u64 && (meta & V_SIGNED) != 0u64 && (meta & 255u64) != V_LITERAL
+  if (extend) { put(image, s, 0x9cu64) } // pushfq
+  vGet(image, s, v, id, limb, dest, false)
+  if (extend) { put(image, s, 0x9du64) } // popfq
+}
+
+private fun vSet(image: &mut Slice<U8>, s: &mut Array<U64, 10>, regs: U64, limb: U64, src: U64) {
+  val reg = (regs >> ((limb *% 5u64) & 63u64)) & 31u64
+  if (reg >= 16u64) { xmmQ(image, s, false, reg -% 16u64, src) }
+  else { move(image, s, reg, src) }
+}
+
+private fun vFlush(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>, height: U64) {
+  var saved: Array<Bool, 256> = [false; 256]
+  vPublish(image, s, v, height, saved)
+}
+
+private fun vPublish(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                      height: U64, saved: &mut Array<Bool, 256>) {
+  for (i in 0u64 until height) {
+    val id = v[i & 255u64]
+    val off = vOffset(v, i)
+    val kind = v[vField(id, 1u64) & 4095u64] & 255u64
+    if (kind != V_MEMORY || v[vField(id, 2u64) & 4095u64] != off) {
+      // Save an overwritten entry value before publishing a stack permutation.
+      if (i < v[V_COUNT] && (v[vField(i, 1u64) & 4095u64] & 255u64) == V_MEMORY &&
+          v[vField(i, 2u64) & 4095u64] == off && v[vField(i, 3u64) & 4095u64] != 0u64) {
+        for (limb in 0u64 until vLimbs(v[vField(i, 0u64) & 4095u64])) {
+          load(image, s, RAX, TOP, off +% limb *% 8u64)
+          store(image, s, RBP, 8192u64 +% i *% 32u64 +% limb *% 8u64, RAX)
+        }
+        saved[i & 255u64] = true
+      }
+      for (limb in 0u64 until 4u64) {
+        vGet(image, s, v, id, limb, RAX, saved[id & 255u64])
+        store(image, s, TOP, off +% limb *% 8u64, RAX)
+      }
+    }
+  }
+}
+
+private fun vLiteral(v: &mut Array<U64, 4096>, code: &Slice<U8>, pc: U64, bytes: U64): U64 {
+  val id = vNew(v, 0u64, V_LITERAL, 0u64)
+  for (i in 0u64 until 4u64) { v[vField(id, 4u64 +% i) & 4095u64] = 0u64 }
+  var bits = 0u64
+  for (i in 0u64 until bytes) {
+    val pos = bytes -% 1u64 -% i
+    val byte = readByte(code, pc +% 1u64 +% i)
+    if (bits == 0u64 && byte != 0u64) { bits = pos *% 8u64 +% (64u64 -% clz(byte)) }
+    val field = vField(id, 4u64 +% (pos >> 3u64))
+    v[field & 4095u64] = v[field & 4095u64] | (byte << ((pos & 7u64) *% 8u64))
+  }
+  if (bits == 256u64 && jitCfgNegativeLiteral(code, pc, bytes)) {
+    v[vField(id, 1u64) & 4095u64] = V_LITERAL | V_SIGNED
+    bits = 65u64 -% clz(~v[vField(id, 4u64) & 4095u64])
+  }
+  v[vField(id, 0u64) & 4095u64] = bits
+  id
+}
+
+private fun vConstant(v: &mut Array<U64, 4096>, value: U64): U64 {
+  val id = vNew(v, 64u64 -% clz(value), V_LITERAL, 0u64)
+  v[vField(id, 4u64) & 4095u64] = value
+  id
+}
+
+private fun vExact(v: &Array<U64, 4096>, id: U64): Bool =
+  (v[vField(id, 1u64) & 4095u64] == V_LITERAL && v[vField(id, 0u64) & 4095u64] <= 64u64)
+
+private fun vWordBits(v: &Array<U64, 4096>, id: U64): U64 =
+  if ((v[vField(id, 1u64) & 4095u64] & V_SIGNED) != 0u64) { 256u64 } else { v[vField(id, 0u64) & 4095u64] }
+
+private fun vMin(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+private fun vMax(a: U64, b: U64): U64 = if (a > b) { a } else { b }
+
+private fun vAluOp(op: U64, carry: Bool): U64 = when (op) {
+  1u64 -> if (carry) { 0x13u64 } else { 0x03u64 }
+  3u64 -> if (carry) { 0x1bu64 } else { 0x2bu64 }
+  0x16u64 -> 0x23u64
+  0x17u64 -> 0x0bu64
+  else -> 0x33u64
+}
+
+private fun vConstWord(v: &Array<U64, 4096>, id: U64): U256 =
+  U256(v[vField(id, 4u64) & 4095u64],
+       if (vWordBits(v, id) > 64u64) { v[vField(id, 5u64) & 4095u64] } else { 0u64 },
+       if (vWordBits(v, id) > 128u64) { v[vField(id, 6u64) & 4095u64] } else { 0u64 },
+       if (vWordBits(v, id) > 192u64) { v[vField(id, 7u64) & 4095u64] } else { 0u64 })
+
+private fun vFold(v: &mut Array<U64, 4096>, op: U64, a: U64, b: U64, unary: Bool): Bool {
+  if ((v[vField(a, 1u64) & 4095u64] & 255u64) != V_LITERAL ||
+      (v[vField(b, 1u64) & 4095u64] & 255u64) != V_LITERAL) {
+    return false
+  }
+  val x = vConstWord(v, a)
+  val y = vConstWord(v, b)
+  val result = when (op) {
+    1u64 -> add256(x, y)
+    2u64 -> mul256(x, y)
+    3u64 -> sub256(x, y)
+    0x10u64 -> u256(if (lt256(x, y)) { 1u64 } else { 0u64 })
+    0x11u64 -> u256(if (lt256(y, x)) { 1u64 } else { 0u64 })
+    0x12u64 -> u256(if (slt256(x, y)) { 1u64 } else { 0u64 })
+    0x13u64 -> u256(if (slt256(y, x)) { 1u64 } else { 0u64 })
+    0x14u64 -> u256(if (eq256(x, y)) { 1u64 } else { 0u64 })
+    0x15u64 -> u256(if (isZero(x)) { 1u64 } else { 0u64 })
+    0x16u64 -> and256(x, y)
+    0x17u64 -> or256(x, y)
+    0x18u64 -> xor256(x, y)
+    else -> not256(x)
+  }
+  val negative = (result.w3 & result.w2 & result.w1) == 0xffffffffffffffffu64 && result.w0 >> 63u64 != 0u64
+  val bits = if (negative) { 65u64 -% clz(~result.w0) }
+             else if (result.w3 != 0u64) { 256u64 -% clz(result.w3) }
+             else if (result.w2 != 0u64) { 192u64 -% clz(result.w2) }
+             else if (result.w1 != 0u64) { 128u64 -% clz(result.w1) }
+             else { 64u64 -% clz(result.w0) }
+  vDrop(v, if (unary) { 1u64 } else { 2u64 })
+  val id = vNew(v, bits, V_LITERAL | (if (negative) { V_SIGNED } else { 0u64 }), 0u64)
+  v[vField(id, 4u64) & 4095u64] = result.w0
+  v[vField(id, 5u64) & 4095u64] = result.w1
+  v[vField(id, 6u64) & 4095u64] = result.w2
+  v[vField(id, 7u64) & 4095u64] = result.w3
+  vPush(v, id)
+  true
+}
+
+private fun vSignedBits(v: &Array<U64, 4096>, id: U64): U64 {
+  val bits = v[vField(id, 0u64) & 4095u64]
+  if ((v[vField(id, 1u64) & 4095u64] & V_SIGNED) != 0u64) { return bits }
+  if (bits <= 63u64) { return bits +% 1u64 }
+  256u64
+}
+
+// Read a GPR or frame operand directly when the instruction has an r/m form.
+private fun vBinary(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                     id: U64, limb: U64, dest: U64, instr: U64) {
+  val meta = v[vField(id, 1u64) & 4095u64]
+  val kind = meta & 255u64
+  val loc = v[vField(id, 2u64) & 4095u64]
+  val fits = limb < vLimbs(v[vField(id, 0u64) & 4095u64])
+  val src = (loc >> ((limb *% 5u64) & 63u64)) & 31u64
+  if (kind == V_REGISTER && fits && src < 16u64) {
+    rr(image, s, instr, dest, src)
+  } else if (fits && (kind == V_MEMORY || kind == V_SPILL)) {
+    rmOp(image, s, instr, dest, if (kind == V_MEMORY) { TOP } else { RBP }, loc +% limb *% 8u64)
+  } else {
+    if (instr == 0x13u64 || instr == 0x1bu64) { vGetCarry(image, s, v, id, limb, RCX) }
+    else { vGet(image, s, v, id, limb, RCX, false) }
+    rr(image, s, instr, dest, RCX)
+  }
+}
+
+private fun vBail(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                   pc: U64, restore: U64) {
+  vFlush(image, s, v, v[V_HEIGHT])
+  addr(image, s, TOP, TOP, vOffset(v, v[V_HEIGHT]))
+  aluImm(image, s, 0u64, GAS, restore)
+  exitAt(image, s, pc)
+}
+
+private fun vScalarDiv(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                       op: U64, pc: U64, restore: U64): Bool {
+  val a = vAt(v, 0u64)
+  val b = vAt(v, 1u64)
+  val signed = (op & 1u64) != 0u64
+  val aw = if (signed) { vSignedBits(v, a) } else { vWordBits(v, a) }
+  val bw = if (signed) { vSignedBits(v, b) } else { vWordBits(v, b) }
+  if (aw > 64u64 || bw > 64u64) { return false }
+  val bits = if (op == 5u64) { vMin(64u64, aw +% 1u64) } else { vMax(1u64, aw) }
+  val out = vNew(v, bits, V_REGISTER | (if (signed) { V_SIGNED } else { 0u64 }), 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  vGet(image, s, v, a, 0u64, RAX, false)
+  vGet(image, s, v, b, 0u64, RCX, false)
+  rr(image, s, 0x85u64, RCX, RCX)
+  val zero = branch(image, s, CC_E)
+  var minusOne = 0u64
+  if (signed && aw == 64u64) {
+    aluImm(image, s, 7u64, RCX, 0xffffffffffffffffu64)
+    minusOne = branch(image, s, CC_E)
+  }
+  if (signed) {
+    put(image, s, 0x48u64)
+    put(image, s, 0x99u64)
+    rr(image, s, 0xf7u64, 7u64, RCX)
+  } else {
+    rr(image, s, 0x33u64, RDX, RDX)
+    rr(image, s, 0xf7u64, 6u64, RCX)
+  }
+  if (op >= 6u64) { move(image, s, RAX, RDX) }
+  val done = branch(image, s, 16u64)
+  var negated = 0u64
+  if (op == 5u64 && minusOne != 0u64) {
+    patch(image, s, minusOne, s[POS])
+    rr(image, s, 0xf7u64, 3u64, RAX)
+    negated = branch(image, s, CC_NO)
+    vBail(image, s, v, pc, restore)
+  }
+  patch(image, s, zero, s[POS])
+  if (op == 7u64 && minusOne != 0u64) { patch(image, s, minusOne, s[POS]) }
+  rr(image, s, 0x33u64, RAX, RAX)
+  patch(image, s, done, s[POS])
+  if (negated != 0u64) { patch(image, s, negated, s[POS]) }
+  vSet(image, s, regs, 0u64, RAX)
+  vDrop(v, 2u64)
+  vPush(v, out)
+  true
+}
+
+// A rare wide division keeps the native register state around the C helper.
+// The helper's operand and result slots are separate from virtual spills.
+private fun vSlowDiv(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                     a: U64, b: U64, op: U64, regs: U64, count: U64) {
+  val args = 16384u64
+  val saved = 16448u64
+  for (limb in 0u64 until 4u64) {
+    vGet(image, s, v, a, limb, RAX, false)
+    store(image, s, RBP, args +% 32u64 +% limb *% 8u64, RAX)
+    vGet(image, s, v, b, limb, RAX, false)
+    store(image, s, RBP, args +% limb *% 8u64, RAX)
+  }
+  for (reg in 0u64 until 32u64) {
+    if ((v[V_USED] & (1u64 << (reg & 31u64))) != 0u64) {
+      if (reg >= 16u64) {
+        xmmQ(image, s, true, reg -% 16u64, RAX)
+        store(image, s, RBP, saved +% reg *% 8u64, RAX)
+      } else { store(image, s, RBP, saved +% reg *% 8u64, reg) }
+    }
+  }
+  move(image, s, RDI, FRAME)
+  addr(image, s, RSI, RBP, args +% 64u64)
+  imm(image, s, RDX, op | 0x10200u64)
+  move(image, s, RCX, GAS)
+  move(image, s, R8, MSIZE)
+  rmOp(image, s, 0xffu64, 2u64, FRAME, F_HELPER)
+  for (reg in 0u64 until 32u64) {
+    if ((v[V_USED] & (1u64 << (reg & 31u64))) != 0u64) {
+      if (reg >= 16u64) {
+        load(image, s, RAX, RBP, saved +% reg *% 8u64)
+        xmmQ(image, s, false, reg -% 16u64, RAX)
+      } else { load(image, s, reg, RBP, saved +% reg *% 8u64) }
+    }
+  }
+  for (limb in 0u64 until count) {
+    load(image, s, RAX, RBP, args +% limb *% 8u64)
+    vSet(image, s, regs, limb, RAX)
+  }
+}
+
+private fun vGuardSign(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                       id: U64, first: U64, sign: U64, misses: &mut Array<U64, 6>, base: U64) {
+  val fits = if (first == 1u64) { vSignedBits(v, id) <= 64u64 }
+             else { vWordBits(v, id) <= 127u64 || vSignedBits(v, id) <= 64u64 }
+  if (!fits) {
+    move(image, s, RDI, sign)
+    shiftImm(image, s, 7u64, RDI, 63u64)
+    for (i in first until 4u64) {
+      vGet(image, s, v, id, i, RAX, false)
+      rr(image, s, 0x3bu64, RDI, RAX)
+      misses[(base +% i -% first) % 6u64] = branch(image, s, CC_NE)
+    }
+  }
+}
+
+private fun vDivRem(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>, op: U64) {
+  val signed = (op & 1u64) != 0u64
+  val a = vAt(v, 0u64)
+  val b = vAt(v, 1u64)
+  val aw = vWordBits(v, a)
+  val bw = vWordBits(v, b)
+  val bits = if (signed) { 256u64 } else if (op == 4u64) { vMax(1u64, aw) } else { vMax(1u64, vMin(aw, bw)) }
+  val count = vLimbs(bits)
+  val out = vNew(v, bits, V_REGISTER, 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  var misses: Array<U64, 6> = [0u64; 6]
+  vGet(image, s, v, b, 0u64, RCX, false)
+  if (signed) {
+    vGuardSign(image, s, v, b, 1u64, RCX, misses, 0u64)
+    vGet(image, s, v, a, 1u64, RDX, false)
+    vGuardSign(image, s, v, a, 2u64, RDX, misses, 3u64)
+  } else if (bw > 64u64) {
+    vTest(image, s, v, b, 1u64, RAX, RDI)
+    misses[0] = branch(image, s, CC_NE)
+  }
+  rr(image, s, 0x85u64, RCX, RCX)
+  val zero = branch(image, s, CC_E)
+  if (signed) {
+    move(image, s, RDI, RDX)
+    if (op == 5u64) { rr(image, s, 0x33u64, RDI, RCX) }
+    rr(image, s, 0x85u64, RCX, RCX)
+    val divisorPositive = branch(image, s, 9u64) // jns
+    rr(image, s, 0xf7u64, 3u64, RCX)
+    patch(image, s, divisorPositive, s[POS])
+    vGet(image, s, v, a, 0u64, RAX, false)
+    rr(image, s, 0x85u64, RDX, RDX)
+    val dividendPositive = branch(image, s, 9u64)
+    rr(image, s, 0xf7u64, 3u64, RAX)
+    aluImm(image, s, 2u64, RDX, 0u64)
+    rr(image, s, 0xf7u64, 3u64, RDX)
+    patch(image, s, dividendPositive, s[POS])
+    rr(image, s, 0x3bu64, RDX, RCX)
+    misses[5] = branch(image, s, 3u64) // quotient would overflow DIV
+    rr(image, s, 0xf7u64, 6u64, RCX)
+    if (op == 7u64) { move(image, s, RAX, RDX) }
+    imm(image, s, RDX, 0u64)
+    rr(image, s, 0x85u64, RAX, RAX)
+    val zeroMagnitude = branch(image, s, CC_E)
+    rr(image, s, 0x85u64, RDI, RDI)
+    val positive = branch(image, s, 9u64)
+    rr(image, s, 0xf7u64, 3u64, RAX)
+    imm(image, s, RDX, 0xffffffffffffffffu64)
+    patch(image, s, positive, s[POS])
+    patch(image, s, zeroMagnitude, s[POS])
+    vSet(image, s, regs, 0u64, RAX)
+    for (i in 1u64 until 4u64) { vSet(image, s, regs, i, RDX) }
+  } else {
+    imm(image, s, RDX, 0u64)
+    val limbs = vMax(1u64, vLimbs(aw))
+    for (i in 0u64 until limbs) {
+      val limb = limbs -% 1u64 -% i
+      vGet(image, s, v, a, limb, RAX, false)
+      // Avoid hardware division while the most significant prefix is zero.
+      rr(image, s, 0x85u64, RDX, RDX)
+      val haveRemainder = branch(image, s, CC_NE)
+      rr(image, s, 0x85u64, RAX, RAX)
+      val skip = branch(image, s, CC_E)
+      patch(image, s, haveRemainder, s[POS])
+      rr(image, s, 0xf7u64, 6u64, RCX)
+      patch(image, s, skip, s[POS])
+      if (op == 4u64) { vSet(image, s, regs, limb, RAX) }
+    }
+    if (op != 4u64) {
+      vSet(image, s, regs, 0u64, RDX)
+      imm(image, s, RAX, 0u64)
+      for (i in 1u64 until count) { vSet(image, s, regs, i, RAX) }
+    }
+  }
+  val fastDone = branch(image, s, 16u64)
+  patch(image, s, zero, s[POS])
+  imm(image, s, RAX, 0u64)
+  for (i in 0u64 until count) { vSet(image, s, regs, i, RAX) }
+  if (signed || bw > 64u64) {
+    val zeroDone = branch(image, s, 16u64)
+    for (i in 0u64 until 6u64) {
+      if (misses[i] != 0u64) { patch(image, s, misses[i], s[POS]) }
+    }
+    vSlowDiv(image, s, v, a, b, op, regs, count)
+    patch(image, s, zeroDone, s[POS])
+  }
+  patch(image, s, fastDone, s[POS])
+  vDrop(v, 2u64)
+  vPush(v, out)
+}
+
+private fun vScalarBit(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                       op: U64): Bool {
+  if (op == 0x0bu64) { return false }
+  val a = vAt(v, 0u64)
+  val b = vAt(v, 1u64)
+  val aw = vWordBits(v, a)
+  val bw = vWordBits(v, b)
+  val signed = op == 0x1du64 && bw == 256u64
+  val left = op == 0x1bu64
+  val byte = op == 0x1au64
+  if (aw > 64u64 || (signed && vSignedBits(v, b) > 64u64) ||
+      (!signed && bw > 64u64) || (left && aw > 6u64)) { return false }
+  val maxShift = if (left) { (1u64 << (aw & 63u64)) -% 1u64 } else { 0u64 }
+  if (left && bw +% maxShift > 64u64) { return false }
+  val bits = if (byte) { 8u64 } else { vMax(1u64, if (signed) { vSignedBits(v, b) } else { bw +% maxShift }) }
+  val out = vNew(v, bits, V_REGISTER | (if (signed) { V_SIGNED } else { 0u64 }), 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  vGet(image, s, v, a, 0u64, RCX, false)
+  vGet(image, s, v, b, 0u64, RAX, false)
+  var wide = 0u64
+  if (byte) {
+    imm(image, s, RDX, 31u64)
+    rr(image, s, 0x2bu64, RDX, RCX)
+    aluImm(image, s, 7u64, RDX, 7u64)
+    wide = branch(image, s, CC_A)
+    move(image, s, RCX, RDX)
+    shiftImm(image, s, 4u64, RCX, 3u64)
+  } else if (signed) {
+    imm(image, s, RDX, 63u64)
+    aluImm(image, s, 7u64, RCX, 63u64)
+    put32(image, s, 0xca470f48u64) // cmova rcx, rdx
+  } else if (!left && aw >= 7u64) {
+    aluImm(image, s, 7u64, RCX, 63u64)
+    wide = branch(image, s, CC_A)
+  }
+  rr(image, s, 0xd3u64, if (signed) { 7u64 } else if (left) { 4u64 } else { 5u64 }, RAX)
+  if (byte) { aluImm(image, s, 4u64, RAX, 255u64) }
+  if (wide != 0u64) {
+    val done = branch(image, s, 16u64)
+    patch(image, s, wide, s[POS])
+    rr(image, s, 0x33u64, RAX, RAX)
+    patch(image, s, done, s[POS])
+  }
+  vSet(image, s, regs, 0u64, RAX)
+  vDrop(v, 2u64)
+  vPush(v, out)
+  true
+}
+
+private fun setBool(image: &mut Slice<U8>, s: &mut Array<U64, 10>, cc: U64) {
+  put(image, s, 0x0fu64)
+  put(image, s, 0x90u64 | cc)
+  put(image, s, 0xc0u64)
+  put(image, s, 0x0fu64)
+  put(image, s, 0xb6u64)
+  put(image, s, 0xc0u64)
+}
+
+private fun vTest(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>, id: U64,
+                  first: U64, dest: U64, scratch: U64) {
+  vGet(image, s, v, id, first, dest, false)
+  val n = vStorageLimbs(v, id)
+  for (i in (first +% 1u64) until n) {
+    vGet(image, s, v, id, i, scratch, false)
+    rr(image, s, 0x0bu64, dest, scratch)
+  }
+  rr(image, s, 0x85u64, dest, dest)
+}
+
+private fun vGuardUnsigned(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                           id: U64, bits: U64, pc: U64, restore: U64) {
+  val width = vWordBits(v, id)
+  if (width <= bits) { return }
+  vGet(image, s, v, id, 0u64, RAX, false)
+  shiftImm(image, s, 5u64, RAX, bits)
+  for (i in 1u64 until vLimbs(width)) {
+    vBinary(image, s, v, id, i, RAX, 0x0bu64)
+  }
+  rr(image, s, 0x85u64, RAX, RAX)
+  val fits = branch(image, s, CC_E)
+  vBail(image, s, v, pc, restore)
+  patch(image, s, fits, s[POS])
+}
+
+private fun vGuardSigned64(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                           id: U64, pc: U64, restore: U64) {
+  vGet(image, s, v, id, 0u64, RDI, false)
+  shiftImm(image, s, 7u64, RDI, 63u64)
+  imm(image, s, RAX, 0u64)
+  for (i in 1u64 until 4u64) {
+    vGet(image, s, v, id, i, RCX, false)
+    rr(image, s, 0x33u64, RCX, RDI)
+    rr(image, s, 0x0bu64, RAX, RCX)
+  }
+  val fits = branch(image, s, CC_E)
+  vBail(image, s, v, pc, restore)
+  patch(image, s, fits, s[POS])
+}
+
+private fun vAddressAlu(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                         code: &Slice<U8>, op: U64, pc: U64, end: U64, restore: U64): Bool {
+  val a = vAt(v, 0u64)
+  val b = vAt(v, 1u64)
+  val next = readByte(code, pc +% 1u64)
+  val add = pc +% (if (next >= 0x80u64 && next <= 0x8fu64) { 2u64 } else { 1u64 })
+  val at = if (op == 1u64) { pc +% 1u64 } else { add +% 1u64 }
+  val memory = readByte(code, at)
+  if (at >= end || memory < 0x51u64 || memory > 0x53u64) { return false }
+  var shift = 0u64
+  if (op == 0x1bu64) {
+    if (!vExact(v, a) || readByte(code, add) != 1u64) { return false }
+    shift = v[vField(a, 4u64) & 4095u64]
+    if (shift == 0u64 || shift >= 32u64 || vWordBits(v, b) <= 32u64 -% shift) { return false }
+  } else if (vMax(vWordBits(v, a), vWordBits(v, b)) <= 32u64) { return false }
+
+  if (op == 1u64) { vGuardUnsigned(image, s, v, a, 32u64, pc, restore) }
+  vGuardUnsigned(image, s, v, b, 32u64 -% shift, pc, restore)
+  val bits = if (op == 1u64) { 33u64 } else { 32u64 }
+  val out = vNew(v, bits, V_REGISTER, 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  if (op == 1u64) {
+    vGet(image, s, v, a, 0u64, RAX, false)
+    vBinary(image, s, v, b, 0u64, RAX, 0x03u64)
+  } else {
+    vGet(image, s, v, b, 0u64, RAX, false)
+    shiftImm(image, s, 4u64, RAX, shift)
+  }
+  vSet(image, s, regs, 0u64, RAX)
+  vDrop(v, 2u64)
+  vPush(v, out)
+  true
+}
+
+private fun vCompareFlags(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                     op: U64, a: U64, b: U64): U64 {
+  if (op == 0x15u64) {
+    vTest(image, s, v, a, 0u64, RAX, RCX)
+    return CC_E
+  }
+  val signed = op == 0x12u64 || op == 0x13u64
+  val swap = (op & 1u64) != 0u64
+  val left = if (swap) { b } else { a }
+  val right = if (swap) { a } else { b }
+  val width = vMax(vWordBits(v, a), vWordBits(v, b))
+  val signed64 = vSignedBits(v, a) <= 64u64 && vSignedBits(v, b) <= 64u64
+  val count = if ((signed || op == 0x14u64) && signed64) { 1u64 } else { vMax(1u64, vLimbs(width)) }
+  if (count == 1u64) {
+    vGet(image, s, v, left, 0u64, RAX, false)
+    vBinary(image, s, v, right, 0u64, RAX, 0x3bu64)
+    if (op == 0x14u64) { CC_E } else if (signed && signed64) { CC_L } else { CC_B }
+  } else if (op == 0x14u64) {
+    imm(image, s, RDX, 0u64)
+    for (i in 0u64 until count) {
+      vGet(image, s, v, a, i, RAX, false)
+      vGet(image, s, v, b, i, RCX, false)
+      rr(image, s, 0x33u64, RAX, RCX)
+      rr(image, s, 0x0bu64, RDX, RAX)
+    }
+    CC_E
+  } else {
+    for (i in 0u64 until count) {
+      vGetCarry(image, s, v, left, i, RAX)
+      vGetCarry(image, s, v, right, i, RCX)
+      rr(image, s, if (i == 0u64) { 0x2bu64 } else { 0x1bu64 }, RAX, RCX)
+    }
+    if (signed && width == 256u64) { CC_L } else { CC_B }
+  }
+}
+
+private fun vRegLimb(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                      regs: U64, limb: U64, dst: U64) {
+  val src = (regs >> ((limb *% 5u64) & 63u64)) & 31u64
+  if (src >= 16u64) { xmmQ(image, s, true, src -% 16u64, dst) }
+  else { move(image, s, dst, src) }
+}
+
+private fun vMulWord(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                      wide: U64, scalar: U64, regs: U64, count: U64) {
+  vGet(image, s, v, scalar, 0u64, RDX, false)
+  for (i in 0u64 until count) {
+    vGet(image, s, v, wide, i, RCX, false)
+    mulxReg(image, s, RCX, RAX, RCX)
+    if (i != 0u64) {
+      rr(image, s, 0x03u64, RAX, RDI)
+      aluImm(image, s, 2u64, RCX, 0u64)
+    }
+    vSet(image, s, regs, i, RAX)
+    if (i +% 1u64 < count) { move(image, s, RDI, RCX) }
+  }
+}
+
+private fun vMulWide(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                      a: U64, b: U64, regs: U64, count: U64) {
+  val aWidth = vLimbs(vWordBits(v, a))
+  val bWidth = vLimbs(vWordBits(v, b))
+  if (aWidth <= 1u64 || bWidth <= 1u64) {
+    val scalar = if (aWidth <= 1u64) { a } else { b }
+    val wide = if (aWidth <= 1u64) { b } else { a }
+    vMulWord(image, s, v, wide, scalar, regs, count)
+    return
+  }
+  val scalar = if (bWidth <= aWidth) { b } else { a }
+  val wide = if (bWidth <= aWidth) { a } else { b }
+  vTest(image, s, v, scalar, 1u64, RAX, RCX)
+  val full = branch(image, s, CC_NE)
+  vMulWord(image, s, v, wide, scalar, regs, count)
+  val done = branch(image, s, 16u64)
+  patch(image, s, full, s[POS])
+
+  imm(image, s, RAX, 0u64)
+  for (i in 0u64 until count) { vSet(image, s, regs, i, RAX) }
+  for (i in 0u64 until aWidth) {
+    vGet(image, s, v, a, i, RDX, false)
+    for (j in 0u64 until bWidth) {
+      val lane = i +% j
+      if (lane >= count) { break }
+      vGet(image, s, v, b, j, RCX, false)
+      mulxReg(image, s, RDI, RAX, RCX)
+      vRegLimb(image, s, regs, lane, RCX)
+      rr(image, s, 0x03u64, RCX, RAX)
+      vSet(image, s, regs, lane, RCX)
+      if (lane +% 1u64 < count) {
+        vRegLimb(image, s, regs, lane +% 1u64, RCX)
+        addCarryX86(image, s, false, RCX, RDI)
+        vSet(image, s, regs, lane +% 1u64, RCX)
+        imm(image, s, RDI, 0u64)
+        for (k in (lane +% 2u64) until count) {
+          vRegLimb(image, s, regs, k, RCX)
+          addCarryX86(image, s, false, RCX, RDI)
+          vSet(image, s, regs, k, RCX)
+        }
+      }
+    }
+  }
+  patch(image, s, done, s[POS])
+}
+
+private fun vAlu(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                 op: U64, pc: U64, restore: U64, mac: Bool): Bool {
+  val a = vAt(v, 0u64)
+  val unary = op == 0x15u64 || op == 0x19u64
+  val b = if (unary) { a } else { vAt(v, 1u64) }
+  if (vFold(v, op, a, b, unary)) { return true }
+  val aw = vWordBits(v, a)
+  val bw = vWordBits(v, b)
+  val width = vMax(aw, bw)
+  val sa = vSignedBits(v, a)
+  val sb = vSignedBits(v, b)
+  val signedBits = if (op == 2u64) { sa +% sb } else { vMax(sa, sb) +% 1u64 }
+  val narrowMac = mac && aw == 256u64 && sa <= 64u64 && sb > 64u64
+  if (narrowMac || (op <= 3u64 && sa <= 64u64 && sb <= 64u64 && (width == 256u64 || op == 3u64))) {
+    if (narrowMac) { vGuardSigned64(image, s, v, b, pc, restore) }
+    val bits = vMin(64u64, signedBits)
+    val out = vNew(v, bits, V_REGISTER | V_SIGNED, 0u64)
+    val regs = vAllocate(image, s, v, out, bits)
+    vGet(image, s, v, a, 0u64, RAX, false)
+    if (op == 2u64) {
+      vGet(image, s, v, b, 0u64, RCX, false)
+      put32(image, s, 0xc1af0f48u64)
+    } else { vBinary(image, s, v, b, 0u64, RAX, vAluOp(op, false)) }
+    if (signedBits > 64u64) {
+      val fits = branch(image, s, CC_NO)
+      vBail(image, s, v, pc, restore)
+      patch(image, s, fits, s[POS])
+    }
+    vSet(image, s, regs, 0u64, RAX)
+    vDrop(v, 2u64)
+    vPush(v, out)
+    return true
+  }
+  val bits = when (op) {
+    1u64 -> vMin(256u64, width +% 1u64)
+    2u64 -> vMin(256u64, aw +% bw)
+    0x16u64 -> vMin(aw, bw)
+    0x17u64 -> width
+    0x18u64 -> width
+    else -> if (op >= 0x10u64 && op <= 0x15u64) { 1u64 } else { 256u64 }
+  }
+  if (op == 2u64 && width > 64u64 && (s[FEATURES] & 2u64) == 0u64) { return false }
+  if (bits == 0u64) {
+    vDrop(v, 2u64)
+    val zero = vConstant(v, 0u64)
+    vPush(v, zero)
+    return true
+  }
+  val out = vNew(v, bits, V_REGISTER, 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  if (op >= 0x10u64 && op <= 0x15u64) {
+    val cc = vCompareFlags(image, s, v, op, a, b)
+    setBool(image, s, cc)
+    vSet(image, s, regs, 0u64, RAX)
+  } else if (op == 2u64 && width > 64u64) {
+    vMulWide(image, s, v, a, b, regs, vLimbs(bits))
+  } else if (op == 2u64) {
+    vGet(image, s, v, a, 0u64, RAX, false)
+    vGet(image, s, v, b, 0u64, RCX, false)
+    if (bits <= 64u64) { put32(image, s, 0xc1af0f48u64) }
+    else { rr(image, s, 0xf7u64, 4u64, RCX) }
+    vSet(image, s, regs, 0u64, RAX)
+    if (bits > 64u64) { vSet(image, s, regs, 1u64, RDX) }
+  } else if (op == 0x19u64) {
+    for (i in 0u64 until 4u64) {
+      vGet(image, s, v, a, i, RAX, false)
+      rr(image, s, 0xf7u64, 2u64, RAX)
+      vSet(image, s, regs, i, RAX)
+    }
+  } else {
+    for (i in 0u64 until vLimbs(bits)) {
+      if (op <= 3u64) { vGetCarry(image, s, v, a, i, RAX) }
+      else { vGet(image, s, v, a, i, RAX, false) }
+      vBinary(image, s, v, b, i, RAX, vAluOp(op, i != 0u64))
+      vSet(image, s, regs, i, RAX)
+    }
+  }
+  vDrop(v, if (unary) { 1u64 } else { 2u64 })
+  vPush(v, out)
+  true
+}
+
+private fun vConstOp(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>, op: U64): Bool {
+  val a = vAt(v, 0u64)
+  val b = vAt(v, 1u64)
+  if (!vExact(v, a)) { return false }
+  val n = v[vField(a, 4u64) & 4095u64]
+  if ((op == 0x0bu64 && n >= 32u64) ||
+      (op >= 0x1bu64 && n == 0u64)) {
+    vDrop(v, 1u64)
+    return true
+  }
+  val width = vWordBits(v, b)
+  val left = op == 0x1bu64
+  val arithmetic = op == 0x1du64 && width == 256u64
+  if ((op == 0x1au64 && n >= 32u64) ||
+      (op >= 0x1bu64 && !arithmetic && (n >= 256u64 || (!left && n >= width)))) {
+    vDrop(v, 2u64)
+    val zero = vConstant(v, 0u64)
+    vPush(v, zero)
+    return true
+  }
+  if (op == 0x0bu64) {
+    val bits = (n +% 1u64) *% 8u64
+    if (vSignedBits(v, b) <= bits || n == 31u64) {
+      vDrop(v, 1u64)
+      return true
+    }
+    val compact = bits <= 64u64
+    val out = vNew(v, if (compact) { bits } else { 256u64 }, V_REGISTER | (if (compact) { V_SIGNED } else { 0u64 }), 0u64)
+    val regs = vAllocate(image, s, v, out, if (compact) { bits } else { 256u64 })
+    val lane = n >> 3u64
+    val shift = 56u64 -% (n & 7u64) *% 8u64
+    for (i in 0u64 until (if (compact) { 1u64 } else { 4u64 })) {
+      if (i <= lane) { vGet(image, s, v, b, i, RAX, false) }
+      if (i == lane && shift != 0u64) {
+        shiftImm(image, s, 4u64, RAX, shift)
+        shiftImm(image, s, 7u64, RAX, shift)
+      }
+      if (i == lane +% 1u64) { shiftImm(image, s, 7u64, RAX, 63u64) }
+      vSet(image, s, regs, i, RAX)
+    }
+    vDrop(v, 2u64)
+    vPush(v, out)
+    return true
+  }
+  val compact = arithmetic && ((v[vField(b, 1u64) & 4095u64] & V_SIGNED) != 0u64 || n >= 192u64)
+  val signedBits = vSignedBits(v, b)
+  val bits = if (op == 0x1au64) { 8u64 } else if (left) { vMin(256u64, width +% n) }
+             else if (compact) { signedBits -% vMin(signedBits -% 1u64, n) }
+             else if (arithmetic) { 256u64 } else { width -% n }
+  val out = vNew(v, bits, V_REGISTER | (if (compact) { V_SIGNED } else { 0u64 }), 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  if (op == 0x1au64) {
+    val byte = 31u64 -% n
+    vGet(image, s, v, b, byte >> 3u64, RAX, false)
+    if ((byte & 7u64) != 0u64) { shiftImm(image, s, 5u64, RAX, (byte & 7u64) *% 8u64) }
+    aluImm(image, s, 4u64, RAX, 255u64)
+    vSet(image, s, regs, 0u64, RAX)
+  } else if (compact && (v[vField(b, 1u64) & 4095u64] & V_SIGNED) != 0u64) {
+    vGet(image, s, v, b, 0u64, RAX, false)
+    shiftImm(image, s, 7u64, RAX, vMin(63u64, n))
+    vSet(image, s, regs, 0u64, RAX)
+  } else {
+    val whole = n >> 6u64
+    val count = n & 63u64
+    for (i in 0u64 until vLimbs(bits)) {
+      val src = if (left) { i -% whole } else { i +% whole }
+      if (src >= 4u64) {
+        if (arithmetic) {
+          vGet(image, s, v, b, 3u64, RAX, false)
+          shiftImm(image, s, 7u64, RAX, 63u64)
+        } else { imm(image, s, RAX, 0u64) }
+      } else {
+        vGet(image, s, v, b, src, RAX, false)
+        if (count != 0u64) {
+          val other = if (left) { src -% 1u64 } else { src +% 1u64 }
+          if (other < 4u64) {
+            vGet(image, s, v, b, other, RCX, false)
+            put32(image, s, if (left) { 0xc8a40f48u64 } else { 0xc8ac0f48u64 })
+            put(image, s, count)
+          } else {
+            shiftImm(image, s, if (left) { 4u64 } else if (arithmetic) { 7u64 } else { 5u64 }, RAX, count)
+          }
+        }
+      }
+      vSet(image, s, regs, i, RAX)
+    }
+  }
+  vDrop(v, 2u64)
+  vPush(v, out)
+  true
+}
+
+private fun vSignextend(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>) {
+  val index = vAt(v, 0u64)
+  val value = vAt(v, 1u64)
+  val iw = vWordBits(v, index)
+  val bits = if (iw <= 3u64) { vMax(8u64, (1u64 << (iw & 63u64)) *% 8u64) }
+             else { vMax(64u64, vSignedBits(v, value)) }
+  val count = vLimbs(bits)
+  val out = vNew(v, bits, V_REGISTER | (if (count == 1u64) { V_SIGNED } else { 0u64 }), 0u64)
+  val regs = vAllocate(image, s, v, out, bits)
+  var high = 0u64
+  var large = 0u64
+  if (iw > 64u64) {
+    vTest(image, s, v, index, 1u64, RAX, RCX)
+    high = branch(image, s, CC_NE)
+  }
+  vGet(image, s, v, index, 0u64, RDX, false)
+  val limit = if (count == 1u64) { 7u64 } else { 31u64 }
+  if (iw > (if (count == 1u64) { 3u64 } else { 5u64 })) {
+    aluImm(image, s, 7u64, RDX, limit)
+    large = branch(image, s, CC_A)
+  }
+  move(image, s, RCX, RDX)
+  aluImm(image, s, 6u64, RCX, 7u64)
+  shiftImm(image, s, 4u64, RCX, 3u64)
+  var done: Array<U64, 4> = [0u64; 4]
+  for (lane in 0u64 until count) {
+    var next = 0u64
+    if (lane +% 1u64 < count) {
+      aluImm(image, s, 7u64, RDX, lane *% 8u64 +% 7u64)
+      next = branch(image, s, CC_A)
+    }
+    for (i in 0u64 until count) {
+      if (i <= lane) { vGet(image, s, v, value, i, RAX, false) }
+      if (i == lane) {
+        rr(image, s, 0xd3u64, 4u64, RAX)
+        rr(image, s, 0xd3u64, 7u64, RAX)
+      }
+      if (i == lane +% 1u64) { shiftImm(image, s, 7u64, RAX, 63u64) }
+      vSet(image, s, regs, i, RAX)
+    }
+    if (next != 0u64 || high != 0u64 || large != 0u64) {
+      done[lane & 3u64] = branch(image, s, 16u64)
+    }
+    if (next != 0u64) { patch(image, s, next, s[POS]) }
+  }
+  if (high != 0u64 || large != 0u64) {
+    if (high != 0u64) { patch(image, s, high, s[POS]) }
+    if (large != 0u64) { patch(image, s, large, s[POS]) }
+    for (i in 0u64 until count) {
+      vGet(image, s, v, value, i, RAX, false)
+      vSet(image, s, regs, i, RAX)
+    }
+  }
+  for (i in 0u64 until 4u64) {
+    if (done[i & 3u64] != 0u64) { patch(image, s, done[i & 3u64], s[POS]) }
+  }
+  vDrop(v, 2u64)
+  vPush(v, out)
+}
+
+private fun vExpandMemory(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                           offset: U64, width: U64, off: U64, constant: Bool, pc: U64, restore: U64) {
+  var invalid = 0u64
+  var beyond = 0u64
+  if (constant) { imm(image, s, RAX, off +% width) }
+  else {
+    if (vWordBits(v, offset) > 64u64) {
+      vTest(image, s, v, offset, 1u64, RAX, RCX)
+      invalid = branch(image, s, CC_NE)
+    }
+    vGet(image, s, v, offset, 0u64, RDX, false)
+    if (vWordBits(v, offset) > 32u64) {
+      move(image, s, RCX, RDX)
+      shiftImm(image, s, 5u64, RCX, 32u64)
+      beyond = branch(image, s, CC_NE)
+    }
+    addr(image, s, RAX, RDX, width)
+  }
+  rr(image, s, 0x3bu64, MSIZE, RAX)
+  val already = branch(image, s, 3u64) // jae
+  addr(image, s, RDX, RAX, 31u64)
+  aluImm(image, s, 4u64, RDX, 0xffffffffffffffe0u64)
+  rmOp(image, s, 0x3bu64, RDX, FRAME, F_MEMORY_LEN)
+  val capacity = branch(image, s, CC_A)
+
+  move(image, s, RCX, RDX)
+  shiftImm(image, s, 5u64, RCX, 5u64)
+  move(image, s, RAX, RCX)
+  put32(image, s, 0xc1af0f48u64) // imul rax, rcx
+  shiftImm(image, s, 5u64, RAX, 9u64)
+  put32(image, s, 0x03c96b48u64) // imul rcx, rcx, 3
+  rr(image, s, 0x03u64, RAX, RCX)
+
+  move(image, s, RDI, MSIZE)
+  shiftImm(image, s, 5u64, RDI, 5u64)
+  move(image, s, RCX, RDI)
+  put32(image, s, 0xcfaf0f48u64) // imul rcx, rdi
+  shiftImm(image, s, 5u64, RCX, 9u64)
+  put32(image, s, 0x03ff6b48u64) // imul rdi, rdi, 3
+  rr(image, s, 0x03u64, RCX, RDI)
+  rr(image, s, 0x2bu64, RAX, RCX)
+  rr(image, s, 0x3bu64, GAS, RAX)
+  val outOfGas = branch(image, s, CC_B)
+  rr(image, s, 0x2bu64, GAS, RAX)
+
+  move(image, s, RDI, MEM)
+  rr(image, s, 0x03u64, RDI, MSIZE)
+  move(image, s, RCX, RDX)
+  rr(image, s, 0x2bu64, RCX, MSIZE)
+  shiftImm(image, s, 5u64, RCX, 3u64)
+  move(image, s, MSIZE, RDX)
+  store(image, s, FRAME, F_MSIZE, MSIZE)
+  rr(image, s, 0x33u64, RAX, RAX)
+  put(image, s, 0xf3u64)
+  put(image, s, 0x48u64)
+  put(image, s, 0xabu64) // rep stosq
+  val done = branch(image, s, 16u64)
+  if (invalid != 0u64) { patch(image, s, invalid, s[POS]) }
+  if (beyond != 0u64) { patch(image, s, beyond, s[POS]) }
+  patch(image, s, capacity, s[POS])
+  patch(image, s, outOfGas, s[POS])
+  vFlush(image, s, v, v[V_HEIGHT])
+  addr(image, s, TOP, TOP, vOffset(v, v[V_HEIGHT]))
+  aluImm(image, s, 0u64, GAS, restore)
+  exitAt(image, s, pc)
+  patch(image, s, done, s[POS])
+  patch(image, s, already, s[POS])
+}
+
+private fun vMemBigEndian(image: &mut Slice<U8>, s: &mut Array<U64, 10>,
+                           read: Bool, base: U64, disp: U64, swap: Bool) {
+  if ((s[FEATURES] & 4u64) != 0u64 && swap) {
+    put(image, s, x86Rex(8u64, RAX, 0u64, base))
+    put(image, s, 0x0fu64)
+    put(image, s, 0x38u64)
+    put(image, s, if (read) { 0xf0u64 } else { 0xf1u64 })
+    memOperand(image, s, RAX, base, disp)
+  } else if (read) {
+    load(image, s, RAX, base, disp)
+    emitBswap(image, s, RAX)
+  } else {
+    if (swap) { emitBswap(image, s, RAX) }
+    store(image, s, base, disp, RAX)
+  }
+}
+
+private fun vStoredWord(v: &Array<U64, 4096>, off: U64): U64 {
+  for (i in 0u64 until V_STORE_COUNT) {
+    val at = V_STORES +% i *% 2u64
+    if (v[(at +% 1u64) & 4095u64] == off && v[at & 4095u64] != V_NONE) { return v[at & 4095u64] }
+  }
+  V_NONE
+}
+
+private fun vInvalidateStores(v: &mut Array<U64, 4096>, constant: Bool, off: U64, size: U64): U64 {
+  var free = V_NONE
+  for (i in 0u64 until V_STORE_COUNT) {
+    val at = V_STORES +% i *% 2u64
+    val id = v[at & 4095u64]
+    val stored = v[(at +% 1u64) & 4095u64]
+    if (id != V_NONE && (!constant || (stored < off +% size && off < stored +% 32u64))) {
+      vUnref(v, id)
+      v[at & 4095u64] = V_NONE
+    }
+    if (v[at & 4095u64] == V_NONE && free == V_NONE) { free = at }
+  }
+  free
+}
+
+private fun vTrackStore(v: &mut Array<U64, 4096>, op: U64, off: U64, width: U64, constant: Bool, id: U64) {
+  val free = vInvalidateStores(v, constant, off, width)
+  if (!constant || op != 0x52u64) { return }
+  val at = if (free != V_NONE) { free } else { V_STORES +% ((off >> 5u64) & 7u64) *% 2u64 }
+  val old = v[at & 4095u64]
+  if (old != V_NONE) { vUnref(v, old) }
+  val field = vField(id, 3u64)
+  v[field & 4095u64] = v[field & 4095u64] +% 1u64
+  v[at & 4095u64] = id
+  v[(at +% 1u64) & 4095u64] = off
+}
+
+private fun vInvalidateCopy(v: &mut Array<U64, 4096>) {
+  val dst = vAt(v, 0u64)
+  val n = vAt(v, 2u64)
+  val bytes = v[vField(n, 4u64) & 4095u64]
+  if (vExact(v, n) && bytes == 0u64) { return }
+  val off = v[vField(dst, 4u64) & 4095u64]
+  val constant = vExact(v, dst) && vExact(v, n) && off <= MAX_MEM && bytes <= MAX_MEM
+  vInvalidateStores(v, constant, off, bytes)
+}
+
+private fun vRestart(v: &mut Array<U64, 4096>, height: U64) {
+  var words: Array<U64, 16> = [0u64; 16]
+  for (i in 0u64 until V_STORE_COUNT) {
+    val at = V_STORES +% i *% 2u64
+    val id = v[at & 4095u64]
+    if (id != V_NONE) {
+      val bits = v[vField(id, 0u64) & 4095u64]
+      val sign = v[vField(id, 1u64) & 4095u64] & V_SIGNED
+      words[(i *% 2u64) & 15u64] = (bits +% 1u64) | (sign << 1u64)
+      words[(i *% 2u64 +% 1u64) & 15u64] = v[(at +% 1u64) & 4095u64]
+    }
+  }
+  val base = v[V_BASE]
+  vReset(v, base, height, JIT_CFG_UNKNOWN)
+  for (i in 0u64 until V_STORE_COUNT) {
+    val meta = words[(i *% 2u64) & 15u64]
+    if (meta != 0u64) {
+      val at = V_STORES +% i *% 2u64
+      val off = words[(i *% 2u64 +% 1u64) & 15u64]
+      val id = vNew(v, (meta & 511u64) -% 1u64, V_EVM_WORD | ((meta >> 1u64) & V_SIGNED), off)
+      v[vField(id, 3u64) & 4095u64] = 1u64
+      v[at & 4095u64] = id
+      v[(at +% 1u64) & 4095u64] = off
+    }
+  }
+}
+
+private fun vWarmLoad(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                       pc: U64, info: U64, restore: U64) {
+  val height = v[V_HEIGHT]
+  val tos = vOffset(v, height)
+  val key = vAt(v, 0u64)
+  var misses: Array<U64, 8> = [0u64; 8]
+  load(image, s, RDI, FRAME, F_HOT_SLOTS)
+  rr(image, s, 0x85u64, RDI, RDI)
+  misses[0] = branch(image, s, CC_E)
+  vGet(image, s, v, key, 0u64, RAX, false)
+  move(image, s, RDX, RAX)
+  aluImm(image, s, 4u64, RDX, (1u64 << JIT_HOT_INDEX_BITS) -% 1u64)
+  shiftImm(image, s, 4u64, RDX, JIT_HOT_ENTRY_SHIFT)
+  rr(image, s, 0x03u64, RDI, RDX)
+  load(image, s, RCX, FRAME, F_HOT_EPOCH)
+  rmOp(image, s, 0x3bu64, RCX, RDI, 0u64)
+  misses[1] = branch(image, s, CC_NE)
+  for (i in 0u64 until 4u64) {
+    if (i != 0u64) { vGet(image, s, v, key, i, RAX, false) }
+    rmOp(image, s, 0x3bu64, RAX, RDI, 32u64 +% 8u64 *% i)
+    misses[(i +% 2u64) & 7u64] = branch(image, s, CC_NE)
+  }
+  load(image, s, RCX, RDI, 8u64)
+  rmOp(image, s, 0xf7u64, 0u64, RCX, 0u64)
+  put32(image, s, 2u64) // T_WARM
+  misses[6] = branch(image, s, CC_E)
+  aluImm(image, s, 7u64, GAS, 100u64)
+  misses[7] = branch(image, s, CC_B)
+  vFlush(image, s, v, height -% 1u64)
+  copyWord(image, s, tos -% 32u64, RCX, 48u64)
+  aluImm(image, s, 5u64, GAS, 100u64)
+  val done = branch(image, s, 16u64)
+  val slow = s[POS]
+  for (i in 0u64 until 8u64) { patch(image, s, misses[i & 7u64], slow) }
+  vFlush(image, s, v, height)
+  helper(image, s, 0x54u64, pc, tos, info, restore)
+  patch(image, s, done, s[POS])
+  vRestart(v, height)
+}
+
+private fun narrowLoad(code: &Slice<U8>, pc: U64, end: U64): X86Load {
+  val push = readByte(code, pc +% 1u64)
+  if (push < 0x5fu64 || push > 0x67u64) { return FULL_LOAD }
+  val n = immediateSize(push)
+  val consumer = pc +% n +% 2u64
+  if (consumer >= end) { return FULL_LOAD }
+  val op = readByte(code, consumer)
+  val arg = pushU64(code, pc +% 1u64, n)
+  val next = consumer +% 1u64
+  val all = 0xffffffffffffffffu64
+  if ((op == 0x1cu64 && arg >= 128u64 || op == 0x1du64 && arg >= 192u64) && arg < 256u64) {
+    return X86Load(next, 0u64, (263u64 -% arg) >> 3u64, arg & 7u64, all, op == 0x1du64)
+  }
+  if (op == 0x1au64 && arg < 32u64) { return X86Load(next, arg, 1u64, 0u64, all, false) }
+  if (op == 0x0bu64 && arg < 8u64) { return X86Load(next, 31u64 -% arg, arg +% 1u64, 0u64, all, true) }
+  if (op == 0x16u64) {
+    val bytes = vMax(1u64, (71u64 -% clz(arg)) >> 3u64)
+    return X86Load(next, 32u64 -% bytes, bytes, 0u64, arg, false)
+  }
+  FULL_LOAD
+}
+
+private fun vReadChunk(image: &mut Slice<U8>, s: &mut Array<U64, 10>, base: U64, disp: U64, bytes: U64) {
+  if (bytes == 8u64) {
+    vMemBigEndian(image, s, true, base, disp, true)
+  } else if (bytes == 4u64) {
+    put(image, s, x86Rex(0u64, RAX, 0u64, base))
+    if ((s[FEATURES] & 4u64) != 0u64) {
+      put(image, s, 0x0fu64)
+      put(image, s, 0x38u64)
+      put(image, s, 0xf0u64)
+      memOperand(image, s, RAX, base, disp)
+    } else {
+      put(image, s, 0x8bu64)
+      memOperand(image, s, RAX, base, disp)
+      put(image, s, 0x0fu64)
+      put(image, s, 0xc8u64)
+    }
+  } else {
+    put(image, s, x86Rex(0u64, RAX, 0u64, base))
+    put(image, s, 0x0fu64)
+    put(image, s, if (bytes == 1u64) { 0xb6u64 } else { 0xb7u64 })
+    memOperand(image, s, RAX, base, disp)
+    if (bytes == 2u64) { put32(image, s, 0x08c8c166u64) } // ror ax, 8
+  }
+}
+
+private fun vReadWindow(image: &mut Slice<U8>, s: &mut Array<U64, 10>, base: U64, disp: U64, bytes: U64) {
+  if (bytes == 8u64) { vReadChunk(image, s, base, disp, bytes); return }
+  var used = 0u64
+  for (i in 0u64 until 3u64) {
+    val chunk = 4u64 >> i
+    if ((bytes & chunk) != 0u64) {
+      if (used != 0u64) { move(image, s, RDI, RAX) }
+      vReadChunk(image, s, base, disp +% used, chunk)
+      if (used != 0u64) {
+        shiftImm(image, s, 4u64, RDI, chunk *% 8u64)
+        rr(image, s, 0x0bu64, RAX, RDI)
+      }
+      used = used +% chunk
+    }
+  }
+}
+
+private fun vMemory(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                     op: U64, pc: U64, restore: U64, window: &X86Load, signedLoad: Bool) {
+  val offset = vAt(v, 0u64)
+  val input = op == 0x35u64
+  val isLoad = input || op == 0x51u64
+  val width = if (op == 0x53u64) { 1u64 } else { 32u64 }
+  val constant = vExact(v, offset) && v[vField(offset, 4u64) & 4095u64] <= 0x7fffff00u64
+  val off = v[vField(offset, 4u64) & 4095u64]
+  if (op == 0x51u64 && constant) {
+    val known = vStoredWord(v, off)
+    if (known != V_NONE) {
+      vDrop(v, 1u64)
+      val meta = v[vField(known, 1u64) & 4095u64]
+      if ((meta & 255u64) == V_EVM_WORD) {
+        val bits = v[vField(known, 0u64) & 4095u64]
+        val out = vNew(v, bits, V_REGISTER | (meta & V_SIGNED), 0u64)
+        val regs = vAllocate(image, s, v, out, bits)
+        for (limb in 0u64 until vLimbs(bits)) {
+          vGet(image, s, v, known, limb, RAX, false)
+          vSet(image, s, regs, limb, RAX)
+        }
+        vPush(v, out)
+      } else { vPush(v, known) }
+      return
+    }
+  }
+  if (!input) {
+    if (!constant || off +% width > v[V_CHECKED]) {
+      vExpandMemory(image, s, v, offset, width, off, constant, pc, restore)
+      if (constant) { v[V_CHECKED] = off +% width }
+    }
+    if (!constant) { vGet(image, s, v, offset, 0u64, RDX, false) }
+  } else {
+    var misses: Array<U64, 3> = [0u64; 3]
+    load(image, s, RCX, FRAME, F_INPUT_LEN)
+    if (constant) {
+      aluImm(image, s, 7u64, RCX, off +% window.start +% window.bytes)
+      misses[0] = branch(image, s, CC_B)
+    } else {
+      if (vWordBits(v, offset) > 64u64) {
+        vTest(image, s, v, offset, 1u64, RAX, RDX)
+        misses[0] = branch(image, s, CC_NE)
+      }
+      vGet(image, s, v, offset, 0u64, RDX, false)
+      rr(image, s, 0x2bu64, RCX, RDX)
+      misses[1] = branch(image, s, CC_B)
+      aluImm(image, s, 7u64, RCX, window.start +% window.bytes)
+      misses[2] = branch(image, s, CC_B)
+    }
+    val hot = branch(image, s, 16u64)
+    for (i in 0u64 until 3u64) {
+      if (misses[i] != 0u64) { patch(image, s, misses[i], s[POS]) }
+    }
+    vBail(image, s, v, pc, restore)
+    patch(image, s, hot, s[POS])
+  }
+  val base = if (!input && constant) { MEM } else { RDX }
+  val disp = if (constant) { off } else { 0u64 }
+  if (input) {
+    if (constant) { load(image, s, RDX, FRAME, F_INPUT) }
+    else { rmOp(image, s, 0x03u64, RDX, FRAME, F_INPUT) }
+  } else if (!constant) { rr(image, s, 0x03u64, RDX, MEM) }
+  if (signedLoad) {
+    vMemBigEndian(image, s, true, base, disp +% 24u64, true)
+    move(image, s, RCX, RAX)
+    shiftImm(image, s, 7u64, RCX, 63u64)
+    var misses: Array<U64, 3> = [0u64; 3]
+    for (i in 0u64 until 3u64) {
+      rmOp(image, s, 0x3bu64, RCX, base, disp +% i *% 8u64)
+      misses[i % 3u64] = branch(image, s, CC_NE)
+    }
+    val fits = branch(image, s, 16u64)
+    for (i in 0u64 until 3u64) { patch(image, s, misses[i % 3u64], s[POS]) }
+    vBail(image, s, v, pc, restore)
+    patch(image, s, fits, s[POS])
+    vDrop(v, 1u64)
+    val out = vNew(v, 64u64, V_REGISTER | V_SIGNED, 0u64)
+    val regs = vAllocate(image, s, v, out, 64u64)
+    vSet(image, s, regs, 0u64, RAX)
+    vPush(v, out)
+    return
+  }
+  if (isLoad) {
+    vDrop(v, 1u64)
+    val bits = window.bytes *% 8u64 -% window.shift
+    val out = vNew(v, bits, V_REGISTER | (if (window.signed) { V_SIGNED } else { 0u64 }), 0u64)
+    val regs = vAllocate(image, s, v, out, bits)
+    for (i in 0u64 until vLimbs(bits)) {
+      val last = window.bytes -% i *% 8u64
+      val size = vMin(last, 8u64)
+      vReadWindow(image, s, base, disp +% window.start +% last -% size, size)
+      if (window.shift != 0u64) {
+        shiftImm(image, s, 5u64, RAX, window.shift)
+        if (last > 8u64) {
+          move(image, s, RDI, RAX)
+          vReadChunk(image, s, base, disp +% window.start +% last -% 9u64, 1u64)
+          shiftImm(image, s, 4u64, RAX, 64u64 -% window.shift)
+          rr(image, s, 0x0bu64, RAX, RDI)
+        }
+      }
+      if (window.signed && bits < 64u64) {
+        shiftImm(image, s, 4u64, RAX, 64u64 -% bits)
+        shiftImm(image, s, 7u64, RAX, 64u64 -% bits)
+      }
+      if (window.mask != 0xffffffffffffffffu64) {
+        if (window.mask <= 0x7fffffffu64) { aluImm(image, s, 4u64, RAX, window.mask) }
+        else {
+          imm(image, s, RCX, window.mask)
+          rr(image, s, 0x23u64, RAX, RCX)
+        }
+      }
+      vSet(image, s, regs, i, RAX)
+    }
+    vPush(v, out)
+  } else {
+    val value = vAt(v, 1u64)
+    if (op == 0x53u64) {
+      vGet(image, s, v, value, 0u64, RAX, false)
+      rmOp(image, s, 0x88u64, RAX, base, disp)
+    } else {
+      for (i in 0u64 until 4u64) {
+        vGet(image, s, v, value, i, RAX, false)
+        vMemBigEndian(image, s, false, base, disp +% 24u64 -% i *% 8u64,
+                      i < vLimbs(v[vField(value, 0u64) & 4095u64]))
+      }
+    }
+    vTrackStore(v, op, off, width, constant, value)
+    vDrop(v, 2u64)
+  }
+}
+
+private fun vReturn(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                     op: U64, pc: U64, restore: U64): Bool {
+  val start = vAt(v, 0u64)
+  val length = vAt(v, 1u64)
+  if (!vExact(v, length)) { return false }
+  val bytes = v[vField(length, 4u64) & 4095u64]
+  val offset = if (bytes == 0u64) { 0u64 } else { v[vField(start, 4u64) & 4095u64] }
+  if (bytes != 0u64 && (!vExact(v, start) || bytes > MAX_MEM || offset > MAX_MEM)) { return false }
+  if (bytes != 0u64 && offset +% bytes > v[V_CHECKED]) {
+    vExpandMemory(image, s, v, start, bytes, offset, true, pc, restore)
+  }
+  val height = v[V_HEIGHT] -% 2u64
+  vFlush(image, s, v, height)
+  load(image, s, RDX, FRAME, F_CONTEXT)
+  imm(image, s, RCX, offset)
+  store(image, s, RDX, 40u64, RCX)
+  imm(image, s, RCX, bytes)
+  store(image, s, RDX, 48u64, RCX)
+  imm(image, s, RAX, if (op == 0xf3u64) { 2u64 } else { 3u64 })
+  store(image, s, FRAME, F_HALT, RAX)
+  addr(image, s, TOP, TOP, vOffset(v, height))
+  exitAt(image, s, pc)
+  true
+}
+
+private fun vCalldataCopy(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                          pc: U64, restore: U64): Bool {
+  val length = vAt(v, 2u64)
+  if (!vExact(v, length)) { return false }
+  val bytes = v[vField(length, 4u64) & 4095u64]
+  if (bytes > 64u64) { return false }
+  if (bytes == 0u64) { vDrop(v, 3u64); return true }
+
+  val dst = vAt(v, 0u64)
+  val src = vAt(v, 1u64)
+  val off = v[vField(dst, 4u64) & 4095u64]
+  val constant = vExact(v, dst) && off <= MAX_MEM
+  val gas = ((bytes +% 31u64) >> 5u64) *% 3u64
+  var wide = 0u64
+  if (vWordBits(v, src) > 64u64) {
+    vTest(image, s, v, src, 1u64, RAX, RCX)
+    wide = branch(image, s, CC_NE)
+  }
+  vGet(image, s, v, src, 0u64, RDX, false)
+  load(image, s, RCX, FRAME, F_INPUT_LEN)
+  rr(image, s, 0x2bu64, RCX, RDX)
+  val past = branch(image, s, CC_B)
+  aluImm(image, s, 7u64, RCX, bytes)
+  val partial = branch(image, s, CC_B)
+  aluImm(image, s, 7u64, GAS, gas)
+  val enough = branch(image, s, 3u64) // jae
+  if (wide != 0u64) { patch(image, s, wide, s[POS]) }
+  patch(image, s, past, s[POS])
+  patch(image, s, partial, s[POS])
+  vBail(image, s, v, pc, restore)
+  patch(image, s, enough, s[POS])
+  aluImm(image, s, 5u64, GAS, gas)
+  if (!constant || off +% bytes > v[V_CHECKED]) {
+    vExpandMemory(image, s, v, dst, bytes, off, constant, pc, restore +% gas)
+    if (constant) { v[V_CHECKED] = off +% bytes }
+  }
+  vGet(image, s, v, src, 0u64, RDX, false)
+  rmOp(image, s, 0x03u64, RDX, FRAME, F_INPUT)
+  if (constant) { addr(image, s, RDI, MEM, off) }
+  else {
+    vGet(image, s, v, dst, 0u64, RDI, false)
+    rr(image, s, 0x03u64, RDI, MEM)
+  }
+  // The input and EVM memory are separate buffers. Overlap the final
+  // machine-word copy with the preceding bytes to avoid scalar tails.
+  val stride = if (bytes >= 8u64) { 8u64 } else if (bytes >= 4u64) { 4u64 }
+               else if (bytes >= 2u64) { 2u64 } else { 1u64 }
+  for (i in 0u64 until ((bytes +% stride -% 1u64) / stride)) {
+    val at = vMin(i *% stride, bytes -% stride)
+    if (stride == 2u64) { put(image, s, 0x66u64) }
+    put(image, s, x86Rex(if (stride == 8u64) { 8u64 } else { 0u64 }, RAX, 0u64, RDX))
+    put(image, s, if (stride == 1u64) { 0x8au64 } else { 0x8bu64 })
+    memOperand(image, s, RAX, RDX, at)
+    if (stride == 2u64) { put(image, s, 0x66u64) }
+    put(image, s, x86Rex(if (stride == 8u64) { 8u64 } else { 0u64 }, RAX, 0u64, RDI))
+    put(image, s, if (stride == 1u64) { 0x88u64 } else { 0x89u64 })
+    memOperand(image, s, RAX, RDI, at)
+  }
+  vInvalidateStores(v, constant, off, bytes)
+  vDrop(v, 3u64)
+  true
+}
+
+// Single-lane calls take their already absorbed low lanes in XMM0–7.
+private fun vKeccak(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                     code: &Slice<U8>, pc: U64, restore: U64): Bool {
+  if (s[SINGLE32] == 0u64 || pairedKeccakPc(s, code, pc) < s[CODE_LEN]) { return false }
+  val start = vAt(v, 0u64)
+  val length = vAt(v, 1u64)
+  if (!vExact(v, start) || !vExact(v, length)) { return false }
+  val offset = v[vField(start, 4u64) & 4095u64]
+  val bytes = v[vField(length, 4u64) & 4095u64]
+  if ((bytes != 32u64 && bytes != 64u64) || offset > 0x7fffff00u64) { return false }
+  val gas = (bytes >> 5u64) *% 6u64
+  var bound = 0u64
+  if (offset +% bytes > v[V_CHECKED]) {
+    aluImm(image, s, 7u64, MSIZE, offset +% bytes)
+    bound = branch(image, s, CC_B)
+  }
+  aluImm(image, s, 7u64, GAS, gas)
+  val shortGas = branch(image, s, CC_B)
+  val hot = branch(image, s, 16u64)
+  if (bound != 0u64) { patch(image, s, bound, s[POS]) }
+  patch(image, s, shortGas, s[POS])
+  vFlush(image, s, v, v[V_HEIGHT])
+  addr(image, s, TOP, TOP, vOffset(v, v[V_HEIGHT]))
+  aluImm(image, s, 0u64, GAS, restore)
+  exitAt(image, s, pc)
+  patch(image, s, hot, s[POS])
+  aluImm(image, s, 5u64, GAS, gas)
+
+  val height = v[V_HEIGHT] -% 2u64
+  val a = vStoredWord(v, offset)
+  val first = if (a != V_NONE && (v[vField(a, 1u64) & 4095u64] & 255u64) != V_EVM_WORD) { a } else { V_NONE }
+  val b = if (bytes == 64u64 && first == V_NONE) { vStoredWord(v, offset +% 32u64) } else { V_NONE }
+  val second = if (b != V_NONE && (v[vField(b, 1u64) & 4095u64] & 255u64) != V_EVM_WORD) { b } else { V_NONE }
+  val forwarded = if (first != V_NONE) { first } else { second }
+  val lane = if (first != V_NONE) { 0u64 } else if (second != V_NONE) { 4u64 } else { 8u64 }
+  var saved: Array<Bool, 256> = [false; 256]
+  vPublish(image, s, v, height, saved)
+  if (lane < 8u64) {
+    for (i in 0u64 until 4u64) {
+      val reg = V_EDGE_SCRATCH[i & 3u64]
+      vGet(image, s, v, forwarded, 3u64 -% i, reg, saved[forwarded & 255u64])
+      emitBswap(image, s, reg)
+    }
+    for (i in 0u64 until 4u64) {
+      xmmQ(image, s, false, lane +% i, V_EDGE_SCRATCH[i & 3u64])
+    }
+  }
+  for (i in 0u64 until (bytes >> 3u64)) {
+    if (i < lane || i >= lane +% 4u64) {
+      // VEX.128.F3.0F MOVQ loads one lane and clears the high lane.
+      put(image, s, 0xc4u64)
+      put(image, s, 0xc1u64)
+      put(image, s, 0x7au64)
+      put(image, s, 0x7eu64)
+      memOperand(image, s, i, MEM, offset +% 8u64 *% i)
+    }
+  }
+  addr(image, s, RSI, TOP, vOffset(v, height))
+  imm(image, s, RDX, 0u64)
+  callSub(image, s, if (bytes == 32u64) { s[SINGLE32] } else { s[SINGLE64] })
+  vRestart(v, height +% 1u64)
+  true
+}
+
+// The public entries always accept the canonical EVM stack. Native edges
+// hand off up to twelve limbs of the target's CFG layout in the XMM bank.
+// AVX-512 staging permits parallel copies without clobbering source values.
+private fun vCarryLayout(facts: U64, need: U64, wide: Bool): U64 {
+  if ((facts & JIT_CFG_REACHED) == 0u64) { return 0u64 }
+  val limit = if (wide) { 12u64 } else { 4u64 }
+  var layout = 0u64
+  var used = 0u64
+  for (depth in 0u64 until vMin(if (wide) { 6u64 } else { 3u64 }, need)) {
+    val signed = jitCfgEntrySigned(facts, depth)
+    val width = jitCfgEntryX86Width(facts, depth)
+    val limbs = if (signed != 0u64 || width <= 64u64) { 1u64 } else { vLimbs(width) }
+    if (used +% limbs > limit || (limbs == 4u64 && depth != 0u64)) { break }
+    layout = jitLayoutAppend(layout, limbs)
+    used = used +% limbs
+  }
+  layout
+}
+
+private fun vCarryXmm(layout: U64): U64 {
+  var used = 0u64
+  for (depth in 0u64 until jitLayoutCount(layout)) { used = used +% jitLayoutLimbs(layout, depth) }
+  16u64 -% vMax(4u64, used)
+}
+
+private fun vXmmSource(v: &Array<U64, 4096>, id: U64, limb: U64): U64 {
+  if ((v[vField(id, 1u64) & 4095u64] & 255u64) != V_REGISTER || limb >= vStorageLimbs(v, id)) { return 0u64 }
+  val loc = v[vField(id, 2u64) & 4095u64]
+  (loc >> ((limb *% 5u64) & 63u64)) & 31u64
+}
+
+private fun vLink(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>,
+                   entries: &Slice<U32>, patches: &mut Slice<U32>, graph: &Slice<U64>,
+                   target: U64) {
+  val height = v[V_HEIGHT]
+  val layout = if (target < s[CODE_LEN] && readOffset(entries, target) != 0u64) {
+    (jitCfgRead(graph, target) >> 16u64) & 0xffffu64
+  } else { 0u64 }
+  val count = jitLayoutCount(layout)
+  var carry = count != 0u64 && count <= height
+  val input = jitCfgRead(graph, s[CODE_LEN] +% target)
+  for (depth in 0u64 until count) {
+    val id = vAt(v, depth)
+    val signed = jitCfgEntrySigned(input, depth)
+    if (signed != 0u64) {
+      if (vSignedBits(v, id) > signed) { carry = false }
+    } else if (vWordBits(v, id) > jitCfgEntryX86Width(input, depth)) { carry = false }
+  }
+  if (carry) {
+    var saved: Array<Bool, 256> = [false; 256]
+    vPublish(image, s, v, height -% count, saved)
+    val xmm = vCarryXmm(layout)
+    var reg = 0u64
+    var staged = 0u64
+    for (depth in 0u64 until count) {
+      val id = vAt(v, depth)
+      for (limb in 0u64 until jitLayoutLimbs(layout, depth)) {
+        val src = vXmmSource(v, id, limb)
+        val dest = xmm +% reg
+        if (src != 16u64 +% dest) {
+          val scratch = if (xmm < 12u64) { RAX } else { V_EDGE_SCRATCH[reg & 3u64] }
+          val staging = 16u64 +% reg
+          if (xmm < 12u64 && src >= 16u64) { kMove(image, s, staging, src -% 16u64) }
+          else {
+            vGet(image, s, v, id, limb, scratch, saved[id & 255u64])
+            if (xmm < 12u64) {
+              evex(image, s, 1u64, 0x6eu64, staging, 0u64, RAX)
+              put(image, s, x86ModRM(3u64, staging, RAX))
+            }
+          }
+          staged = staged | (1u64 << (reg & 63u64))
+        }
+        reg = reg +% 1u64
+      }
+    }
+    for (i in 0u64 until reg) {
+      if ((staged & (1u64 << (i & 63u64))) != 0u64) {
+        if (xmm < 12u64) { kMove(image, s, xmm +% i, 16u64 +% i) }
+        else { xmmQ(image, s, false, xmm +% i, V_EDGE_SCRATCH[i & 3u64]) }
+      }
+    }
+    addr(image, s, TOP, TOP, vOffset(v, height))
+    linkNative(image, s, patches, CARRY_PATCH +% target)
+  } else {
+    vFlush(image, s, v, height)
+    addr(image, s, TOP, TOP, vOffset(v, height))
+    link(image, s, entries, patches, target)
+  }
+}
+
+private fun vEntryRegs(v: &mut Array<U64, 4096>, layout: U64) {
+  var index = vCarryXmm(layout)
+  for (depth in 0u64 until jitLayoutCount(layout)) {
+    val id = vAt(v, depth)
+    val count = jitLayoutLimbs(layout, depth)
+    var regs = 0u64
+    for (i in 0u64 until count) {
+      val reg = (16u64 +% index) & 31u64
+      regs = regs | (reg << ((i *% 5u64) & 63u64))
+      v[V_USED] = v[V_USED] | (1u64 << reg)
+      index = index +% 1u64
+    }
+    v[vField(id, 1u64) & 4095u64] = V_REGISTER | (v[vField(id, 1u64) & 4095u64] & V_SIGNED)
+    v[vField(id, 2u64) & 4095u64] = regs
+  }
+}
+
+private fun vTransferEntry(image: &mut Slice<U8>, s: &mut Array<U64, 10>, layout: U64, input: U64, read: Bool) {
+  var reg = vCarryXmm(layout)
+  for (depth in 0u64 until jitLayoutCount(layout)) {
+    val off = 0u64 -% (depth +% 1u64) *% 32u64
+    val count = jitLayoutLimbs(layout, depth)
+    for (limb in 0u64 until count) {
+      val at = off +% limb *% 8u64
+      if (read) {
+        put(image, s, 0xf3u64)
+        put(image, s, x86Rex(0u64, reg, 0u64, TOP))
+        put(image, s, 0x0fu64)
+        put(image, s, 0x7eu64)
+        memOperand(image, s, reg, TOP, at)
+      } else {
+        xmmQ(image, s, true, reg, RAX)
+        store(image, s, TOP, at, RAX)
+      }
+      reg = reg +% 1u64
+    }
+    if (!read) {
+      if (jitCfgEntrySigned(input, depth) != 0u64) { shiftImm(image, s, 7u64, RAX, 63u64) }
+      else { imm(image, s, RAX, 0u64) }
+      for (limb in count until 4u64) { store(image, s, TOP, off +% limb *% 8u64, RAX) }
+    }
+  }
+}
+
+private fun vStackGuard(image: &mut Slice<U8>, s: &mut Array<U64, 10>, block: &X86Block): U64 {
+  addr(image, s, RAX, TOP, 0u64 -% block.need *% X86_WORD_BYTES)
+  rmOp(image, s, 0x2bu64, RAX, FRAME, F_STACK)
+  aluImm(image, s, 7u64, RAX, (X86_STACK_LIMIT -% block.need -% block.growth) *% X86_WORD_BYTES)
+  branch(image, s, CC_A)
+}
+
+private fun vDirectJump(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                         entries: &Slice<U32>, patches: &mut Slice<U32>, graph: &Slice<U64>,
+                         op: U64, pc: U64, target: U64) {
+  var untaken = 0u64
+  if (op == 0x57u64) {
+    vTest(image, s, v, vAt(v, 1u64), 0u64, RDX, RCX)
+    untaken = branch(image, s, CC_E)
+  }
+  vDrop(v, if (op == 0x57u64) { 2u64 } else { 1u64 })
+  vLink(image, s, v, entries, patches, graph, target)
+  if (untaken != 0u64) {
+    patch(image, s, untaken, s[POS])
+    vLink(image, s, v, entries, patches, graph, pc +% 1u64)
+  }
+}
+
+private fun lastOpcode(code: &Slice<U8>, begin: U64, end: U64): U64 {
+  var pc = begin
+  var last = 0u64
+  for (i in 0u64 until BLOCK_OPS) {
+    if (pc >= end) { break }
+    last = readByte(code, pc)
+    pc = pc +% 1u64 +% immediateSize(last)
+  }
+  last
+}
+
+// Search short direct paths back to a conditional header. Side branches still
+// enter their canonical blocks and each cloned block checks its own gas.
+private fun rotationPath(s: &Array<U64, 10>, code: &Slice<U8>, table: &Slice<U64>,
+                         entries: &Slice<U32>, graph: &Slice<U64>, bitmap: &Slice<U64>,
+                         start: U64, head: &X86Block, dest: U64, taken: Bool): X86Rotation {
+  val len = s[CODE_LEN]
+  val exit = if (taken) { head.end } else { dest }
+  val first = if (taken) { dest } else { head.end }
+  var pending: Array<X86TracePath, 16> = [NO_TRACE_PATH; 16]
+  pending[0u64] = X86TracePath(first, 0u64, head.end -% start, head.need.truncI64(), head.growth.truncI64(),
+                              head.delta, [NO_TRACE_STEP; 4])
+  var count = 1u64
+  for (visit in 0u64 until 16u64) {
+    if (count == 0u64) { break }
+    count = count -% 1u64
+    val path = pending[count & 15u64]
+    val pc = path.pc
+    var valid = pc != start && pc < len && readOffset(entries, pc) != 0u64
+    for (i in 0u64 until path.count) { valid = valid && path.steps[i & 3u64].segment.begin != pc }
+    if (valid) {
+      val block = analyze(code, table, pc, len)
+      val bytes = path.bytes +% (block.end -% pc)
+      if (block.end > pc && bytes <= 64u64) {
+        val op = lastOpcode(code, pc, block.end)
+        val target = jitCfgRead(graph, pc) & GRAPH_PC_MASK
+        val need = block.need.truncI64() -% path.delta
+        val growth = block.growth.truncI64() +% path.delta
+        val maxNeed = if (path.need > need) { path.need } else { need }
+        val maxGrowth = if (path.growth > growth) { path.growth } else { growth }
+        val delta = path.delta +% block.delta
+        val n = path.count +% 1u64
+        var steps = path.steps
+        val segment = X86Segment(pc, block.end, block.gas)
+        if (op == 0x56u64 && target == start && delta == 0i64) {
+          steps[path.count & 3u64] = X86TraceStep(segment, 0u64, false)
+          return X86Rotation(n, maxNeed.truncU64(), maxGrowth.truncU64(), exit, taken, steps)
+        }
+        if (n < 4u64 && !jitIsHalt(op)) {
+          if ((op == 0x56u64 || op == 0x57u64) && isTarget(s, bitmap, target) && count < 15u64) {
+            steps[path.count & 3u64] = X86TraceStep(segment, block.end, true)
+            pending[count & 15u64] = X86TracePath(target, n, bytes, maxNeed, maxGrowth, delta, steps)
+            count = count +% 1u64
+          }
+          if (op != 0x56u64 && (op != 0x57u64 || isTarget(s, bitmap, target)) && count < 15u64) {
+            steps[path.count & 3u64] = X86TraceStep(segment, target, false)
+            pending[count & 15u64] = X86TracePath(block.end, n, bytes, maxNeed, maxGrowth, delta, steps)
+            count = count +% 1u64
+          }
+        }
+      }
+    }
+  }
+  NO_ROTATION
+}
+
+private fun vCharge(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &Array<U64, 4096>, gas: U64, pc: U64) {
+  aluImm(image, s, 7u64, GAS, gas)
+  val enough = branch(image, s, 3u64) // jae
+  vFlush(image, s, v, v[V_HEIGHT])
+  addr(image, s, TOP, TOP, vOffset(v, v[V_HEIGHT]))
+  exitAt(image, s, pc)
+  patch(image, s, enough, s[POS])
+  aluImm(image, s, 5u64, GAS, gas)
+}
+
+private fun compareTarget(code: &Slice<U8>, op: U64, pc: U64, end: U64): U64 {
+  val invalid = 0xffffffffffffffffu64
+  if (op < 0x10u64 || op > 0x15u64) { return invalid }
+  val invert = readByte(code, pc +% 1u64) == 0x15u64
+  val pushPc = pc +% (if (invert) { 2u64 } else { 1u64 })
+  val push = readByte(code, pushPc)
+  if (push < 0x5fu64 || push > 0x67u64) { return invalid }
+  val n = immediateSize(push)
+  val next = pushPc +% n +% 1u64
+  if (next +% 1u64 != end || readByte(code, next) != 0x57u64) { return invalid }
+  pushU64(code, pushPc, n)
+}
+
+private fun vCompareBranch(image: &mut Slice<U8>, s: &mut Array<U64, 10>, v: &mut Array<U64, 4096>,
+                           code: &Slice<U8>, op: U64, pc: U64, taken: Bool): U64 {
+  val a = vAt(v, 0u64)
+  val unary = op == 0x15u64
+  val b = if (unary) { a } else { vAt(v, 1u64) }
+  val cc = vCompareFlags(image, s, v, op, a, b)
+  val invert = readByte(code, pc +% 1u64) == 0x15u64
+  val edge = branch(image, s, if (taken != invert) { cc } else { cc ^ 1u64 })
+  vDrop(v, if (unary) { 1u64 } else { 2u64 })
+  edge
+}
+
+private fun traceGas(code: &Slice<U8>, trace: &X86Rotation, next: U64): U64 {
+  var gas = 0u64
+  for (i in next until trace.count) {
+    val segment = trace.steps[i & 3u64].segment
+    gas = gas +% segment.gas
+    if (i +% 1u64 == trace.count || segment.end != trace.steps[(i +% 1u64) & 3u64].segment.begin) { break }
+    val last = lastOpcode(code, segment.begin, segment.end)
+    if (dynamic(last) || last == 0x56u64 || last == 0x57u64) { break }
+  }
+  gas
+}
+
+private fun emitBlock(image: &mut Slice<U8>, s: &mut Array<U64, 10>, code: &Slice<U8>,
+                      table: &Slice<U64>, entries: &Slice<U32>, patches: &mut Slice<U32>,
+                      bitmap: &Slice<U64>, graph: &Slice<U64>, begin: U64, block: &X86Block,
+                      direct: U64, input: U64, leaf: &X86Leaf, rotation: &X86Rotation, layout: U64): U64 {
+  endbr(image, s)
+  val loop = loopRecurrence(s, code, table, bitmap, begin, block)
+  emitLoopRecurrence(image, s, loop)
+  val badStack = vStackGuard(image, s, block)
+  val carry = jitLayoutCount(layout)
+  var wide: Array<U64, 6> = [0u64; 6]
+  val entry = guardX86Widths(image, s, input, if (carry == 0u64) { block.need } else { carry }, wide)
+  var carryAt = 0u64
+  var badCarryStack = 0u64
+  if (carry != 0u64) {
+    vTransferEntry(image, s, layout, entry, true)
+    val skip = branch(image, s, 16u64)
+    carryAt = s[POS]
+    badCarryStack = vStackGuard(image, s, block)
+    patch(image, s, skip, s[POS])
+  }
+  var badGas = 0u64
+  if (block.gas != 0u64) {
+    aluImm(image, s, 7u64, GAS, block.gas)
+    badGas = branch(image, s, CC_B)
+    aluImm(image, s, 5u64, GAS, block.gas)
+  }
+  var v: Array<U64, 4096> = [0u64; 4096]
+  vReset(v, block.need, block.need, entry)
+  vEntryRegs(v, layout)
+  var pc = begin
+  var credit = block.gas
+  var end = block.end
+  var ended = false
+  var leafIndex = 0u64
+  var rotationIndex = 0u64
+  var repeated = false
+  val scalar = (entry & JIT_CFG_UNKNOWN) != JIT_CFG_UNKNOWN
+  val unroll = rotation.count == 0u64 && loop.kind == 0u64 && direct == begin && block.delta == 0i64 &&
+               readByte(code, block.end -% 1u64) == 0x57u64 && block.end -% begin <= 48u64 &&
+               scalar
+  for (i in 0u64 until (BLOCK_OPS *% 2u64)) {
+    if (pc >= end || s[FAILED] != 0u64) { break }
+    val op = readByte(code, pc)
+    val info = opInfo(table, op)
+    val pops = (info >> 16u64) & 255u64
+    val pushes = (info >> 44u64) & 31u64
+    val cost = info & 65535u64
+    credit = credit -% cost
+    val conditional = if (!unroll) { compareTarget(code, op, pc, end) } else { s[CODE_LEN] }
+    if (isTarget(s, bitmap, conditional) && rotation.count == 0u64) {
+      val untaken = vCompareBranch(image, s, v, code, op, pc, false)
+      vLink(image, s, v, entries, patches, graph, conditional)
+      patch(image, s, untaken, s[POS])
+      vLink(image, s, v, entries, patches, graph, end)
+      ended = true
+      break
+    } else if ((op == 0x57u64 || isTarget(s, bitmap, conditional)) && rotationIndex < rotation.count) {
+      val taken = if (rotationIndex == 0u64) { rotation.taken } else { rotation.steps[(rotationIndex -% 1u64) & 3u64].taken }
+      val exit = if (rotationIndex == 0u64) { rotation.exit } else { rotation.steps[(rotationIndex -% 1u64) & 3u64].exit }
+      var body = 0u64
+      if (op == 0x57u64) {
+        vTest(image, s, v, vAt(v, 1u64), 0u64, RDX, RCX)
+        body = branch(image, s, if (taken) { CC_NE } else { CC_E })
+        vDrop(v, 2u64)
+      } else {
+        body = vCompareBranch(image, s, v, code, op, pc, taken)
+        pc = end -% 1u64
+        credit = 0u64
+      }
+      vLink(image, s, v, entries, patches, graph, exit)
+      patch(image, s, body, s[POS])
+    } else if (op == 0x56u64 && rotationIndex != 0u64 && rotationIndex == rotation.count && scalar && !repeated) {
+      vDrop(v, 1u64)
+      vCharge(image, s, v, block.gas, begin)
+      credit = block.gas
+      end = block.end
+      pc = begin -% 1u64
+      rotationIndex = 0u64
+      repeated = true
+    } else if (op == 0x56u64 && (leafIndex < leaf.count || rotationIndex < rotation.count) && pc +% 1u64 == end) {
+      vDrop(v, 1u64)
+    } else if (op == 0x57u64 && unroll && !repeated) {
+      vTest(image, s, v, vAt(v, 1u64), 0u64, RDX, RCX)
+      val taken = branch(image, s, CC_NE)
+      vDrop(v, 2u64)
+      vLink(image, s, v, entries, patches, graph, pc +% 1u64)
+      patch(image, s, taken, s[POS])
+      vCharge(image, s, v, block.gas, begin)
+      repeated = true
+      credit = block.gas
+      pc = begin -% 1u64
+    } else if (op == 0x56u64 || op == 0x57u64) {
+      val value = vAt(v, 0u64)
+      val target = if (rotationIndex != 0u64) { begin } else if (leafIndex != 0u64) { leaf.continuation }
+                   else if (vExact(v, value)) { v[vField(value, 4u64) & 4095u64] } else { direct }
+      if (isTarget(s, bitmap, target)) {
+        vDirectJump(image, s, v, entries, patches, graph, op, pc, target)
+      } else {
+        val tos = vOffset(v, v[V_HEIGHT])
+        vFlush(image, s, v, v[V_HEIGHT])
+        emitJump(image, s, entries, patches, bitmap, op, pc, tos, tos -% pops *% 32u64, target, cost)
+      }
+      ended = true
+    } else if ((op == 0xf3u64 || op == 0xfdu64) && vReturn(image, s, v, op, pc, credit +% cost)) {
+      ended = true
+    } else if (op == 0u64) {
+      vFlush(image, s, v, v[V_HEIGHT])
+      imm(image, s, RAX, 1u64)
+      store(image, s, FRAME, F_HALT, RAX)
+      addr(image, s, TOP, TOP, vOffset(v, v[V_HEIGHT]))
+      exitAt(image, s, pc)
+      ended = true
+    } else if (op >= 0x5fu64 && op <= 0x7fu64) {
+      val id = vLiteral(v, code, pc, immediateSize(op))
+      vPush(v, id)
+    } else if (op >= 0x80u64 && op <= 0x8fu64) {
+      val id = vAt(v, op -% 0x80u64)
+      vPush(v, id)
+    } else if (op >= 0x90u64 && op <= 0x9fu64) {
+      val top = (v[V_HEIGHT] -% 1u64) & 255u64
+      val other = (top -% (op -% 0x8fu64)) & 255u64
+      val id = v[top]
+      v[top] = v[other]
+      v[other] = id
+    } else if (op == 0x50u64) {
+      vDrop(v, 1u64)
+    } else if (op == 0x35u64 || (op >= 0x51u64 && op <= 0x53u64)) {
+      val offset = vAt(v, 0u64)
+      val forwarded = op == 0x51u64 && vExact(v, offset) && vStoredWord(v, v[vField(offset, 4u64) & 4095u64]) != V_NONE
+      val window = if (op <= 0x51u64 && !forwarded) { narrowLoad(code, pc, end) } else { FULL_LOAD }
+      val mac = op == 0x51u64 && !forwarded && pc +% 2u64 < end &&
+                readByte(code, pc +% 1u64) == 0x02u64 && readByte(code, pc +% 2u64) == 0x01u64 &&
+                vSignedBits(v, vAt(v, 1u64)) <= 64u64
+      vMemory(image, s, v, op, pc, credit +% cost, window, mac)
+      if (window.end != 0u64) {
+        credit = credit -% (opInfo(table, readByte(code, pc +% 1u64)) & 65535u64)
+        pc = window.end -% 1u64
+        credit = credit -% (opInfo(table, readByte(code, pc)) & 65535u64)
+      }
+    } else if (op == 0x38u64 || op == 0x58u64) {
+      val id = vConstant(v, if (op == 0x38u64) { s[CODE_LEN] } else { pc })
+      vPush(v, id)
+    } else if (op == 0x36u64 || op == 0x59u64 || op == 0x5au64 || envIndex(op) < 13u64) {
+      val index = envIndex(op)
+      val bits = if (index < 13u64) { 256u64 } else { 64u64 }
+      val id = vNew(v, bits, V_REGISTER, 0u64)
+      val regs = vAllocate(image, s, v, id, bits)
+      if (index < 13u64) {
+        load(image, s, RCX, FRAME, F_ENV)
+        for (limb in 0u64 until 4u64) {
+          load(image, s, RAX, RCX, index *% 32u64 +% limb *% 8u64)
+          vSet(image, s, regs, limb, RAX)
+        }
+      } else {
+        if (op == 0x36u64) { load(image, s, RAX, FRAME, F_INPUT_LEN) }
+        else if (op == 0x59u64) { move(image, s, RAX, MSIZE) }
+        else { addr(image, s, RAX, GAS, credit) }
+        vSet(image, s, regs, 0u64, RAX)
+      }
+      vPush(v, id)
+    } else if (op == 0x54u64 && (v[vField(vAt(v, 0u64), 1u64) & 4095u64] & 255u64) != V_MEMORY) {
+      vWarmLoad(image, s, v, pc, info, credit +% cost)
+    } else if (op != 0x5bu64) {
+      val alu = (op >= 1u64 && op <= 3u64) || (op >= 0x10u64 && op <= 0x19u64)
+      val constantOp = op == 0x0bu64 || (op >= 0x1au64 && op <= 0x1du64)
+      val emitted = if ((op == 1u64 || op == 0x1bu64) && vAddressAlu(image, s, v, code, op, pc, end, credit +% cost)) { true }
+                    else if (alu) { vAlu(image, s, v, op, pc, credit +% cost, op == 1u64 && readByte(code, pc -% 1u64) == 0x02u64) }
+                    else if (constantOp) {
+                      if (vConstOp(image, s, v, op)) { true }
+                      else if (op == 0x0bu64) { vSignextend(image, s, v); true }
+                      else { vScalarBit(image, s, v, op) }
+                    }
+                    else if (op >= 4u64 && op <= 7u64) {
+                      if (!vScalarDiv(image, s, v, op, pc, credit +% cost)) { vDivRem(image, s, v, op) }
+                      true
+                    }
+                    else if (op == 0x20u64) { vKeccak(image, s, v, code, pc, credit +% cost) }
+                    else if (op == 0x37u64) { vCalldataCopy(image, s, v, pc, credit +% cost) }
+                    else { false }
+      if (!emitted) {
+        val tos = vOffset(v, v[V_HEIGHT])
+        val height = v[V_HEIGHT] -% pops +% pushes
+        val aBits = if (pops != 0u64) { vWordBits(v, vAt(v, 0u64)) } else { 256u64 }
+        val bBits = if (pops >= 2u64) { vWordBits(v, vAt(v, 1u64)) } else { 256u64 }
+        if (op == 0x37u64 || op == 0x39u64 || op == 0x5eu64) { vInvalidateCopy(v) }
+        vFlush(image, s, v, v[V_HEIGHT])
+        if (op == 2u64) { multiply(image, s, tos -% 32u64, tos -% 64u64, aBits, bBits) }
+        else if (op == 0x20u64 && s[KECCAK32] != 0u64) {
+          pairKeccak(image, s, code, table, entries, patches, pc, tos)
+          keccakFast(image, s, tos, pc, info, cost)
+        } else if (op == 0x54u64 || op == 0x55u64) {
+          warmStorage(image, s, op, pc, tos, info, cost)
+        } else if (op >= 0xa0u64 && op <= 0xa4u64) {
+          smallLog(image, s, op, pc, tos, info, cost)
+        } else if (op == 0xf3u64 || op == 0xfdu64) {
+          terminalMemory(image, s, op, pc, tos, info, cost)
+        } else { helper(image, s, op, pc, tos, info, cost) }
+        if (jitIsHalt(op)) {
+          addr(image, s, TOP, TOP, vOffset(v, height))
+          exitAt(image, s, pc)
+          ended = true
+        } else {
+          vRestart(v, height)
+        }
+      }
+    }
+    pc = pc +% 1u64 +% immediateSize(op)
+    if (pc == end && leafIndex < leaf.count) {
+      val segment = leaf.segments[leafIndex & 3u64]
+      vCharge(image, s, v, segment.gas, segment.begin)
+      leafIndex = leafIndex +% 1u64
+      pc = segment.begin
+      end = segment.end
+      credit = segment.gas
+    } else if (pc == end && rotationIndex < rotation.count) {
+      val segment = rotation.steps[rotationIndex & 3u64].segment
+      if (credit == 0u64) {
+        credit = traceGas(code, rotation, rotationIndex)
+        vCharge(image, s, v, credit, segment.begin)
+      }
+      rotationIndex = rotationIndex +% 1u64
+      pc = segment.begin
+      end = segment.end
+    }
+  }
+  if (!ended) { vLink(image, s, v, entries, patches, graph, block.end) }
+  val slow = s[POS]
+  if (badGas != 0u64) { patch(image, s, badGas, slow) }
+  if (badCarryStack != 0u64) {
+    patch(image, s, badCarryStack, slow)
+    vTransferEntry(image, s, layout, entry, false)
+  }
+  patch(image, s, badStack, s[POS])
+  for (i in 0u64 until 6u64) {
+    val miss = wide[i % 6u64]
+    if (miss != 0u64) { patch(image, s, miss, s[POS]) }
+  }
+  exitAt(image, s, begin)
+  carryAt
+}
+
+// Returns the block count in the high word and the image byte count in the
+// low word, or zero when the image or scratch buffers cannot hold the program.
+@noabort(strict)
+export fun evmJitCompileX86(code: &Slice<U8>, table: &Slice<U64>,
+                            image: &mut Slice<U8>, entries: &mut Slice<U32>,
+                            jumps: &mut Slice<U32>, bitmap: &mut Slice<U64>,
+                            patches: &mut Slice<U32>, graph: &mut Slice<U64>, features: U64): U64 {
+  if (code.len <= 33u64 || code.len > 49185u64 || table.len < 256u64 ||
+      image.len > 0x7fffffffu64) { return 0u64 }
+  val len = code.len - 33u64
+  val bitmapLength = (len +% 63u64) >> 6u64
+  if (entries.len < len || jumps.len < len || bitmap.len < bitmapLength || graph.len < len *% 2u64) { return 0u64 }
+  var s: Array<U64, 10> = [0u64; 10]
+  s[CODE_LEN] = len
+  s[FEATURES] = features
+  for (i in 0u64 until len) {
+    writeOffset(entries, i, 0u64)
+    writeOffset(jumps, i, 0u64)
+    jitCfgWrite(graph, len +% i, 0u64)
+  }
+  for (i in 0u64 until bitmapLength) {
+    if (i < bitmap.len) { bitmap[i] = 0u64 }
+  }
+  var blocks = 0u64
+  var pc = 0u64
+  for (scan in 0u64 until len) {
+    if (pc >= len) { break }
+    val op = readByte(code, pc)
+    if (supported(op)) {
+      val block = analyze(code, table, pc, len)
+      if (block.end <= pc) { return 0u64 }
+      writeOffset(entries, pc, 1u64)
+      val (_, direct, _) = jitCfgTransfer(code, table, pc, block.end, len, JIT_CFG_UNKNOWN)
+      jitCfgWrite(graph, pc, if (direct < len) { direct } else { len })
+      val index = pc >> 6u64
+      if (op == 0x5bu64 && index < bitmap.len) {
+        bitmap[index] = bitmap[index] | (1u64 << (pc & 63u64))
+      }
+      blocks = blocks +% 1u64
+      pc = block.end
+    } else { pc = pc +% 1u64 }
+  }
+  if (blocks == 0u64) { return 0u64 }
+  propagateX86Widths(s, code, table, entries, bitmap, graph)
+  pc = 0u64
+  for (scan in 0u64 until len) {
+    if (pc >= len) { break }
+    if (readOffset(entries, pc) != 0u64) {
+      val block = analyze(code, table, pc, len)
+      val loop = loopRecurrence(s, code, table, bitmap, pc, block)
+      if (loop.kind == 0u64) {
+        val layout = vCarryLayout(jitCfgRead(graph, len +% pc), block.need, (features & 1u64) != 0u64)
+        jitCfgWrite(graph, pc, jitCfgRead(graph, pc) | (layout << 16u64))
+      }
+      pc = block.end
+    } else { pc = pc +% 1u64 }
+  }
+  abi(image, s)
+  if ((features & 1u64) != 0u64) {
+    pc = 0u64
+    for (scan in 0u64 until len) {
+      if (pc >= len) { break }
+      val op = readByte(code, pc)
+      if (op == 0x20u64) { keccakSubs(image, s); break }
+      pc = pc +% 1u64 +% immediateSize(op)
+    }
+  }
+  pc = 0u64
+  for (scan in 0u64 until len) {
+    if (pc >= len || s[FAILED] != 0u64) { break }
+    if (readOffset(entries, pc) != 0u64) {
+      val block = analyze(code, table, pc, len)
+      val descriptor = jitCfgRead(graph, pc)
+      val dest = descriptor & GRAPH_PC_MASK
+      var leaf = NO_LEAF
+      var rotation = NO_ROTATION
+      var region = block
+      if (isTarget(s, bitmap, dest) && lastOpcode(code, pc, block.end) == 0x57u64 &&
+          loopRecurrence(s, code, table, bitmap, pc, block).kind == 0u64) {
+        rotation = rotationPath(s, code, table, entries, graph, bitmap, pc, block, dest, true)
+        if (rotation.count == 0u64) { rotation = rotationPath(s, code, table, entries, graph, bitmap, pc, block, dest, false) }
+        if (rotation.count != 0u64) { region = X86Block(block.end, block.gas, rotation.need, rotation.growth, block.delta) }
+      } else if (isTarget(s, bitmap, dest)) {
+        leaf = leafRegion(s, code, table, bitmap, pc, block, dest)
+        if (leaf.count != 0u64) { region = X86Block(block.end, block.gas, leaf.need, leaf.growth, block.delta) }
+      }
+      writeOffset(entries, pc, s[POS])
+      if (isTarget(s, bitmap, pc)) { writeOffset(jumps, pc, s[POS]) }
+      val carryAt = emitBlock(image, s, code, table, entries, patches, bitmap, graph, pc, region,
+                              dest, jitCfgRead(graph, len +% pc), leaf, rotation, (descriptor >> 16u64) & GRAPH_PC_MASK)
+      jitCfgWrite(graph, pc, descriptor | (carryAt << 32u64))
+      pc = block.end
+    } else { pc = pc +% 1u64 }
+  }
+  for (i in 0u64 until s[PATCHES]) {
+    val at = i *% 2u64
+    val destination = readOffset(patches, at +% 1u64)
+    val target = if (destination >= CARRY_PATCH) {
+      jitCfgRead(graph, destination -% CARRY_PATCH) >> 32u64
+    } else { readOffset(entries, destination) }
+    if (target <= 1u64) { return 0u64 }
+    patch(image, s, readOffset(patches, at), target)
+  }
+  if (s[FAILED] != 0u64) { return 0u64 }
+  (blocks << 32u64) | s[POS]
+}

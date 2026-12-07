@@ -1,1 +1,1 @@
-a28cb5ee clever 0.2.1 (main: modules, HW Keccak, PQ NEON SIMD, 4x64 carry chains)
+a48eafac clever 0.2.3 (tag v0.2.3: x86-64 BMI2+ADX limbs, AVX-512 vectors, four-state Keccak, preserve_none @musttail)

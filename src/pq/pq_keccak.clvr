@@ -1,4 +1,4 @@
-// From clever-pq-turbo at 38dd33c.
+// From clever-pq at 2566f84 (cleverlang/clever-pq PR #3), adapted for the EVM.
 // Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See pq-license.txt.
 
@@ -6,9 +6,9 @@ package evm
 
 // FIPS 202 Keccak-f[1600], SHA3-256, SHA3-512, SHAKE128, SHAKE256.
 //
-// The compiler intrinsics select the ARMv8.2 SHA-3 permutation on native C.
-// Their portable reference body is used by Wasm and by C without SHA-3 support.
-// Both mutable secret-state arguments keep their original labels.
+// The compiler selects the native ARM SHA-3 or x86 AVX implementation when available.
+// Wasm and C without hardware support use the portable reference permutation.
+// Mutable secret-state arguments keep their original labels.
 
 private const KECCAK_RC: Array<U64, 24> = [
   0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64,
@@ -265,32 +265,12 @@ fun keccakF1600x2(s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>) {
   keccakP1600x2(s0, s1)
 }
 
-inline fun keccakF1600x4(
-  s0: &mut Array<U64, 25>,
-  s1: &mut Array<U64, 25>,
-  s2: &mut Array<U64, 25>,
-  s3: &mut Array<U64, 25>
-) {
-  keccakF1600x2(s0, s1)
-  keccakF1600x2(s2, s3)
-}
-
 fun keccakF1600Secret(s: &mut Array<Secret<U64>, 25>) {
   keccakP1600(s)
 }
 
 fun keccakF1600x2Secret(s0: &mut Array<Secret<U64>, 25>, s1: &mut Array<Secret<U64>, 25>) {
   keccakP1600x2(s0, s1)
-}
-
-inline fun keccakF1600x4Secret(
-  s0: &mut Array<Secret<U64>, 25>,
-  s1: &mut Array<Secret<U64>, 25>,
-  s2: &mut Array<Secret<U64>, 25>,
-  s3: &mut Array<Secret<U64>, 25>
-) {
-  keccakF1600x2Secret(s0, s1)
-  keccakF1600x2Secret(s2, s3)
 }
 
 // ---- Public streaming absorb & block squeeze (0 trap sites under @noabort(strict)) ----
@@ -414,22 +394,31 @@ inline fun shake128Block3(
   }
 }
 
-inline fun shake128Block4(
-  s0: &mut Array<U64, 25>,
-  s1: &mut Array<U64, 25>,
-  s2: &mut Array<U64, 25>,
-  s3: &mut Array<U64, 25>,
-  out0: &mut Array<U8, 168>,
-  out1: &mut Array<U8, 168>,
-  out2: &mut Array<U8, 168>,
-  out3: &mut Array<U8, 168>
+// The four states share rho. Each coordinate is the last two seed bytes in little-endian order.
+inline fun shake128Start34x4(
+  s: &mut Array<U64, 100>, rho: &Array<U8, 32>, c0: U16, c1: U16, c2: U16, c3: U16
 ) {
-  keccakF1600x4(s0, s1, s2, s3)
+  s.fill(0u64)
+  for (i in 0u64 until 4u64) {
+    Vec<U64, 4>.splat(rho.loadLe64(8u64 * i)).store(s, 4u64 * i)
+  }
+  Vec<U64, 4>(c0.toU64() | 0x1F0000u64, c1.toU64() | 0x1F0000u64,
+              c2.toU64() | 0x1F0000u64, c3.toU64() | 0x1F0000u64).store(s, 16u64)
+  Vec<U64, 4>.splat(0x8000000000000000u64).store(s, 80u64)
+}
+
+inline fun shake128Block4(
+  s: &mut Array<U64, 100>,
+  out0: &mut Array<U8, 168>, out1: &mut Array<U8, 168>,
+  out2: &mut Array<U8, 168>, out3: &mut Array<U8, 168>
+) {
+  keccakP1600x4(s)
   for (i in 0u64 until 21u64) {
-    out0.storeLe64(8u64 * i, s0[i])
-    out1.storeLe64(8u64 * i, s1[i])
-    out2.storeLe64(8u64 * i, s2[i])
-    out3.storeLe64(8u64 * i, s3[i])
+    val lane = Vec<U64, 4>.load(s, 4u64 * i)
+    out0.storeLe64(8u64 * i, lane.lane(0))
+    out1.storeLe64(8u64 * i, lane.lane(1))
+    out2.storeLe64(8u64 * i, lane.lane(2))
+    out3.storeLe64(8u64 * i, lane.lane(3))
   }
 }
 
@@ -527,34 +516,30 @@ fun shake256FinalSecret(s: &mut Array<Secret<U64>, 25>, pos0: U64) {
   s[16] = s[16] ^ 0x8000000000000000u64
 }
 
-// SHA3-512 over secret input of length <= 71 (e.g. 33 bytes for ML-KEM KeyGen, 64 bytes for Encaps/Decaps).
-fun sha3_512Secret(out: &mut Array<Secret<U8>, 64>, msg: &Slice<Secret<U8>>) {
+// ML-KEM G consumes either d || k or two 32-byte strings, both within one
+// SHA3-512 rate block. Absorb complete words and place the padding directly.
+fun sha3_512Secret33(out: &mut Array<Secret<U8>, 64>, in0: &Array<Secret<U8>, 32>, tag: U8) {
   var s: Array<Secret<U64>, 25> = [0u64; 25]
-  var pos = 0u64
-  var off = 0u64
-  val n = msg.len
-  for (k in 0u64 until n) {
-    if (off < n) {
-      val byte = msg[off].toU64()
-      val lane = pos >> 3
-      val sh = ((pos & 7u64) << 3).truncU32()
-      if (lane < 9u64) {
-        s[lane] = s[lane] ^ (byte << sh)
-      }
-      pos = pos +% 1u64
-      if (pos >= 72u64) {
-        keccakF1600Secret(s)
-        pos = 0u64
-      }
-      off = off +% 1u64
-    }
+  for (i in 0u64 until 4u64) {
+    s[i] = in0.loadLe64(8u64 * i)
   }
-  val lane = pos >> 3
-  val sh = ((pos & 7u64) << 3).truncU32()
-  if (lane < 9u64) {
-    s[lane] = s[lane] ^ (0x06u64 << sh)
+  s[4] = tag.toU64() | 0x0600u64
+  s[8] = 0x8000000000000000u64
+  keccakF1600Secret(s)
+  for (i in 0u64 until 8u64) {
+    out.storeLe64(8u64 * i, s[i])
   }
-  s[8] = s[8] ^ 0x8000000000000000u64
+}
+
+fun sha3_512Secret64(
+  out: &mut Array<Secret<U8>, 64>, in0: &Array<Secret<U8>, 32>, in1: &Array<Secret<U8>, 32>
+) {
+  var s: Array<Secret<U64>, 25> = [0u64; 25]
+  for (i in 0u64 until 4u64) {
+    s[i] = in0.loadLe64(8u64 * i)
+    s[i + 4u64] = in1.loadLe64(8u64 * i)
+  }
+  s[8] = 0x8000000000000006u64
   keccakF1600Secret(s)
   for (i in 0u64 until 8u64) {
     out.storeLe64(8u64 * i, s[i])
@@ -631,6 +616,42 @@ inline fun shake256Block2Secret(
   for (i in 0u64 until 17u64) {
     out0.storeLe64(8u64 * i, s0[i])
     out1.storeLe64(8u64 * i, s1[i])
+  }
+}
+
+// ML-KEM and ML-DSA each use consecutive nonces within a batch.
+inline fun shake256StartSecret33x4(s: &mut Array<Secret<U64>, 100>, seed: &Array<Secret<U8>, 32>, nonce: U8) {
+  s.fill(0u64)
+  for (i in 0u64 until 4u64) {
+    Vec<U64, 4>.splat(seed.loadLe64(8u64 * i)).store(s, 4u64 * i)
+  }
+  val nonces = Vec<U64, 4>(nonce.toU64(), (nonce +% 1u8).toU64(), (nonce +% 2u8).toU64(), (nonce +% 3u8).toU64())
+  (nonces | Vec<U64, 4>.splat(0x1F00u64)).store(s, 16u64)
+  Vec<U64, 4>.splat(0x8000000000000000u64).store(s, 64u64)
+}
+
+inline fun shake256StartSecret66x4(s: &mut Array<Secret<U64>, 100>, seed: &Array<Secret<U8>, 64>, nonce: U16) {
+  s.fill(0u64)
+  for (i in 0u64 until 8u64) {
+    Vec<U64, 4>.splat(seed.loadLe64(8u64 * i)).store(s, 4u64 * i)
+  }
+  val nonces = Vec<U64, 4>(nonce.toU64(), (nonce +% 1u16).toU64(), (nonce +% 2u16).toU64(), (nonce +% 3u16).toU64())
+  (nonces | Vec<U64, 4>.splat(0x1F0000u64)).store(s, 32u64)
+  Vec<U64, 4>.splat(0x8000000000000000u64).store(s, 64u64)
+}
+
+inline fun shake256Block4Secret(
+  s: &mut Array<Secret<U64>, 100>,
+  out0: &mut Array<Secret<U8>, 136>, out1: &mut Array<Secret<U8>, 136>,
+  out2: &mut Array<Secret<U8>, 136>, out3: &mut Array<Secret<U8>, 136>
+) {
+  keccakP1600x4(s)
+  for (i in 0u64 until 17u64) {
+    val lane = Vec<U64, 4>.load(s, 4u64 * i)
+    out0.storeLe64(8u64 * i, lane.lane(0))
+    out1.storeLe64(8u64 * i, lane.lane(1))
+    out2.storeLe64(8u64 * i, lane.lane(2))
+    out3.storeLe64(8u64 * i, lane.lane(3))
   }
 }
 

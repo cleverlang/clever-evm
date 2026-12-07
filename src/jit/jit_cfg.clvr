@@ -9,6 +9,10 @@ private const CFG_WIDTHS: Array<U64, 16> = [
   0u64, 1u64, 8u64, 16u64, 24u64, 32u64, 40u64, 48u64,
   56u64, 63u64, 64u64, 80u64, 96u64, 112u64, 128u64, 256u64
 ]
+private const CFG_I32: U64 = 257u64
+private const CFG_I64: U64 = 258u64
+private const CFG_I32_TAG: U64 = 13u64
+private const CFG_I64_TAG: U64 = 14u64
 
 inline fun jitCfgRead(graph: &Slice<U64>, at: U64): U64 {
   if (at >= graph.len) { return 0u64 }
@@ -22,14 +26,35 @@ inline fun jitCfgWrite(graph: &mut Slice<U64>, at: U64, value: U64) {
 private inline fun cfgTag(facts: U64, depth: U64): U64 =
   (facts >> ((depth *% 4u64) & 63u64)) & 15u64
 
-private fun cfgEncodeWidth(bits: U64): U64 {
-  for (tag in 0u64 until 15u64) {
-    if (bits <= CFG_WIDTHS[tag & 15u64]) { return tag }
+private fun cfgWidth(tag: U64, signed: Bool): U64 {
+  if (signed && tag >= 12u64) { return if (tag == 12u64) { 128u64 } else { 256u64 } }
+  CFG_WIDTHS[tag & 15u64]
+}
+
+private fun cfgEncodeWidth(bits: U64, signed: Bool): U64 {
+  if (signed && bits == CFG_I32) { return CFG_I32_TAG }
+  if (signed && bits == CFG_I64) { return CFG_I64_TAG }
+  for (tag in 0u64 until (if (signed) { CFG_I32_TAG } else { 15u64 })) {
+    if (bits <= cfgWidth(tag, signed)) { return tag }
   }
   15u64
 }
 
+private fun cfgJoinTag(a: U64, b: U64): U64 {
+  val lo = cfgMin(a, b)
+  val hi = cfgMax(a, b)
+  if (hi < CFG_I32_TAG || hi == 15u64 || lo >= CFG_I32_TAG) { return hi }
+  if (lo >= 10u64) { return 15u64 }
+  if (hi == CFG_I32_TAG && lo > 4u64) { return CFG_I64_TAG }
+  hi
+}
+
 fun jitCfgJoin(graph: &mut Slice<U64>, at: U64, incoming: U64): Bool {
+  jitCfgJoinWidths(graph, at, incoming, false)
+}
+
+fun jitCfgJoinWidths(graph: &mut Slice<U64>, at: U64, incoming: U64, signed: Bool): Bool {
+  if (incoming == 0u64) { return false }
   val record = jitCfgRead(graph, at)
   val old = record & (JIT_CFG_REACHED | JIT_CFG_UNKNOWN)
   if (old == incoming || old == (JIT_CFG_REACHED | JIT_CFG_UNKNOWN)) { return false }
@@ -37,7 +62,8 @@ fun jitCfgJoin(graph: &mut Slice<U64>, at: U64, incoming: U64): Bool {
   if ((old & JIT_CFG_REACHED) != 0u64) {
     for (depth in 0u64 until 15u64) {
       val prev = cfgTag(old, depth)
-      val tag = jitJoinWidth(prev, cfgTag(incoming, depth))
+      val next = cfgTag(incoming, depth)
+      val tag = if (signed) { cfgJoinTag(prev, next) } else { jitJoinWidth(prev, next) }
       if (tag != cfgTag(incoming, depth)) {
         val shift = (depth *% 4u64) & 63u64
         merged = (merged & ((15u64 << shift) ^ 0xffffffffffffffffu64)) | (tag << shift)
@@ -54,6 +80,12 @@ private data CfgPredicate(val id: U64, val bits: U64, val taken: Bool)
 
 private inline fun cfgMin(a: U64, b: U64): U64 = if (a < b) { a } else { b }
 private inline fun cfgMax(a: U64, b: U64): U64 = if (a > b) { a } else { b }
+
+private fun cfgSignedBits(bits: U64): U64 =
+  if (bits == CFG_I32) { 32u64 } else if (bits == CFG_I64) { 64u64 }
+  else if (bits < 64u64) { bits +% 1u64 } else { 256u64 }
+
+private fun cfgWordBits(bits: U64): U64 = cfgMin(bits, 256u64)
 
 private fun cfgByte(code: &Slice<U8>, at: U64): U64 {
   if (at >= code.len) { return 0u64 }
@@ -73,37 +105,74 @@ private fun cfgPush(code: &Slice<U8>, pc: U64, count: U64, id: U64): CfgValue {
   CfgValue(bits, id, bits <= 64u64, literal)
 }
 
+fun jitCfgNegativeLiteral(code: &Slice<U8>, pc: U64, count: U64): Bool {
+  if (count != 32u64 || cfgByte(code, pc +% 25u64) < 128u64) { return false }
+  for (i in 1u64 until 25u64) {
+    if (cfgByte(code, pc +% i) != 255u64) { return false }
+  }
+  true
+}
+
 private fun cfgResultBits(op: U64, a: &CfgValue, b: &CfgValue): U64 {
-  val width = cfgMax(a.bits, b.bits)
+  val aw = cfgWordBits(a.bits)
+  val bw = cfgWordBits(b.bits)
+  val width = cfgMax(aw, bw)
   if (op == 0x01u64) { return cfgMin(256u64, width +% 1u64) }
-  if (op == 0x02u64) { return cfgMin(256u64, a.bits +% b.bits) }
-  if (op == 0x04u64) { return a.bits }
+  if (op == 0x02u64) { return cfgMin(256u64, aw +% bw) }
+  if (op == 0x04u64) { return aw }
   if (op == 0x06u64 || op == 0x08u64 || op == 0x09u64) {
-    return if (op == 0x06u64) { cfgMin(a.bits, b.bits) } else { 256u64 }
+    return if (op == 0x06u64) { cfgMin(aw, bw) } else { 256u64 }
   }
   if (op >= 0x10u64 && op <= 0x15u64) { return 1u64 }
-  if (op == 0x16u64) { return cfgMin(a.bits, b.bits) }
+  if (op == 0x16u64) { return cfgMin(aw, bw) }
   if (op == 0x17u64 || op == 0x18u64) { return width }
   if (op == 0x1au64) { return 8u64 }
   if (op == 0x1bu64 && a.exact) {
-    return if (a.literal >= 256u64) { 0u64 } else { cfgMin(256u64, b.bits +% a.literal) }
+    return if (a.literal >= 256u64) { 0u64 } else { cfgMin(256u64, bw +% a.literal) }
   }
-  if ((op == 0x1cu64 || (op == 0x1du64 && b.bits < 256u64)) && a.exact) {
-    return if (a.literal >= b.bits) { 0u64 } else { b.bits -% a.literal }
+  if ((op == 0x1cu64 || (op == 0x1du64 && bw < 256u64)) && a.exact) {
+    return if (a.literal >= bw) { 0u64 } else { bw -% a.literal }
   }
   if (op == 0x36u64 || (op >= 0x59u64 && op <= 0x5au64)) { return 64u64 }
   256u64
 }
 
+// The x86 emitter checks signed 64-bit arithmetic overflow before committing
+// the result. Its public entries also validate these facts for indirect edges.
+private fun cfgSignedResult(op: U64, a: &CfgValue, b: &CfgValue): U64 {
+  val sa = cfgSignedBits(a.bits)
+  val sb = cfgSignedBits(b.bits)
+  if (op == 0x0bu64) {
+    if (a.exact && a.literal >= 32u64) { return b.bits }
+    val index = if (a.exact) { a.literal } else if (a.bits <= 2u64) { 3u64 }
+                else if (a.bits <= 3u64) { 7u64 } else { 255u64 }
+    if (index <= 3u64 || sb <= 32u64) { return CFG_I32 }
+    if (index <= 7u64 || sb <= 64u64) { return CFG_I64 }
+  }
+  if (op >= 1u64 && op <= 3u64 && sa <= 64u64 && sb <= 64u64 &&
+      (op == 3u64 || a.bits > 256u64 || b.bits > 256u64)) {
+    val bounds = if (op == 2u64) { sa +% sb } else { cfgMax(sa, sb) +% 1u64 }
+    return if (bounds <= 32u64) { CFG_I32 } else { CFG_I64 }
+  }
+  if ((op == 5u64 || op == 7u64) && sa <= 64u64 && sb <= 64u64) {
+    return if (sa < 32u64) { CFG_I32 } else { CFG_I64 }
+  }
+  if (op == 0x1du64 && (b.bits > 256u64 || (a.exact && a.literal >= 192u64 && b.bits == 256u64))) {
+    val bits = if (a.exact) { cfgMax(1u64, sb -% cfgMin(sb, a.literal)) } else { sb }
+    return if (bits <= 32u64) { CFG_I32 } else { CFG_I64 }
+  }
+  cfgResultBits(op, a, b)
+}
+
 // When the branch establishes a < b, all surviving aliases of a fit b's width.
-private fun cfgPack(stack: &Array<CfgValue, 128>, height: U64, predicate: &CfgPredicate, taken: Bool): U64 {
+private fun cfgPack(stack: &Array<CfgValue, 128>, height: U64, predicate: &CfgPredicate, taken: Bool, signed: Bool): U64 {
   var facts = JIT_CFG_REACHED
   for (depth in 0u64 until 15u64) {
     val value = stack[(height -% 1u64 -% depth) & 127u64]
-    val bits = if (taken == predicate.taken && value.id == predicate.id) {
-      cfgMin(value.bits, predicate.bits)
+    val bits = if (taken == predicate.taken && value.id == predicate.id && predicate.bits < 256u64) {
+      cfgMin(cfgWordBits(value.bits), predicate.bits)
     } else { value.bits }
-    facts = facts | (cfgEncodeWidth(bits) << ((depth *% 4u64) & 63u64))
+    facts = facts | (cfgEncodeWidth(bits, signed) << ((depth *% 4u64) & 63u64))
   }
   facts
 }
@@ -112,10 +181,17 @@ private fun cfgPack(stack: &Array<CfgValue, 128>, height: U64, predicate: &CfgPr
 // has its own identity and DUP/SWAP retain identities, including at branches.
 fun jitCfgTransfer(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
                    end: U64, len: U64, input: U64): (U64, U64, U64) {
+  jitCfgTransferWidths(code, table, begin, end, len, input, false)
+}
+
+fun jitCfgTransferWidths(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
+                         end: U64, len: U64, input: U64, signed: Bool): (U64, U64, U64) {
   var stack: Array<CfgValue, 128> = [CfgValue(256u64, 0u64, false, 0u64); 128]
   var height = 64u64
   for (depth in 0u64 until 15u64) {
-    val bits = CFG_WIDTHS[cfgTag(input, depth)]
+    val tag = cfgTag(input, depth)
+    val bits = if (signed && tag == CFG_I32_TAG) { CFG_I32 }
+               else if (signed && tag == CFG_I64_TAG) { CFG_I64 } else { cfgWidth(tag, signed) }
     stack[(63u64 -% depth) & 127u64] = CfgValue(bits, depth +% 1u64, bits == 0u64, 0u64)
   }
   var pc = begin
@@ -132,15 +208,17 @@ fun jitCfgTransfer(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
       val b = stack[(height -% 2u64) & 127u64]
       val target = if (a.exact) { a.literal } else { len }
       if (op == 0x56u64) {
-        return (0u64, target, cfgPack(stack, height -% 1u64, predicate, !predicate.taken))
+        return (0u64, target, cfgPack(stack, height -% 1u64, predicate, !predicate.taken, signed))
       }
       val refine = if (b.id == condition) { predicate } else { CfgPredicate(0u64, 256u64, true) }
-      return (cfgPack(stack, height -% 2u64, refine, false),
-              target, cfgPack(stack, height -% 2u64, refine, true))
+      return (cfgPack(stack, height -% 2u64, refine, false, signed),
+              target, cfgPack(stack, height -% 2u64, refine, true, signed))
     }
     if (op >= 0x5fu64 && op <= 0x7fu64) {
       val immediate = op -% 0x5fu64
-      stack[height & 127u64] = cfgPush(code, pc, immediate, id)
+      stack[height & 127u64] = if (signed && jitCfgNegativeLiteral(code, pc, immediate)) {
+        CfgValue(CFG_I64, id, false, 0u64)
+      } else { cfgPush(code, pc, immediate, id) }
       height = height +% 1u64
       pc = pc +% immediate
     } else if (op >= 0x80u64 && op <= 0x8fu64) {
@@ -156,7 +234,7 @@ fun jitCfgTransfer(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
       val b = stack[(height -% 2u64) & 127u64]
       height = height -% ((info >> 16u64) & 255u64)
       if (pushes == 1u64) {
-        var bits = cfgResultBits(op, a, b)
+        var bits = if (signed) { cfgSignedResult(op, a, b) } else { cfgResultBits(op, a, b) }
         var literal = 0u64
         var exact = bits == 0u64
         if (op == 0x38u64 || op == 0x58u64) {
@@ -167,7 +245,7 @@ fun jitCfgTransfer(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
         if (op == 0x10u64 || op == 0x11u64) {
           val lower = if (op == 0x10u64) { a } else { b }
           val upper = if (op == 0x10u64) { b } else { a }
-          predicate = CfgPredicate(lower.id, upper.bits, true)
+          predicate = CfgPredicate(lower.id, cfgWordBits(upper.bits), true)
           condition = id
         } else if (op == 0x15u64) {
           predicate = if (a.id == condition && condition != 0u64) {
@@ -181,7 +259,7 @@ fun jitCfgTransfer(code: &Slice<U8>, table: &Slice<U64>, begin: U64,
     }
     pc = pc +% 1u64
   }
-  (cfgPack(stack, height, predicate, !predicate.taken), len, 0u64)
+  (cfgPack(stack, height, predicate, !predicate.taken, signed), len, 0u64)
 }
 
 fun jitCfgLayout(facts: U64, local: U64, need: U64): U64 {
@@ -203,4 +281,15 @@ fun jitCfgLayout(facts: U64, local: U64, need: U64): U64 {
 inline fun jitCfgEntryWidth(facts: U64, depth: U64): U64 {
   if (depth >= 15u64 || (facts & JIT_CFG_REACHED) == 0u64) { return 256u64 }
   cfgMax(1u64, CFG_WIDTHS[cfgTag(facts, depth)])
+}
+
+inline fun jitCfgEntryX86Width(facts: U64, depth: U64): U64 {
+  if (depth >= 15u64 || (facts & JIT_CFG_REACHED) == 0u64) { return 256u64 }
+  cfgMax(1u64, cfgWidth(cfgTag(facts, depth), true))
+}
+
+inline fun jitCfgEntrySigned(facts: U64, depth: U64): U64 {
+  if (depth >= 15u64 || (facts & JIT_CFG_REACHED) == 0u64) { return 0u64 }
+  val tag = cfgTag(facts, depth)
+  if (tag == CFG_I32_TAG) { 32u64 } else if (tag == CFG_I64_TAG) { 64u64 } else { 0u64 }
 }

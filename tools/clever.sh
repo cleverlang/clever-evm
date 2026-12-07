@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the pinned Clever compiler, deps/clever/clever (a build of cleverlang main at the commit
-# deps/clever/COMMIT names: CleverLang 0.2.1 or later, which reads the src/ module layout of
+# deps/clever/COMMIT names: CleverLang 0.2.3, which reads the src/ module layout of
 # clever.toml + src/<module>/), or $CLEVER_BIN if set.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)

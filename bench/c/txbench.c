@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
       *c = 0;
       p = c + 1;
     }
+    if (n < 5) { fputs("invalid account fields\n", stderr); return 2; }
     uint64_t ad[4], bal[4];
     word(fld[0], strlen(fld[0]), ad);
     word(fld[1], strlen(fld[1]), bal);
@@ -180,6 +181,7 @@ int main(int argc, char **argv) {
     *c = 0;
     p = c + 1;
   }
+  if (n < 5) { fputs("invalid transaction fields\n", stderr); return 2; }
   memset(txw, 0, sizeof txw);
   txw[1] = strtoull(t[3], NULL, 10);
   txw[2] = strcmp(t[1], "-") == 0;

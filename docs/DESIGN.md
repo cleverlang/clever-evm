@@ -40,7 +40,7 @@ any claim in this file.
 ## 2. Layers
 
 ```
-clever.toml          package evm (CleverLang 0.2.1 src/ module layout; one module per directory)
+clever.toml          package evm (CleverLang 0.2.1+ src/ module layout; one module per directory)
 src/api.clvr         the root module: the 14 exports (C ABI / Wasm), each @noabort(strict)
 src/core/            u256 (256-bit words: 4 x U64 limbs, every arithmetic/bitwise/compare op),
                      gas (memory expansion), pure (SSTORE / call gas rules), optable (generated
@@ -48,7 +48,9 @@ src/core/            u256 (256-bit words: 4 x U64 limbs, every arithmetic/bitwis
 src/crypto/          keccak (Keccak-256 on keccakP1600), secp256k1 (4x64 field, GLV, safegcd
                      inversion), bn254, bls12381 and the vendored montfield / towers /
                      weierstrass / safegcd
-src/pq/              FIPS 204 ML-DSA-44/65/87 and FIPS 203 ML-KEM-768/1024 (from clever-pq)
+src/pq/              FIPS 204 ML-DSA-44/65/87 and FIPS 203 ML-KEM-768/1024 (from clever-pq
+                     2566f84); pq_simd selects the wide (four-way SHAKE, AVX-512) or narrow
+                     kernels, both emitted by tools/clever_c.sh
 src/precompile/      EIP-2537 BLS12-381 (bls2537, mapcurve, mapconsts), EIP-4844 KZG, the
                      opt-in PQ precompiles 0x12-0x18 (pq_precomp), the PC_* status codes
 src/vm/              interp (the interpreter: one frame loop), tier1 (fused schedule), state
@@ -57,9 +59,11 @@ src/vm/              interp (the interpreter: one frame loop), tier1 (fused sche
                      7702 authorizations, calls and creates, refunds), precomp (the dispatcher
                      for 0x01-0x11 and 0x12-0x18), rlp (strict RLP), mpt (trie root), root
                      (the state root)
-src/jit/             the opt-in ARM64 Tier-2 compiler: jit_pure (encodings, ABI layout),
-                     jit_cfg (block parameters), jit_arm64 (its own entry: evmJitCompile)
-src/laws/            laws (kernel-proved), jit_laws, precomp_laws, tested (property-tested)
+src/jit/             the opt-in Tier-2 compilers: jit_pure (ARM64 encodings, ABI layout),
+                     jit_cfg (block parameters), jit_arm64 (its own entry: evmJitCompile),
+                     jit_x86_pure (x86-64 encodings) and jit_x86_64 (its own entry:
+                     evmJitCompileX86; AVX-512, BMI2/ADX and baseline x86-64 paths)
+src/laws/            laws (kernel-proved), jit_laws, precomp_laws, jit_x86_laws, tested
 
 Imports form one acyclic graph: core <- crypto <- precompile (<- pq) <- vm <- jit, the root
 module over vm, src/laws/ over all.

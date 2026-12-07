@@ -24,7 +24,7 @@ enum {
 #define AUTH_N 16384
 static uint64_t *auth, *at, *st, *tt, *ct, *ja, *jr, *fs, *ss, *logs, stk[4096], env[4 * 4200], bh[4 * 256], txw[32],
     *al, out[16], *rec, *ko, *vo, fr[FR_W], root[4];
-static uint8_t *ca, *mem, *inb, *rd, *ldata, *buf, *cdata, *kb, *vb, *ws, *lr;
+static uint8_t *ca, *mem, *inb, *rd, *ldata, *buf, *cdata, *kb, *vb, *ws;
 
 static int hexval(int c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 static size_t unhex(const char *s, size_t n, uint8_t *o) {
@@ -275,7 +275,7 @@ int main(void) {
   logs = malloc(LOG_W * 8); ca = malloc(CA_B); mem = malloc(MEM_B); inb = malloc(INB_B); rd = malloc(RD_B);
   ldata = malloc(LD_B); buf = malloc(1 << 24); cdata = malloc(1 << 24); al = malloc(8 << 20);
   rec = malloc(REC_W * 8); ko = malloc(KO_W * 8); vo = malloc(KO_W * 8); kb = malloc(KB_B); vb = malloc(VB_B);
-  ws = malloc(WS_B); lr = malloc(1); auth = malloc(24 * 8 * AUTH_N);
+  ws = malloc(WS_B); auth = malloc(24 * 8 * AUTH_N);
   static char line[1 << 26];
   while (fgets(line, sizeof line, stdin)) { run_line(line); fflush(stdout); }
   return 0;

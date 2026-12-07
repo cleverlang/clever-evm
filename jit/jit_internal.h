@@ -6,7 +6,7 @@
 enum { MAX_CODE = 49152, CACHE_SETS = 16, CACHE_WAYS = 4 };
 enum { JIT_STORAGE = 1, JIT_MULMOD = 2 };
 
-/* The instruction encoder uses these AAPCS64 offsets directly. */
+/* Both native encoders use these frame offsets directly. */
 #define FIELD_AT(field, offset) \
     _Static_assert(offsetof(CleverJitFrame, field) == offset, "JIT frame ABI " #field)
 FIELD_AT(stack, 0);
@@ -36,6 +36,9 @@ FIELD_AT(self_acct, 232);
 FIELD_AT(is_static, 240);
 FIELD_AT(keccak_fast, 248);
 FIELD_AT(halt, 256);
+#if defined(__x86_64__)
+FIELD_AT(code_len, 104);
+#endif
 #undef FIELD_AT
 _Static_assert(sizeof(CleverJitHotSlot) == 64, "JIT hot slot size");
 _Static_assert(offsetof(CleverJitHotSlot, epoch) == 0, "JIT hot slot epoch");
@@ -64,10 +67,7 @@ uint64_t clever_jit_image_build(CleverJitProgram *program, const uint8_t *table,
                                 uint32_t *patches);
 void clever_jit_image_free(CleverJitProgram *program);
 
-static inline void clever_jit_run(const CleverJitProgram *p, CleverJitFrame *frame) {
-    if (frame->pc >= p->len) return;
-    uint32_t offset = p->entries[frame->pc];
-    if (!offset) return;
+static inline void clever_jit_run_entry(const CleverJitProgram *p, CleverJitFrame *frame, uint32_t offset) {
     frame->jumps = p->jumps;
     frame->image = p->image;
     typedef void (*NativeEntry)(CleverJitFrame *, const void *);
@@ -76,6 +76,12 @@ static inline void clever_jit_run(const CleverJitProgram *p, CleverJitFrame *fra
     entry = __builtin_ptrauth_sign_unauthenticated(entry, 0, 0);
 #endif
     entry(frame, p->image + offset);
+}
+
+static inline void clever_jit_run(const CleverJitProgram *p, CleverJitFrame *frame) {
+    if (frame->pc >= p->len) return;
+    uint32_t offset = p->entries[frame->pc];
+    if (offset) clever_jit_run_entry(p, frame, offset);
 }
 
 #endif
