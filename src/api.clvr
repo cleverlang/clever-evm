@@ -1,5 +1,9 @@
 package evm
 
+import self.core.*
+import self.crypto.*
+import self.vm.*
+
 // The exports (C ABI and Wasm). Every one is @noabort(strict): it returns on every input,
 // and a buffer that is too small is a host status, never a trap.
 

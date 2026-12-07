@@ -158,7 +158,7 @@ static inline uint64_t jit_rotl64(uint64_t x, unsigned r) {
     return (x << r) | (x >> (64 - r));
 }
 
-/* Inline open-addressing probe matching src/state.clvr:tFind (no insert, prevalidated mask). */
+/* Inline open-addressing probe matching src/vm/state.clvr:tFind (no insert, prevalidated mask). */
 static inline uint64_t jit_tfind_fast(const uint8_t *st, uint64_t mask, uint64_t acct,
                                       uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3) {
     uint64_t x = (k0 ^ jit_rotl64(k2, 32) ^ (acct * UINT64_C(0x9E3779B97F4A7C15))) * UINT64_C(0xff51afd7ed558ccd);

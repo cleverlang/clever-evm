@@ -150,7 +150,7 @@ def gen_program(r):
 
 
 def gen_fused(r, base=0, ret=True):
-    # the instruction runs the Tier-1 schedule fuses (src/tier1.clvr): comparisons of DUPs and
+    # the instruction runs the Tier-1 schedule fuses (src/vm/tier1.clvr): comparisons of DUPs and
     # small pushes in front of PUSH JUMPI, DUPn [ISZERO] / OR / AND before PUSH JUMPI, the
     # dispatcher's DUP1 PUSH4 EQ PUSH JUMPI, SWAPn PUSH JUMP, POP POP JUMP, DUPn ADD MLOAD,
     # DUPn PUSH SHL; operands from a small set so the comparisons go both ways. Most jumps go

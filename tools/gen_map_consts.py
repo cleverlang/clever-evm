@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generates src/mapconsts.clvr: the RFC 9380 map-to-curve constants for BLS12-381 (the
+"""Generates src/precompile/mapconsts.clvr: the RFC 9380 map-to-curve constants for BLS12-381 (the
 simplified-SWU curves E1', E2' and the 11- and 3-isogenies to G1 and G2), taken from
 blst 0.3.16's map_to_g1.c / map_to_g2.c (the crate in the cargo registry). blst stores
 them as (k << 384) mod p, which is exactly the Montgomery form of `MontField(6, P)` (R =
 2^384), so they are copied limb for limb.
 
-    tools/gen_map_consts.py            write src/mapconsts.clvr
+    tools/gen_map_consts.py            write src/precompile/mapconsts.clvr
     tools/gen_map_consts.py --check    exit 1 when it differs
 """
 import glob
@@ -14,7 +14,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "src", "mapconsts.clvr")
+OUT = os.path.join(ROOT, "src", "precompile", "mapconsts.clvr")
 
 
 def blst_src():
@@ -87,7 +87,7 @@ def main():
     text = render()
     if "--check" in sys.argv:
         if not os.path.exists(OUT) or open(OUT).read() != text:
-            print("src/mapconsts.clvr differs from tools/gen_map_consts.py")
+            print("src/precompile/mapconsts.clvr differs from tools/gen_map_consts.py")
             sys.exit(1)
         print("map constants: ok")
         return

@@ -1,0 +1,154 @@
+package evm
+
+import self.core.*
+
+// Strict RLP (Yellow Paper Appendix B). Encoding is canonical by construction; decoding
+// accepts exactly the canonical encodings and rejects everything else:
+//   * a single byte below 0x80 must be itself, never 0x81 b
+//   * a length of at most 55 must use the short form; a long-form length has no leading
+//     zero byte and is at least 56
+//   * the item must fit the input, and a list's payload must be a sequence of items that
+//     ends exactly at the end of the payload (checked by rlpValidate)
+// Lengths are limited to 2^32 - 1 (no input that large is meaningful here).
+//
+// An item header is decoded into (status, isList, payload offset, payload length); the
+// status is 0 when canonical, else an RLP_* code.
+
+const RLP_OK: U64 = 0u64
+const RLP_EMPTY: U64 = 1u64          // no byte at the position
+const RLP_TRUNCATED: U64 = 2u64      // the header or payload runs past the end
+const RLP_NONCANON_BYTE: U64 = 3u64  // 0x81 followed by a byte below 0x80
+const RLP_NONCANON_LEN: U64 = 4u64   // long form for a length below 56, or a leading zero
+const RLP_TOO_LONG: U64 = 5u64       // a length of more than 4 bytes
+const RLP_TRAILING: U64 = 6u64       // bytes after the top item, or a list payload overrun
+const RLP_DEEP: U64 = 7u64           // nesting deeper than RLP_MAX_DEPTH
+
+const RLP_MAX_DEPTH: U64 = 64u64
+
+// the item at b[pos ..): (status, isList, payload offset, payload length)
+fun rlpHeader(b: &Slice<U8>, pos: U64): (U64, Bool, U64, U64) {
+  if (pos >= b.len) { return (RLP_EMPTY, false, 0u64, 0u64) }
+  val h = b[pos].toU64()
+  val avail = b.len - pos
+  if (h < 0x80u64) { return (RLP_OK, false, pos, 1u64) }
+  if (h <= 0xB7u64 || (h >= 0xC0u64 && h <= 0xF7u64)) {
+    val isList = h >= 0xC0u64
+    val n = if (isList) { h - 0xC0u64 } else { h - 0x80u64 }
+    if (n >= avail) { return (RLP_TRUNCATED, isList, 0u64, 0u64) }
+    if (!isList && n == 1u64 && pos + 1u64 < b.len && b[pos + 1u64] < 0x80u8) {
+      return (RLP_NONCANON_BYTE, false, 0u64, 0u64)
+    }
+    return (RLP_OK, isList, pos + 1u64, n)
+  }
+  val isList = h >= 0xF8u64
+  val ll = if (isList) { h - 0xF7u64 } else { h - 0xB7u64 }
+  if (ll > 4u64) { return (RLP_TOO_LONG, isList, 0u64, 0u64) }
+  if (ll >= avail) { return (RLP_TRUNCATED, isList, 0u64, 0u64) }
+  var n = 0u64
+  for (i in 0u64 until 4u64) {
+    if (i >= ll) { break }
+    val q = pos +% 1u64 +% i
+    if (q < b.len) { n = (n << 8) | b[q].toU64() }
+  }
+  if (pos + 1u64 < b.len && b[pos + 1u64] == 0u8) { return (RLP_NONCANON_LEN, isList, 0u64, 0u64) }
+  if (n < 56u64) { return (RLP_NONCANON_LEN, isList, 0u64, 0u64) }
+  if (n > avail - 1u64 - ll) { return (RLP_TRUNCATED, isList, 0u64, 0u64) }
+  (RLP_OK, isList, pos + 1u64 + ll, n)
+}
+
+// Checks that b[pos .. end) is exactly one canonical item, with every nested list
+// canonical too. `stk` holds the end of every open list (a depth-first walk without
+// recursion). Returns an RLP_* status.
+fun rlpValidate(b: &Slice<U8>, pos0: U64, end: U64): U64 {
+  if (end > b.len || pos0 > end) { return RLP_TRUNCATED }
+  if (end - pos0 > 0xFFFF_FFFFu64) { return RLP_TOO_LONG }
+  var stk: Array<U64, 64> = [0u64; 64]
+  var depth = 0u64
+  var pos = pos0
+  var first = true
+  // every iteration consumes at least one byte or closes a list
+  for (it in 0u64 until ((end - pos0) << 1) +% 2u64) {
+    // close every list that ends here
+    for (k in 0u64 until 64u64) {
+      if (depth == 0u64) { break }
+      val top = stk[(depth - 1u64) & 63u64]
+      if (pos < top) { break }
+      if (pos > top) { return RLP_TRAILING }
+      depth = depth - 1u64
+    }
+    if (depth == 0u64 && !first) {
+      return if (pos == end) { RLP_OK } else { RLP_TRAILING }
+    }
+    first = false
+    val limit = if (depth == 0u64) { end } else { stk[(depth - 1u64) & 63u64] }
+    if (limit > b.len) { return RLP_TRUNCATED }
+    val (s, isList, off, n) = rlpHeader(b.sub(0u64, limit), pos)
+    if (s != RLP_OK) { return s }
+    if (isList) {
+      if (depth >= RLP_MAX_DEPTH) { return RLP_DEEP }
+      stk[depth & 63u64] = off +% n
+      depth = depth + 1u64
+      pos = off
+    } else {
+      pos = off +% n
+    }
+  }
+  RLP_TRAILING
+}
+
+// ---- encoding (into out at o; each returns the new end, or T_FULL when out is too small) ----
+
+
+// a header for a payload of n bytes: short base 0x80 (string) or 0xC0 (list)
+fun rlpPutHeader(out: &mut Slice<U8>, o: U64, n: U64, base: U64): U64 {
+  if (n < 56u64) {
+    if (o >= out.len) { return T_FULL }
+    out[o] = (base +% n).truncU8()
+    return o + 1u64
+  }
+  val ll = beLen(n)
+  if (ll > 8u64 || o > out.len || out.len - o <= ll) { return T_FULL }
+  out[o] = (base +% 55u64 +% ll).truncU8()
+  for (i in 0u64 until 8u64) {
+    if (i >= ll) { break }
+    val q = o + 1u64 + i
+    if (q < out.len) { out[q] = (n >> (((ll - 1u64 - i) << 3) & 63u64)).truncU8() }
+  }
+  o + 1u64 + ll
+}
+
+// the string item for src[s .. s + n)
+fun rlpPutString(out: &mut Slice<U8>, o: U64, src: &Slice<U8>, s: U64, n: U64): U64 {
+  if (s > src.len || src.len - s < n) { return T_FULL }
+  if (n == 1u64 && src[s] < 0x80u8) {
+    if (o >= out.len) { return T_FULL }
+    out[o] = src[s]
+    return o + 1u64
+  }
+  if (n < 56u64) {
+    if (o > out.len || out.len - o < 1u64 +% n) { return T_FULL }
+    out[o] = (0x80u64 +% n).truncU8()
+    val p = o + 1u64
+    if (n <= 8u64) {
+      for (i in 0u64 until n) { out[p + i] = src[s + i] }
+    } else {
+      out.sub(p, n).copyFrom(src.sub(s, n))
+    }
+    return p + n
+  }
+  val p = rlpPutHeader(out, o, n, 0x80u64)
+  if (p == T_FULL || p > out.len || out.len - p < n) { return T_FULL }
+  out.sub(p, n).copyFrom(src.sub(s, n))
+  p + n
+}
+
+// the string item for the big-endian bytes of v without leading zeros (integers)
+fun rlpPutU256(out: &mut Slice<U8>, o: U64, v: U256): U64 {
+  var be: Array<U8, 32> = [0u8; 32]
+  be.storeBe64(0u64, v.w3)
+  be.storeBe64(8u64, v.w2)
+  be.storeBe64(16u64, v.w1)
+  be.storeBe64(24u64, v.w0)
+  val n = byteLen256(v)
+  rlpPutString(out, o, be, 32u64 -% n, n)
+}

@@ -1,0 +1,286 @@
+package evm
+
+import self.core.*
+import self.crypto.*
+
+// EIP-4844 point evaluation (precompile 0x0a): KZG over BLS12-381 with the Ethereum
+// ceremony's [tau]_2 (c-kzg 2.1.8 trusted_setup.txt, the second G2 point).
+
+const KZG_TAU_G2: Array<U8, 96> = [
+  0xb5, 0xbf, 0xd7, 0xdd, 0x8c, 0xde, 0xb1, 0x28, 0x84, 0x3b, 0xc2, 0x87, 0x23, 0x0a, 0xf3, 0x89,
+  0x26, 0x18, 0x70, 0x75, 0xcb, 0xfb, 0xef, 0xa8, 0x10, 0x09, 0xa2, 0xce, 0x61, 0x5a, 0xc5, 0x3d,
+  0x29, 0x14, 0xe5, 0x87, 0x0c, 0xb4, 0x52, 0xd2, 0xaf, 0xaa, 0xab, 0x24, 0xf3, 0x49, 0x9f, 0x72,
+  0x18, 0x5c, 0xbf, 0xee, 0x53, 0x49, 0x27, 0x14, 0x73, 0x44, 0x29, 0xb7, 0xb3, 0x86, 0x08, 0xe2,
+  0x39, 0x26, 0xc9, 0x11, 0xcc, 0xec, 0xea, 0xc9, 0xa3, 0x68, 0x51, 0x47, 0x7b, 0xa4, 0xc6, 0x0b,
+  0x08, 0x70, 0x41, 0xde, 0x62, 0x10, 0x00, 0xed, 0xc9, 0x8e, 0xda, 0xda, 0x20, 0xc1, 0xde, 0xf2]
+
+// a field element of Fp from 48 big-endian bytes at b[o ..] with the top three bits masked
+// off when `flags`; canonical or not ok
+fun blsFpAt(b: &Slice<U8>, o: U64, flags: Bool): Bls12Fp.Checked {
+  var x: Array<U8, 48> = [0u8; 48]
+  for (i in 0u64 until 48u64) {
+    val q = o +% i
+    x[i] = if (q < b.len) { b[q] } else { 0u8 }
+  }
+  if (flags) { x[0] = x[0] & 0x1Fu8 }
+  Bls12Fp.fromBytes(x)
+}
+
+// a > b as plain integers (both in Montgomery form)
+fun blsFpGreater(a: Array<U64, 6>, b: Array<U64, 6>): Bool {
+  val x = Bls12Fp.fromMont(a)
+  val y = Bls12Fp.fromMont(b)
+  for (t in 0u64 until 6u64) {
+    val i = 5u64 - t
+    if (x[i] != y[i]) { return x[i] > y[i] }
+  }
+  false
+}
+
+// a compressed G1 point (Zcash format, 48 bytes at b[o ..]): flags 0x80 compressed, 0x40
+// infinity, 0x20 the larger y; on the curve and in the order-r subgroup, or not ok
+fun blsG1Decompress(b: &Slice<U8>, o: U64): (Bool, Bls12G1.Point) {
+  if (o > b.len || b.len - o < 48u64) { return (false, Bls12G1.IDENTITY) }
+  val f = b[o]
+  if ((f & 0x80u8) == 0u8) { return (false, Bls12G1.IDENTITY) }
+  if ((f & 0x40u8) != 0u8) {
+    // the identity: no sign bit, every other bit zero
+    if ((f & 0x3Fu8) != 0u8) { return (false, Bls12G1.IDENTITY) }
+    for (i in 1u64 until 48u64) { if (b[o + i] != 0u8) { return (false, Bls12G1.IDENTITY) } }
+    return (true, Bls12G1.IDENTITY)
+  }
+  val x = blsFpAt(b, o, true)
+  if (!x.ok) { return (false, Bls12G1.IDENTITY) }
+  val rhs = Bls12Fp.add(Bls12Fp.mul(Bls12Fp.sq(x.v), x.v), Bls12G1.BM)
+  val (rok, rv) = blsFpSqrt(rhs)
+  if (!rok) { return (false, Bls12G1.IDENTITY) }
+  val ny = Bls12Fp.neg(rv)
+  val larger = (f & 0x20u8) != 0u8
+  val y = if (blsFpGreater(rv, ny) == larger) { rv } else { ny }
+  val p = Bls12G1.fromAffine(x.v, y)
+  if (!blsG1InSubgroup(x.v, y)) { return (false, Bls12G1.IDENTITY) }
+  (true, p)
+}
+
+// a compressed G2 point (96 bytes: x.c1 with the flags, then x.c0); the larger y compares
+// c1 first, then c0; on the twist and in the subgroup, or not ok
+fun blsG2Decompress(b: &Slice<U8>, o: U64): (Bool, Bls12G2.Point) {
+  if (o > b.len || b.len - o < 96u64) { return (false, Bls12G2.IDENTITY) }
+  val f = b[o]
+  if ((f & 0x80u8) == 0u8) { return (false, Bls12G2.IDENTITY) }
+  if ((f & 0x40u8) != 0u8) {
+    if ((f & 0x3Fu8) != 0u8) { return (false, Bls12G2.IDENTITY) }
+    for (i in 1u64 until 96u64) { if (b[o + i] != 0u8) { return (false, Bls12G2.IDENTITY) } }
+    return (true, Bls12G2.IDENTITY)
+  }
+  val x1 = blsFpAt(b, o, true)
+  val x0 = blsFpAt(b, o +% 48u64, false)
+  if (!x1.ok || !x0.ok) { return (false, Bls12G2.IDENTITY) }
+  val x = Bls12Fp2.join(x0.v, x1.v)
+  val rhs = Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.sq(x), x), Bls12G2.BM)
+  val r = Bls12Fp2.sqrt(rhs)
+  if (!r.ok) { return (false, Bls12G2.IDENTITY) }
+  val ny = Bls12Fp2.neg(r.v)
+  val c1 = Bls12Fp2.c1(r.v)
+  val n1 = Bls12Fp2.c1(ny)
+  val rGreater = if (Bls12Fp.eq(c1, n1)) { blsFpGreater(Bls12Fp2.c0(r.v), Bls12Fp2.c0(ny)) } else { blsFpGreater(c1, n1) }
+  val larger = (f & 0x20u8) != 0u8
+  val y = if (rGreater == larger) { r.v } else { ny }
+  val q = Bls12G2.fromAffine(x, y)
+  if (!blsG2InSubgroup(x, y)) { return (false, Bls12G2.IDENTITY) }
+  (true, q)
+}
+
+// 32 big-endian bytes at b[o ..] as a scalar below r, or not ok
+fun blsFrAt(b: &Slice<U8>, o: U64): (Bool, Array<U64, 4>) {
+  var x: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    val q = o +% i
+    x[i] = if (q < b.len) { b[q] } else { 0u8 }
+  }
+  val c = Bls12Fr.fromBytes(x)
+  (c.ok, Bls12Fr.fromMont(c.v))
+}
+
+// (r - k) mod r for k < r
+fun blsNegScalar(k: Array<U64, 4>): Array<U64, 4> {
+  var z = true
+  for (i in 0u64 until 4u64) { if (k[i] != 0u64) { z = false } }
+  var d: Array<U64, 4> = [0u64; 4]
+  if (z) { return d }
+  var bo = false
+  for (i in 0u64 until 4u64) {
+    val (v, o) = subBorrow(Bls12Fr.M[i], k[i], bo)
+    d[i] = v
+    bo = o
+  }
+  d
+}
+
+// ---- the Miller loop of a constant point of G2 ----
+// blsMillerLoop's steps (src/bls12381.clvr) depend on Q alone: for a constant Q the line
+// coefficients (c0, c1, c2) of the 68 steps (63 doublings, 5 additions) are computed at
+// compile time, 36 words a step, and the loop is the sparse products only.
+const KZG_STEPS: U32 = 68
+const KZG_XI: Array<U64, 12> = Bls12Fp2.cmont([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+const fun kzgPart(a: Array<U64, 72>, k: U32): Array<U64, 12> {
+  var r: Array<U64, 12> = [0; 12]
+  for (i in 0u32 until 12) {
+    val ix = 12 *% k +% i
+    if (ix < 72) { r[i] = a[ix] }
+  }
+  r
+}
+const fun kzgJoin6(a: Array<U64, 12>, b: Array<U64, 12>, c: Array<U64, 12>, d: Array<U64, 12>,
+  e: Array<U64, 12>, f: Array<U64, 12>): Array<U64, 72> {
+  var r: Array<U64, 72> = [0; 72]
+  for (i in 0u32 until 12) {
+    r[i] = a[i]
+    r[12 + i] = b[i]
+    r[24 + i] = c[i]
+    r[36 + i] = d[i]
+    r[48 + i] = e[i]
+    r[60 + i] = f[i]
+  }
+  r
+}
+const fun kzgC2(a: Array<U64, 12>): Array<U64, 12> = Bls12Fp2.cadd(a, a)
+const fun kzgC3(a: Array<U64, 12>): Array<U64, 12> = Bls12Fp2.cadd(Bls12Fp2.cadd(a, a), a)
+const fun kzgCSq(a: Array<U64, 12>): Array<U64, 12> = Bls12Fp2.cmul(a, a)
+// blsDblStep at compile time: (x, y, z, c0, c1, c2)
+const fun kzgCDbl(rx: Array<U64, 12>, ry: Array<U64, 12>, rz: Array<U64, 12>): Array<U64, 72> {
+  val b = kzgCSq(ry)
+  val c = kzgCSq(rz)
+  val e = kzgC2(kzgC2(Bls12Fp2.cmul(kzgC3(c), KZG_XI)))
+  val f = kzgC3(e)
+  val h = Bls12Fp2.csub(Bls12Fp2.cadd(b, c), kzgCSq(Bls12Fp2.cadd(ry, rz)))
+  val j = kzgCSq(rx)
+  val ee = kzgCSq(e)
+  val x = kzgC2(Bls12Fp2.cmul(Bls12Fp2.cmul(rx, ry), Bls12Fp2.csub(f, b)))
+  val y = Bls12Fp2.csub(kzgC2(kzgC2(kzgC3(ee))), kzgCSq(Bls12Fp2.cadd(b, f)))
+  val z = kzgC2(kzgC2(Bls12Fp2.cmul(b, h)))
+  kzgJoin6(x, y, z, h, kzgC3(j), Bls12Fp2.csub(e, b))
+}
+// blsAddStep at compile time
+const fun kzgCAdd(rx: Array<U64, 12>, ry: Array<U64, 12>, rz: Array<U64, 12>, qx: Array<U64, 12>,
+  qy: Array<U64, 12>): Array<U64, 72> {
+  val o = Bls12Fp2.csub(ry, Bls12Fp2.cmul(qy, rz))
+  val l = Bls12Fp2.csub(rx, Bls12Fp2.cmul(qx, rz))
+  val d = kzgCSq(l)
+  val e = Bls12Fp2.cmul(l, d)
+  val g = Bls12Fp2.cmul(rx, d)
+  val h = Bls12Fp2.csub(Bls12Fp2.cadd(e, Bls12Fp2.cmul(rz, kzgCSq(o))), kzgC2(g))
+  val y = Bls12Fp2.csub(Bls12Fp2.cmul(o, Bls12Fp2.csub(g, h)), Bls12Fp2.cmul(ry, e))
+  kzgJoin6(Bls12Fp2.cmul(l, h), y, Bls12Fp2.cmul(rz, e), l, Bls12Fp2.cneg(o),
+    Bls12Fp2.csub(Bls12Fp2.cmul(qx, o), Bls12Fp2.cmul(qy, l)))
+}
+// the coefficients of the steps of (qx, qy) (Montgomery form), in the loop's order
+const fun kzgLines(qx: Array<U64, 12>, qy: Array<U64, 12>): Array<U64, 2448> {
+  var t: Array<U64, 2448> = [0; 2448]
+  var rx = qx
+  var ry = qy
+  var rz = Bls12Fp2.cmont([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  var n = 0u32
+  for (s in 0u32 until 63) {
+    if (s > 0 && (((BLS_X >> 1) >> (62 - s).toU64()) & 1) == 1u64) {
+      val a = kzgCAdd(rx, ry, rz, qx, qy)
+      rx = kzgPart(a, 0)
+      ry = kzgPart(a, 1)
+      rz = kzgPart(a, 2)
+      for (i in 0u32 until 36) {
+      val ix = 36 *% n +% i
+      if (ix < 2448) { t[ix] = a[36 + i] }
+    }
+      n = n + 1
+    }
+    val d = kzgCDbl(rx, ry, rz)
+    rx = kzgPart(d, 0)
+    ry = kzgPart(d, 1)
+    rz = kzgPart(d, 2)
+    for (i in 0u32 until 36) {
+      val ix = 36 *% n +% i
+      if (ix < 2448) { t[ix] = d[36 + i] }
+    }
+    n = n + 1
+  }
+  t
+}
+
+// [tau]_2 in affine coordinates (KZG_TAU_G2 decompressed; in G2)
+const KZG_TAU_X: Array<U64, 12> = Bls12Fp2.cmont([0xC98EDADA20C1DEF2, 0x087041DE621000ED,
+  0xA36851477BA4C60B, 0x3926C911CCECEAC9, 0x734429B7B38608E2, 0x185CBFEE53492714,
+  0xAFAAAB24F3499F72, 0x2914E5870CB452D2, 0x1009A2CE615AC53D, 0x26187075CBFBEFA8,
+  0x843BC287230AF389, 0x15BFD7DD8CDEB128])
+const KZG_TAU_Y: Array<U64, 12> = Bls12Fp2.cmont([0xEE689BFBBB832A99, 0x4CE26D105941F383,
+  0xE82451A496A9C979, 0x131569490E28DE18, 0xD7D5EE8599D1FCA2, 0x014353BDB96B626D,
+  0x23048EF30D0A154F, 0x9495346F3D7AC9CD, 0xDA5ED1BA9BFA0789, 0xEF79DE09FC63671F,
+  0x03432FCAE0181B4B, 0x1666C54B0A325295])
+// the lines of -G2 and of [tau]_2
+const KZG_LINES_G2N: Array<U64, 2448> = kzgLines(Bls12G2.G.x, Bls12Fp2.cneg(Bls12G2.G.y))
+const KZG_LINES_TAU: Array<U64, 2448> = kzgLines(KZG_TAU_X, KZG_TAU_Y)
+
+inline fun kzgCoef(t: &Array<U64, 2448>, o: U64): Array<U64, 12> {
+  var x: Array<U64, 12> = [0u64; 12]
+  if (o > 2436u64) { return x }
+  for (i in 0u64 until 12u64) { x[i] = t[o + i] }
+  x
+}
+// f times step n's line of the table t at P = (px, py)
+fun kzgEll(f: &Array<U64, 72>, t: &Array<U64, 2448>, n: U64, px: &Array<U64, 6>,
+  py: &Array<U64, 6>): Array<U64, 72> {
+  val o = n *% 36u64
+  blsMul014(f, kzgCoef(t, o +% 24u64), Bls12Fp2.mulBase(px, kzgCoef(t, o +% 12u64)),
+    Bls12Fp2.mulBase(py, kzgCoef(t, o)))
+}
+
+// the Miller loops of (A, -G2), when hasA, and (B, [tau]_2), when hasB, multiplied
+fun kzgMiller(ax: &Array<U64, 6>, ay: &Array<U64, 6>, hasA: Bool, bx: &Array<U64, 6>,
+  by: &Array<U64, 6>, hasB: Bool): Array<U64, 72> {
+  var f = Bls12Fp12.ONE
+  var n = 0u64
+  for (s in 0u64 until 63u64) {
+    if (s > 0u64 && (((BLS_X >> 1) >> ((62u64 - s) & 63u64)) & 1u64) == 1u64) {
+      if (hasA) { f = kzgEll(f, KZG_LINES_G2N, n, ax, ay) }
+      if (hasB) { f = kzgEll(f, KZG_LINES_TAU, n, bx, by) }
+      n = n +% 1u64
+    }
+    if (s > 0u64) { f = Bls12Fp12.sq(f) }
+    if (hasA) { f = kzgEll(f, KZG_LINES_G2N, n, ax, ay) }
+    if (hasB) { f = kzgEll(f, KZG_LINES_TAU, n, bx, by) }
+    n = n +% 1u64
+  }
+  Bls12Fp12.conj(f)
+}
+
+// the pairing-product check of verify_kzg_proof_impl, e(C - [y] G1, -G2) e(pi, [tau - z] G2)
+// == 1, as e(C - [y] G1 + [z] pi, -G2) e(pi, [tau]_2) == 1: both points of G2 are constants
+// and the scalar multiplications are in G1, with their doublings shared; `ok` false for an invalid encoding
+fun kzgVerify(src: &Slice<U8>): (Bool, Bool) {
+  if (src.len < 192u64) { return (false, false) }
+  val (oz, z) = blsFrAt(src, 32u64)
+  val (oy, y) = blsFrAt(src, 64u64)
+  val (oc, c) = blsG1Decompress(src, 96u64)
+  val (op, pi) = blsG1Decompress(src, 144u64)
+  if (!oz || !oy || !oc || !op) { return (false, false) }
+  val hasPi = !Bls12G1.isIdentity(pi)
+  // [-y] G1 + [z] pi: four half-length terms (the endomorphism), interleaved
+  var w: Array<U64, 816> = [0u64; 816]
+  blsG1Straus(w, 0u64, 288u64, Bls12G1.G.x, Bls12G1.G.y, blsNegScalar(y))
+  if (hasPi) { blsG1Straus(w, 2u64, 288u64, pi.x, pi.y, z) }
+  var a = BlsJ1.straus(w, if (hasPi) { 4u64 } else { 2u64 }, 0u64, 288u64)
+  if (!Bls12G1.isIdentity(c)) { a = BlsJ1.addAff(a, c.x, c.y) }
+  val hasA = !Bls12Fp.isZero(a.z)
+  val zi = Bls12Fp.inv(a.z)
+  val zi2 = Bls12Fp.sq(zi)
+  val f = kzgMiller(Bls12Fp.mul(a.x, zi2), Bls12Fp.mul(a.y, Bls12Fp.mul(zi, zi2)), hasA, pi.x, pi.y, hasPi)
+  (true, Bls12Fp12.eq(blsFinalExp(f), Bls12Fp12.ONE))
+}
+
+// the Miller loop of (P, Q), one when either is the identity
+fun blsMillerAffine(p: Bls12G1.Point, q: Bls12G2.Point): Array<U64, 72> {
+  val a = Bls12G1.toAffine(p)
+  val b = Bls12G2.toAffine(q)
+  if (!a.ok || !b.ok) { return Bls12Fp12.ONE }
+  blsMillerLoop(a.p.x, a.p.y, b.p.x, b.p.y)
+}
+

@@ -9,6 +9,10 @@ import pathlib
 import re
 import sys
 
+# A function of module `vm` of package `evm` is `evm___vm__name` in the C (`evm__name` in the
+# root module): match either.
+M = r"evm__(?:_[a-z0-9_]+?__)?"
+
 HELPERS = ("jRevert", "memExpand", "copyPadded", "keccak256Of", "tFind",
            "sstoreCost", "div256", "sdiv256", "mod256", "smod256", "addmod256",
            "mulmod256Cached")
@@ -22,7 +26,7 @@ def unique(pattern, text):
 
 
 def integrate_top_call(source):
-    signature = unique(r"^uint64_t clv_f\d+_evm__runTopCall\((.*)\) \{$", source)
+    signature = unique(r"^uint64_t clv_f\d+_" + M + r"runTopCall\((.*)\) \{$", source)
     args = dict((name, var) for var, name in re.findall(r"\b(v\d+_(\w+))\b", signature[1]))
     enter = """
 #ifdef CLEVER_EVM_JIT
@@ -58,7 +62,7 @@ def integrate_top_call(source):
 """.format(**args)
     end = source.index("\n/* Flow function ", signature.end())
     body = source[signature.end():end]
-    resume = unique(r"^  v\d+_call = clv_f\d+_evm__runMessage\(", body)
+    resume = unique(r"^  v\d+_call = clv_f\d+_" + M + r"runMessage\(", body)
     hook = """#ifdef CLEVER_EVM_JIT
   if (jit_top) jit_top_continue(&jit_frame, {fs}, {res});
 #endif
@@ -68,19 +72,19 @@ def integrate_top_call(source):
 
 def integrate(source):
     aliases = "".join(
-        f"#define jit_{name} {unique(r'^.*\b(clv_f\d+_evm__' + name + r')\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
+        f"#define jit_{name} {unique(r'^.*\b(clv_f\d+_' + M + name + r')\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
         for name in HELPERS
     )
     aliases += f"#define jit_keccakP1600 {unique(r'^.*\b(clv_f\d+_keccakP1600)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
     aliases += f"#define jit_keccak256_32 {unique(r'^.*\b(clv_f\d+_keccak256_32)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
     aliases += f"#define jit_keccak256_64 {unique(r'^.*\b(clv_f\d+_keccak256_64)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
-    resume = unique(r"^/\* Flow function evm__evmResume \*/\n", source)
+    resume = unique(r"^/\* Flow function " + M + r"evmResume \*/\n", source)
     start = resume.end()
     end = source.index("\n/* Flow function ", start)
     body = source[start:end]
-    signature = unique(r"^uint64_t (clv_f\d+_evm__evmResume)\(.*(?=\) \{$)", body)
+    signature = unique(r"^uint64_t (clv_f\d+_" + M + r"evmResume)\(.*(?=\) \{$)", body)
     res = unique(r"^.*\bv8_stk, .*\bv9_mem, .*\bv10_mem_len, .*\b(v\d+_res), .*\bv\d+_res_len\)", body)[1]
-    table = unique(r"^  v\d+_evm__OPTAB = \(uint8_t \*\)(clv_d\d+_evm__OPTAB);$", body)[1]
+    table = unique(r"^  v\d+_" + M + r"OPTAB = \(uint8_t \*\)(clv_d\d+_" + M + r"OPTAB);$", body)[1]
     loop = unique(
         r"^      (v\d+_t) = (v\d+_pc) >= v\d+_t;\n"
         r"      if \(\1\) \{\n(?:        .*\n)+?      \}\n"
@@ -148,21 +152,21 @@ def integrate(source):
     out_src = out_src[:bare_call.end()] + ", NULL" + out_src[bare_call.end():]
     world_call = unique(
         rf"^ +v\d+_call = {name}\(.*(?=\);\n(?:.+\n){{1,6}}"
-        r" +v\d+_call = clv_f\d+_evm__tierCompile\((v\d+_ct), (v\d+_ct_len), "
+        r" +v\d+_call = clv_f\d+_" + M + r"tierCompile\((v\d+_ct), (v\d+_ct_len), "
         r"v\d+_ca, v\d+_ca_len, v\d+_ja, v\d+_ja_len, (v\d+_call)\);)",
         out_src,
     )
     binding = f", jit_code_identity({world_call[1]}, {world_call[2]}, {world_call[3]})"
     out_src = out_src[:world_call.end()] + binding + out_src[world_call.end():]
     out_src = re.sub(
-        r"^(uint64_t clv_f\d+_evm__tierCompile\(.*\) \{\n)",
+        r"^(uint64_t clv_f\d+_" + M + r"tierCompile\(.*\) \{\n)",
         r"\1#ifdef CLEVER_EVM_JIT\n  return 0;\n#endif\n",
         out_src,
         count=1,
         flags=re.MULTILINE,
     )
     out_src = re.sub(
-        r"^(uint64_t clv_f\d+_evm__evmRunT1\(.*\) \{\n)",
+        r"^(uint64_t clv_f\d+_" + M + r"evmRunT1\(.*\) \{\n)",
         r"\1#ifdef CLEVER_EVM_JIT\n  return 81;\n#endif\n",
         out_src,
         count=1,

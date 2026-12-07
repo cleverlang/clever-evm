@@ -34,7 +34,7 @@ def recover_input(seed, v, r, s):
 
 
 def check_generator_table():
-    source = (ROOT / "src/secp256k1.clvr").read_text()
+    source = (ROOT / "src/crypto/secp256k1.clvr").read_text()
 
     def read(name):
         array = re.search(rf"const {name}: Array<SecpFe, (\d+)> = \[(.*?)\]", source, re.S)
