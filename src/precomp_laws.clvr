@@ -256,6 +256,14 @@ law secp_fe4_interleaved_inverse_and_squares(): {
   proof by lean:
     rfl
 
+// The fixed step point has X = x + h in the incoming frame. Rescaling
+// it by h² reuses x*h² and h³ from the addition.
+law secp_coz_step_x(x: U64, h: U64):
+  (x +% h) *% (h *% h) == x *% (h *% h) +% h *% (h *% h)
+  proof by lean:
+    intro x h
+    exact beq_iff_eq.mpr UInt64.add_mul
+
 law secp_fe52_boundary_max():
   secpFe52Boundary(U256(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64),
                    U256(0xFFFFFFFEFFFFFC2Fu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64))

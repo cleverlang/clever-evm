@@ -6832,21 +6832,6 @@ fun jac4AddScaled(p: KJac4, qx: U256, qy0: U256, neg: Bool, zg: U256, zg2: U256,
   KJac4(x3, y3, fe4Mul(p.z, h), false)
 }
 
-fun jac4AddTableStep(p: KJac4, dx: U256, dy: U256): (KJac4, U256) {
-  val z1z1 = fe4Sqr(p.z)
-  val u2 = fe4Mul(dx, z1z1)
-  val s2 = fe4Mul(dy, fe4Mul(p.z, z1z1))
-  val h = fe4Sub(u2, p.x)
-  val r = fe4Sub(s2, p.y)
-  val hh = fe4Sqr(h)
-  val hhh = fe4Mul(h, hh)
-  val v = fe4Mul(p.x, hh)
-  val x3 = fe4Sub(fe4Sub(fe4Sqr(r), hhh), fe4Dbl(v))
-  val y3 = fe4Sub(fe4Mul(r, fe4Sub(v, x3)), fe4Mul(p.y, hhh))
-  val z3 = fe4Mul(p.z, h)
-  (KJac4(x3, y3, z3, false), h)
-}
-
 fun secp4Mul2(u1: U256, u2: U256, rx: U256, ry: U256): (Bool, U256, U256) {
   val (s1, sn1, s2, sn2) = sc4GlvSplit(u1)
   val (t1, tn1, t2, tn2) = sc4GlvSplit(u2)
@@ -6864,34 +6849,51 @@ fun secp4Mul2(u1: U256, u2: U256, rx: U256, ry: U256): (Bool, U256, U256) {
   if (n_t2 > bits) { bits = n_t2 }
   if (bits == 0u64 || bits > 129u64) { return (false, z256(), z256()) }
 
-  val twice = jac4Dbl(KJac4(rx, ry, u256(1u64), false))
-  val d2x = twice.x
-  val d2y = twice.y
-  val z2 = twice.z
-  val z2_2 = fe4Sqr(z2); val z2_3 = fe4Mul(z2, z2_2)
+  // R and 2R in the common frame with Z = ry.
+  val xx = fe4Sqr(rx)
+  val yy = fe4Sqr(ry)
+  val l = fe4Add(xx, fe4Half(xx))
+  val yyyy = fe4Sqr(yy)
+  val t = fe4Mul(rx, yy)
+  var stepX = fe4Sub(fe4Sqr(l), fe4Dbl(t))
+  var stepY = fe4Sub(fe4Mul(l, fe4Sub(t, stepX)), yyyy)
   var rtx: Array<U256, 8> = [z256(); 8]
   var rty: Array<U256, 8> = [z256(); 8]
-  var zr: Array<U256, 8> = [u256(1u64); 8]
-  val r0x = fe4Mul(rx, z2_2); val r0y = fe4Mul(ry, z2_3)
-  rtx[0] = r0x; rty[0] = r0y
-  val h1 = fe4Sub(d2x, r0x); val rr1 = fe4Sub(d2y, r0y)
-  val hh1 = fe4Sqr(h1); val hhh1 = fe4Mul(h1, hh1); val v1 = fe4Mul(r0x, hh1)
-  val x3_1 = fe4Sub(fe4Sub(fe4Sqr(rr1), hhh1), fe4Dbl(v1))
-  val y3_1 = fe4Sub(fe4Mul(rr1, fe4Sub(v1, x3_1)), fe4Mul(r0y, hhh1))
-  var cur = KJac4(x3_1, y3_1, h1, false)
-  rtx[1] = x3_1; rty[1] = y3_1; zr[1] = h1
-  for (i in 2u64 until 8u64) {
-    val (nxt, hi) = jac4AddTableStep(cur, d2x, d2y); cur = nxt
-    rtx[i] = cur.x; rty[i] = cur.y; zr[i] = hi
+  var ratio: Array<U256, 8> = [u256(1u64); 8]
+  var curX = t
+  var curY = yyyy
+  rtx[0] = curX
+  rty[0] = curY
+  for (i in 1u64 until 8u64) {
+    val h = fe4Sub(stepX, curX)
+    val r = fe4Sub(stepY, curY)
+    val hh = fe4Sqr(h)
+    val hhh = fe4Mul(h, hh)
+    val v = fe4Mul(curX, hh)
+    val nx = fe4Sub(fe4Sub(fe4Sqr(r), hhh), fe4Dbl(v))
+    val ny = fe4Sub(fe4Mul(r, fe4Sub(v, nx)), fe4Mul(curY, hhh))
+    if (i < 7u64) {
+      // Rescale 2R into the next frame. Its X times h² is (curX + h)h².
+      stepX = fe4Add(v, hhh)
+      stepY = fe4Mul(stepY, hhh)
+    }
+    curX = nx
+    curY = ny
+    rtx[i] = curX
+    rty[i] = curY
+    ratio[i] = h
   }
-  val zg = fe4Mul(z2, cur.z)
-  var zs = zr[7]
-  for (t in 0u64 until 7u64) {
-    val i = 6u64 -% t
-    val zs2 = fe4Sqr(zs); val zs3 = fe4Mul(zs, zs2)
-    rtx[i] = fe4Mul(rtx[i], zs2); rty[i] = fe4Mul(rty[i], zs3)
-    if (i > 0u64) { zs = fe4Mul(zs, zr[i]) }
+  // Bring every entry into the last point's frame using the saved Z ratios.
+  var scale = ratio[7]
+  for (k in 0u64 until 7u64) {
+    val i = 6u64 -% k
+    val scaleSq = fe4Sqr(scale)
+    val scaleCube = fe4Mul(scale, scaleSq)
+    rtx[i] = fe4Mul(rtx[i], scaleSq)
+    rty[i] = fe4Mul(rty[i], scaleCube)
+    if (i > 0u64) { scale = fe4Mul(scale, ratio[i]) }
   }
+  val zg = fe4Mul(ry, scale)
   val beta = U256(FE_BETA_0, FE_BETA_1, FE_BETA_2, FE_BETA_3)
   var prtx: Array<U256, 8> = [z256(); 8]
   for (i in 0u64 until 8u64) { prtx[i] = fe4Mul(rtx[i], beta) }
