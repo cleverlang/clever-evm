@@ -104,7 +104,7 @@ How evm2's JIT was built and run:
   fixtures running compiled, none on the interpreter. Compiling only the prestate
   (`--evm2-jit-prestate-only`, timed as `evm2-jitP`) measured 2.344x.
 - **The rest of the run matched the chart above:** `clvr-jit` measured 12.262x vs revm,
-  6.804x vs evm2 and 1.591x vs Kingfisher's JIT, all within 2% of the v0.2.0 geomeans. The
+  6.804x vs evm2 and 1.591x vs Kingfisher's JIT, all within about 2% of the v0.2.0 geomeans. The
   run also timed `--evm2-jit-interp` (the JIT build's own interpreter, 6.785x) and two
   diagnostic evm2 builds that are not in this repository.
 
