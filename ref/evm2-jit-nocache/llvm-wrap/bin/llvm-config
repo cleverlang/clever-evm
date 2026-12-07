@@ -1,0 +1,11 @@
+#!/bin/sh
+# Homebrew's LLVM 23.1.5 lists /opt/homebrew/lib/libz3.dylib in `--system-libs`; without z3
+# installed, llvm-sys panics on the missing file. LLVM is linked statically and only its Z3
+# solver (unused by the JIT) needs z3, so drop that entry; pass everything else on.
+# EVM2_LLVM_CONFIG: another LLVM 23.1 llvm-config (default: Homebrew's `llvm` on Apple Silicon).
+real=${EVM2_LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}
+out=$("$real" "$@") || exit $?
+case " $* " in
+  *" --system-libs "*) out=$(printf '%s' "$out" | sed 's#[^ ]*libz3[^ ]*##g') ;;
+esac
+printf '%s\n' "$out"

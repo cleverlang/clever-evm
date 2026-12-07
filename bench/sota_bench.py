@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """100% Honest, Zero-Keccak-Cache Head-to-Head Benchmark Harness on Apple Silicon:
-  revm 27.1 | evm2 1.0 (nocache) | Guillotine Tier-1 Interp | Guillotine Tier-2 JIT
-  | clever-evm Verified Interp | clever-evm Pure-CleverLang ARM64 JIT
+  revm 27.1 | evm2 1.0 (nocache) | evm2 LLVM JIT (nocache) | Guillotine Tier-1 Interp
+  | Guillotine Tier-2 JIT | clever-evm Verified Interp | clever-evm Pure-CleverLang ARM64 JIT
 
 Invariants:
   1. KECCAK CACHE IS 100% OFF ON EVERY ENGINE:
-     - evm2ref-nocache is built WITHOUT alloy-primitives/keccak-cache-global
+     - evm2ref-nocache and evm2ref-jit-nocache are built WITHOUT alloy-primitives/keccak-cache-global
      - Guillotine runs with GUILLOTINE_NO_KECCAK_CACHE=1
      - revm has no Keccak cache
      - clever-evm (interp & JIT) has NO Keccak cache
@@ -107,6 +107,12 @@ def main():
     ap.add_argument("--clever-jit", default=os.path.join(ROOT, "out", "bench", "txbench-jit"))
     ap.add_argument("--baseline", help="previous Clever JIT binary to time in the same rounds")
     ap.add_argument("--evm2", default=os.path.join(ROOT, "ref", "evm2-nocache", "target", "release", "evm2ref-nocache"))
+    ap.add_argument("--evm2-jit", default=os.path.join(ROOT, "ref", "evm2-jit-nocache", "target", "release", "evm2ref-jit-nocache"),
+                    help="evm2's LLVM JIT driver (ref/evm2-jit-nocache): all code the transaction runs compiled before the warm-up")
+    ap.add_argument("--evm2-jit-interp", action="store_true",
+                    help="also time the evm2-jit binary with EVM2JIT_INTERP=1 (its own interpreter, same build) as evm2m-int")
+    ap.add_argument("--evm2-jit-prestate-only", action="store_true",
+                    help="also time evm2-jit compiling only the prestate's code (evm2's own bench scope) as evm2-jitP")
     ap.add_argument("--revm", default=os.path.join(ROOT, "ref", "revm", "target", "release", "revmref"))
     ap.add_argument("--guillotine", default=os.path.join(ROOT, "out", "bench", "guillotineref"))
     ap.add_argument("--kingfisher", default=os.environ.get("KINGFISHER_BIN", os.path.join(ROOT, "deps", "needlefish", "zig-out", "bin", "evm-compare")))
@@ -123,6 +129,15 @@ def main():
         engines.append(("revm", lambda p, n, jp: [a.revm, "txbench", p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.evm2):
         engines.append(("evm2", lambda p, n, jp: [a.evm2, "txbench", p, str(n)], {}, parse_bench_line))
+    if os.path.exists(a.evm2_jit):
+        if a.evm2_jit_interp:
+            engines.append(("evm2m-int", lambda p, n, jp: [a.evm2_jit, "txbench", p, str(n)], {"EVM2JIT_INTERP": "1"}, parse_bench_line))
+        # every code the transaction runs is compiled before the warm-up: the prestate's (as evm2's
+        # own JIT bench) and the code it creates (as clvr-jit's CLEVER_JIT_THRESHOLD=1 compiles
+        # whatever runs); --evm2-jit-prestate-only adds evm2's bench scope alone as evm2-jitP
+        engines.append(("evm2-jit", lambda p, n, jp: [a.evm2_jit, "txbench", p, str(n)], {"EVM2JIT_INTERP": "0", "EVM2JIT_COMPILE": "all+executed"}, parse_bench_line))
+        if a.evm2_jit_prestate_only:
+            engines.append(("evm2-jitP", lambda p, n, jp: [a.evm2_jit, "txbench", p, str(n)], {"EVM2JIT_INTERP": "0", "EVM2JIT_COMPILE": "all"}, parse_bench_line))
     if os.path.exists(a.guillotine):
         g_env = {"GUILLOTINE_NO_KECCAK_CACHE": "1"}
         engines.append(("guill-int", lambda p, n, jp: [a.guillotine, "interp", p, str(n)], g_env, parse_bench_line))
@@ -146,6 +161,8 @@ def main():
         hdr += f" {'vs_guillJ':>9s}"
     if "clvr-jit" in names and "evm2" in names:
         hdr += f" {'vs_evm2':>8s}"
+    if "clvr-jit" in names and "evm2-jit" in names:
+        hdr += f" {'vs_evm2J':>8s}"
     if "clvr-jit" in names and "revm" in names:
         hdr += f" {'vs_revm':>8s}"
     if "clvr-jit" in names and "baseline" in names:
@@ -209,6 +226,8 @@ def main():
             line_out += f" {med['guill-jit']/med['clvr-jit']:8.2f}x"
         if "clvr-jit" in med and "evm2" in med:
             line_out += f" {med['evm2']/med['clvr-jit']:7.2f}x"
+        if "clvr-jit" in med and "evm2-jit" in med:
+            line_out += f" {med['evm2-jit']/med['clvr-jit']:7.2f}x"
         if "clvr-jit" in med and "revm" in med:
             line_out += f" {med['revm']/med['clvr-jit']:7.2f}x"
         if "clvr-jit" in med and "baseline" in med:
@@ -217,10 +236,15 @@ def main():
 
     if rows and "clvr-jit" in names:
         print("-" * len(hdr), flush=True)
-        for ref in ["revm", "evm2", "guill-int", "kf-int", "guill-jit", "kf-jit", "clvr-int", "baseline"]:
+        for ref in ["revm", "evm2", "evm2m-int", "guill-int", "kf-int", "guill-jit", "kf-jit", "evm2-jit", "evm2-jitP", "clvr-int", "baseline"]:
             if ref in names:
                 g = math.exp(sum(math.log(r["ns"][ref] / r["ns"]["clvr-jit"]) for r in rows) / len(rows))
                 print(f"GEOMEAN clvr-jit vs {ref:10s}: {g:.3f}x  (wins: {sum(r['ns'][ref] > r['ns']['clvr-jit']*1.03 for r in rows)}/{len(rows)})", flush=True)
+    if rows and "evm2-jit" in names:
+        for ref in ["revm", "evm2", "evm2m-int"]:
+            if ref in names:
+                g = math.exp(sum(math.log(r["ns"][ref] / r["ns"]["evm2-jit"]) for r in rows) / len(rows))
+                print(f"GEOMEAN evm2-jit vs {ref:10s}: {g:.3f}x  (wins: {sum(r['ns'][ref] > r['ns']['evm2-jit']*1.03 for r in rows)}/{len(rows)})", flush=True)
     if rows and "clvr-int" in names:
         for ref in ["revm", "evm2", "guill-int", "kf-int"]:
             if ref in names:
