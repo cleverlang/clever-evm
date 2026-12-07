@@ -62,9 +62,9 @@ def check_generator_table():
     print("secp256k1 generator and endomorphism tables checked", flush=True)
 
 
-def generated_cases():
+def generated_cases(ecrecover_count=512, ecrecover_only=False):
     rng = random.Random(25652)
-    for i in range(512):
+    for i in range(ecrecover_count):
         v = 27 + i % 2
         r = rng.randrange(1, ORDER)
         s = rng.randrange(1, ORDER)
@@ -75,6 +75,21 @@ def generated_cases():
             for v in (27, 28):
                 name = f"ecrecover/edge-{v}-{r:x}-{s:x}"
                 yield name, tx_line(1, recover_input(rng.getrandbits(256), v, r, s))
+    for v in (0, 1, 26, 29, 255, (1 << 248) | 27):
+        yield f"ecrecover/invalid-parity-{v:x}", tx_line(1, recover_input(1, v, GENERATOR[0], 1))
+    for s in (1, ORDER // 2, ORDER - 1):
+        for v, e in ((27, s), (28, ORDER - s)):
+            # R is G or -G, so s*R - e*G is the point at infinity.
+            yield f"ecrecover/infinity-{v}-{s:x}", tx_line(1, recover_input(e, v, GENERATOR[0], s))
+    non_residue = next(r for r in range(1, 256) if pow((r**3 + 7) % PRIME, (PRIME - 1) // 2, PRIME) == PRIME - 1)
+    for v in (27, 28):
+        yield f"ecrecover/non-residue-{v}", tx_line(1, recover_input(1, v, non_residue, 1))
+    example = recover_input(2, 27, GENERATOR[0], 1)
+    for n in (0, 31, 32, 63, 64, 95, 96, 127, 128, 129, 160):
+        data = (example + b"\xff" * 32)[:n]
+        yield f"ecrecover/input-length-{n}", tx_line(1, data)
+    if ecrecover_only:
+        return
     for n in (0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1024):
         yield f"sha256/size-{n}", tx_line(2, rng.randbytes(n))
     for rounds in (0, 1, 9, 10, 11, 12, 31, 32, 33, 39, 40, 41, 64, 512, 1024):
@@ -91,10 +106,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--driver", action="append", help="repeat to check several VM drivers")
     ap.add_argument("--revm", default=ROOT / "ref/revm/target/release/revmref")
+    ap.add_argument("--ecrecover-cases", type=int, default=512, help="number of random recovery transactions")
+    ap.add_argument("--ecrecover-only", action="store_true", help="skip unrelated precompile fixtures")
     args = ap.parse_args()
+    if args.ecrecover_cases < 0:
+        ap.error("--ecrecover-cases must be nonnegative")
     check_generator_table()
-    cases = [(name, line) for name, line in fixture_lines() if name.startswith(FAMILIES)]
-    cases.extend(generated_cases())
+    families = FAMILIES[:1] if args.ecrecover_only else FAMILIES
+    cases = [(name, line) for name, line in fixture_lines() if name.startswith(families)]
+    cases.extend(generated_cases(args.ecrecover_cases, args.ecrecover_only))
     text = "\n".join(line for _, line in cases) + "\n"
     oracle = results([args.revm, "tx"], text)
     if len(oracle) != len(cases):
