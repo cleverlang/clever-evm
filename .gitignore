@@ -7,4 +7,5 @@ bench/*/target/
 __pycache__/
 *.pyc
 deps/evm2
+deps/evm2-main
 ref/evm2/evm2ref-*

@@ -1,0 +1,26 @@
+[package]
+name = "evm2ref-jit-nocache"
+version = "0.1.0"
+edition = "2024"
+
+# evm2's LLVM JIT (crates/jit) driven in ref/evm2-nocache's tx/txbench protocol.
+# evm2: deps/evm2-main, alloy-rs/evm2 at 71506dc (main, 2026-12-07); the evm2 interpreter
+# column (ref/evm2-nocache) is deps/evm2 at 4bd2681. tools/fetch_evm2.sh fetches both.
+# Build: cd here, then `cargo build --release --locked` (.cargo/config.toml: native CPU, LLVM 23).
+# Keccak cache off: alloy-primitives WITHOUT keccak-cache-global, as ref/evm2-nocache.
+
+[dependencies]
+evm2 = { path = "../../deps/evm2-main/crates/evm2", default-features = true }
+evm2-jit-context = { path = "../../deps/evm2-main/crates/jit/context" }
+evm2-jit-llvm = { path = "../../deps/evm2-main/crates/jit/llvm" }
+evm2-jit-runtime = { path = "../../deps/evm2-main/crates/jit/runtime", features = ["llvm"] }
+alloy-consensus = { version = "2.0.4", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.5.7", default-features = false, features = ["std"] }
+
+[build-dependencies]
+evm2-jit-build = { path = "../../deps/evm2-main/crates/jit/build" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3

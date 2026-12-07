@@ -24,7 +24,7 @@ cleverEVM's output, logs and post-state have to match revm's.
 | Kingfisher JIT | **1.56×** | 9 of 9 |
 
 evm2's LLVM JIT was timed in a later run of the same harness, where cleverEVM was 2.33×
-faster. That driver is not in this repository yet.
+faster.
 
 | Fixture | revm | Kingfisher JIT | cleverEVM JIT | vs revm | vs Kingfisher |
 |---|---:|---:|---:|---:|---:|

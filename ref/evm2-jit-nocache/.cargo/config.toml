@@ -1,0 +1,6 @@
+[build]
+rustflags = ["-C", "target-cpu=native", "-L", "native=/opt/homebrew/lib"]
+
+[env]
+# llvm-wrap/bin/llvm-config: Homebrew LLVM 23.1.5 minus its (absent) z3 system library
+LLVM_SYS_231_PREFIX = { value = "llvm-wrap", relative = true, force = true }

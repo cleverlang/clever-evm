@@ -4,7 +4,7 @@ Two rounds on one Apple M5 Max:
 
 - **v0.2.0 (2026-12-07):** the ARM64 JIT and the interpreter against revm, evm2, Guillotine
   and Kingfisher on Paradigm's 9-fixture chart and on `ecrecover`, plus the post-quantum
-  transfer.
+  transfer. evm2's LLVM JIT was added in a later run of the same harness.
 - **R3 (2026-11-26):** the interpreter alone against revm 27.1.0 and alloy-trie, 21 cases.
   It is kept below unchanged.
 
@@ -63,6 +63,63 @@ Both rounds were measured, not projected. Every case is listed, losses included.
 The interpreter on its own (`clvr-int`) has a geomean of 2.257x vs revm and 1.257x vs evm2.
 It is 0.851x vs Guillotine's interpreter and 0.592x vs Kingfisher's, so it is slower than
 both.
+
+### evm2's LLVM JIT (a later run of the same harness)
+
+evm2's JIT (`crates/jit`, LLVM 23) was timed after the chart above, in one 5-round run of
+`bench/sota_bench.py --chart` on the same machine. `clvr-jit` was **2.327x** faster
+(geomean, faster on 9 of 9). Both columns below come from that run, so the `clvr-jit`
+medians differ slightly from the chart above.
+
+| fixture | evm2-jit | **clvr-jit** | clvr-jit vs evm2-jit |
+|---|---:|---:|---:|
+| weth | 0.87 µs | **0.40 µs** | 2.17x |
+| fibonacci-calldata | 1.02 µs | **0.52 µs** | 1.94x |
+| onchain-lm-v2 | 21.65 ms | **6.16 ms** | 3.51x |
+| snailtracer | 10.55 ms | **2.95 ms** | 3.58x |
+| burntpix | 3.99 ms | **2.08 ms** | 1.92x |
+| erc20_transfer | 2.24 ms | **1.11 ms** | 2.02x |
+| factorial | 2.05 µs | **0.56 µs** | 3.68x |
+| curve-stableswap-2pool | 12.47 µs | **5.12 µs** | 2.44x |
+| hash_10k | 1.29 ms | **1.18 ms** | 1.09x |
+| **geomean** | | | **2.327x** (9/9) |
+
+How evm2's JIT was built and run:
+
+- **Driver:** `ref/evm2-jit-nocache`. It uses the `tx`/`txbench` protocol, block,
+  transaction, prestate and timed scope of `ref/evm2-nocache`, and runs compiled code
+  through evm2's own bench runner (`FixedJitRunner`, `crates/cli/benches/evm/jit.rs`).
+- **evm2 `71506dc`** (`main`, 2026-12-07), in `deps/evm2-main`. The interpreter column above
+  is `4bd2681`, in `deps/evm2`. In the same run, the same driver source built against
+  `4bd2681` measured 2.328x, so the newer commit does not change the result.
+- **LLVM 23.1.5** (Homebrew `llvm`, `llvm-sys` 231). `llvm-wrap/bin/llvm-config` passes
+  Homebrew's `llvm-config` through, minus its z3 entry, which the JIT does not use. Rust
+  1.100.1, `--release`, fat LTO, `codegen-units = 1`, `-C target-cpu=native`.
+- **Keccak cache off:** built without `alloy-primitives/keccak-cache-global`, as
+  `ref/evm2-nocache`.
+- **Compilation is outside the timed loop.** Before the warm-up, the driver compiles every
+  code in the prestate (evm2's own bench scope) and every code the transaction executes,
+  including the code it creates (`EVM2JIT_COMPILE=all+executed`), with evm2's default
+  compiler settings and gas metering on. A counting pass found every frame of all 9
+  fixtures running compiled, none on the interpreter. Compiling only the prestate
+  (`--evm2-jit-prestate-only`, timed as `evm2-jitP`) measured 2.344x.
+- **The rest of the run matched the chart above:** `clvr-jit` measured 12.262x vs revm,
+  6.804x vs evm2 and 1.591x vs Kingfisher's JIT, all within about 2% of the v0.2.0 geomeans. The
+  run also timed `--evm2-jit-interp` (the JIT build's own interpreter, 6.785x) and two
+  diagnostic evm2 builds that are not in this repository.
+
+To reproduce it, install Homebrew's `llvm` (23.1), then:
+
+```bash
+tools/fetch_evm2.sh
+(cd ref/evm2-jit-nocache && cargo build --release --locked)
+bench/sota_bench.py --chart --rounds 5
+```
+
+`bench/sota_bench.py` adds `evm2-jit` whenever
+`ref/evm2-jit-nocache/target/release/evm2ref-jit-nocache` exists. Build it from inside
+`ref/evm2-jit-nocache`: cargo reads `.cargo/config.toml`, which holds the native CPU flag
+and the LLVM path, from the directory it runs in.
 
 ### ecrecover (a transaction that calls precompile 0x01)
 
