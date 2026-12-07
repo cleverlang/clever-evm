@@ -1590,3 +1590,13 @@ law jit_sdiv_shift_bias(x0: U64, x1: U64, x2: U64, x3: U64): {
     q3 == ((a3 >> 1u64) | (a3 & top))
 }
   proof by bv
+
+// A guarded base and a proven index each fit 32 bits. ADD has no carry
+// into the next EVM limb and can publish a single 33-bit address.
+law jit_address_add_u32(x: U32, y: U32): {
+  val a = x.toU64()
+  val b = y.toU64()
+  val sum = a +% b
+  (sum >> 33u64) == 0u64 && sum >= a
+}
+  proof by bv

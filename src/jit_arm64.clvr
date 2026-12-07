@@ -4102,6 +4102,46 @@ private fun trySmallMul(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, x:
   true
 }
 
+// A memory address derived by adding a proven small index to a wide
+// base can use the low limb after validating the original base. Any other
+// base resumes at ADD, where wrapped addresses retain their EVM meaning.
+private fun tryNarrowAddressAdd(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                                stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
+                                stubCount: &mut U64, stubPoolUsed: &mut U64,
+                                pc: U64, gasCredit: U64): Bool {
+  if (stubCount >= MAX_STUBS || stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S]) > STUB_POOL_CAP) { return false }
+  val top = state[HEIGHT_S] -% 1u64
+  val x = state[STACK_S + (top & 127u64)]
+  val y = state[STACK_S + ((top -% 1u64) & 127u64)]
+  val base = if (valueBits(state, x) > 64u64) { x } else { y }
+  val index = if (base == x) { y } else { x }
+  if (valueBits(state, base) <= 64u64 || valueBits(state, index) > 32u64 ||
+      valueBits(state, index) == 0u64 || valueBacking(state, base) == CONSTANT) { return false }
+  setValuePins(state, base, valuePins(state, base) +% 1u64)
+  setValuePins(state, index, valuePins(state, index) +% 1u64)
+  materialize(words, state, base)
+  materialize(words, state, index)
+  val tooWide = guardMemOperand(words, state, base)
+  stubPoolUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, tooWide,
+                            STUB_KIND_FALLBACK, pc, gasCredit, state[HEIGHT_S])
+  stubCount = stubCount +% 1u64
+  for (i in 1u64 until 4u64) {
+    val r = valueReg(state, base, i)
+    if (r != A_ZR) { state[USED_S] = state[USED_S] & ~(1u64 << (r & 63u64)) }
+    setValueReg(state, base, i, A_ZR)
+  }
+  setValueBits(state, base, 32u64)
+  unpin(state, base)
+  unpin(state, index)
+  popValue(state)
+  popValue(state)
+  val out = pushResultReuse(words, state, 33u64, true, base, true, index)
+  emitReg(words, state, A_ADD, valueReg(state, out, 0u64), valueReg(state, base, 0u64), valueReg(state, index, 0u64))
+  unpin(state, base)
+  unpin(state, index)
+  true
+}
+
 // Keep a signed memory operand and its product in emitter scratch registers
 // when the adjacent addition can update a dead accumulator in place.
 private fun tryLoadMulAdd(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
@@ -6594,7 +6634,12 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                                 if ((env >= 0i64)) {
                                   envWord(words, state, (env).truncU64())
                                 } else {
-                                  if (tryMulShift(words, state, code, op, pc, curLast)) {
+                                  val next = if (pc +% 1u64 < curLast) { readByte(code, pc +% 1u64) } else { 0u64 }
+                                  if (op == OP_ADD && (next == OP_MLOAD || next == OP_MSTORE) &&
+                                      tryNarrowAddressAdd(words, state, stubMeta, stubPool, stubCount,
+                                                          stubPoolUsed, pc, remaining +% cost)) {
+                                    // The following memory opcode still performs its normal window check.
+                                  } else if (tryMulShift(words, state, code, op, pc, curLast)) {
                                     remaining = remaining -% 6u64
                                     pc = pc +% 3u64
                                   } else if (tryDeadSwapPop(words, state, code, mulMeta, mulCount, op, pc, curLast)) {

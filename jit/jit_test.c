@@ -122,6 +122,26 @@ static void test_signed_mac(Frame *f) {
     assert(!(f->stack[2] | f->stack[3]));
 }
 
+static void test_address_add(Frame *f) {
+    const uint8_t code[] = {
+        0x60, 42, 0x5f, 0x52,
+        0x5f, 0x35, 0x60, 1, 0x01, 0x51, 0x00
+    };
+    load(f, code, sizeof(code));
+    memset(f->input, 0, sizeof(f->input));
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 72, 64);
+    assert(f->stack[0] == 42 * 256);
+    assert(run(f, sizeof(code), 27) == 16);
+    outcome(f, sizeof(code) - 2, 1, 0, 32);
+
+    /* The native guard must resume at ADD for a full-width wrapping base. */
+    memset(f->input, 0xff, sizeof(f->input));
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 75, 32);
+    assert(f->stack[0] == 42 && !(f->stack[1] | f->stack[2] | f->stack[3]));
+}
+
 static void test_signed_shift_division(Frame *f) {
     const uint8_t code[] = {0x60, 2, 0x5f, 0x35, 0x05, 0x00};
     load(f, code, sizeof(code));
@@ -412,6 +432,7 @@ int main(void) {
     test_const_keccak(&f);
     test_paired_keccak(&f);
     test_signed_mac(&f);
+    test_address_add(&f);
     test_signed_shift_division(&f);
     test_log_and_halt(&f);
     test_warm_storage(&f);
