@@ -161,3 +161,16 @@ inline fun jitEncodeVectorPair(load: Bool, first: U64, second: U64, base: U64, s
 inline fun jitEncodeAddShifted(dest: U64, src: U64, shift: U64): U64 =
   0x8b000000u64 | ((src & 31u64) << 16u64) | ((shift & 63u64) << 10u64) |
     ((src & 31u64) << 5u64) | (dest & 31u64)
+
+// Short Keccak uses both D lanes of each vector register.
+inline fun jitEncodeDupD(d: U64, n: U64): U64 =
+  0x4e080c00u64 | ((n & 31u64) << 5u64) | (d & 31u64)
+
+inline fun jitEncodeInsHighD(d: U64, n: U64): U64 =
+  0x4e181c00u64 | ((n & 31u64) << 5u64) | (d & 31u64)
+
+inline fun jitEncodeUmovHighD(d: U64, n: U64): U64 =
+  0x4e183c00u64 | ((n & 31u64) << 5u64) | (d & 31u64)
+
+inline fun jitEncodeLdrQPost16(d: U64, n: U64): U64 =
+  0x3cc10400u64 | ((n & 31u64) << 5u64) | (d & 31u64)

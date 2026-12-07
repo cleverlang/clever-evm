@@ -430,8 +430,9 @@ private fun emitKeccakExtract(words: &mut Slice<U32>, state: &mut Array<U64, 204
 
 // Zero-spill ARMv8.2 SHA-3 Keccak-256 subroutines (32B and 64B).
 // Each entry specializes round 0, then shares rounds 1–23.
-// Input: ADDR (x19) = pointer to source bytes. Clobbers ONLY T0, T1, v0..v31, x30.
-// Output: v0..v3 hold the 4 little-endian 64-bit state lanes (raw big-endian hash bytes).
+// The memory entries load lane 0 from ADDR. Callers with packed inputs enter
+// immediately after those loads. Clobbers only T0, T1, v0..v31, and x30.
+// Each lane of v0..v3 holds its digest in Keccak's 64-bit little-endian order.
 private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64, 2048>) {
   val rhoByIdx: Array<U64, 25> = [
     0u64, 1u64, 62u64, 28u64, 27u64,
@@ -446,9 +447,9 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     emitWord(words, state, ((0xfd400000u64 | (k << 10u64)) | (ADDR << 5u64) | k))
   }
   loadImmediate(words, state, T0, 1u64)
-  emitWord(words, state, (0x9e670000u64 | (T0 << 5u64) | 8u64))
+  emitWord(words, state, jitEncodeDupD(8u64, T0))
   loadImmediate(words, state, T0, 0x8000000000000000u64)
-  emitWord(words, state, (0x9e670000u64 | (T0 << 5u64) | 16u64))
+  emitWord(words, state, jitEncodeDupD(16u64, T0))
   emitWord(words, state, (0x6f00e400u64 | 25u64)) // v25 = 0
   // Round 0 Theta (64B): C0=v0^v5(v26), C1=v1^v6^v16(v27), C2=v2^v7(v28), C3=v3^v8(v29), C4=v4
   emitWord(words, state, (((0x6e201c00u64 | (5u64 << 16u64)) | (0u64 << 5u64)) | 26u64))
@@ -507,9 +508,9 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     emitWord(words, state, ((0xfd400000u64 | (k << 10u64)) | (ADDR << 5u64) | k))
   }
   loadImmediate(words, state, T0, 1u64)
-  emitWord(words, state, (0x9e670000u64 | (T0 << 5u64) | 4u64))
+  emitWord(words, state, jitEncodeDupD(4u64, T0))
   loadImmediate(words, state, T0, 0x8000000000000000u64)
-  emitWord(words, state, (0x9e670000u64 | (T0 << 5u64) | 16u64))
+  emitWord(words, state, jitEncodeDupD(16u64, T0))
   emitWord(words, state, (0x6f00e400u64 | 25u64)) // v25 = 0
   // Round 0 Theta: C0=v0, C1=v1^v16 (v26), C2=v2, C3=v3, C4=v4
   emitWord(words, state, (((0x6e201c00u64 | (16u64 << 16u64)) | (1u64 << 5u64)) | 26u64))
@@ -588,7 +589,7 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
         emitWord(words, state, jitEncodeXar(bRegs[x % 5u64], lanes[i % 25u64],
                                            dRegs[x % 5u64], 64u64 -% rhoByIdx[i % 25u64]))
       }
-      emitWord(words, state, (0xfc408400u64 | (T0 << 5u64) | 4u64))
+      emitWord(words, state, jitEncodeLdrQPost16(4u64, T0))
       for (x in 0u64 until 4u64) {
         emitWord(words, state, jitEncodeBcax(x, bRegs[x % 5u64], bRegs[(x +% 2u64) % 5u64],
                                             bRegs[(x +% 1u64) % 5u64]))
@@ -596,7 +597,7 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
       emitWord(words, state, (0x6e201c00u64 | (4u64 << 16u64)))
     } else {
       var bRegs: Array<U64, 25> = [0u64; 25]
-      emitWord(words, state, (0xfc408400u64 | (T0 << 5u64) | 28u64))
+      emitWord(words, state, jitEncodeLdrQPost16(28u64, T0))
       val lane0: U64 = lanes[0]
       emitWord(words, state, 0x6e201c00u64 | (30u64 << 16u64) | (lane0 << 5u64) | lane0)
       for (y in 0u64 until 5u64) {
@@ -642,7 +643,7 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
     emitWord(words, state, 0xd503201fu64)
   }
   val rcWord: U64 = state[WORDCOUNT_S]
-  val byteDelta: U64 = ((rcWord +% 2u64) -% adrWord) *% 4u64
+  val byteDelta: U64 = ((rcWord +% 4u64) -% adrWord) *% 4u64
   writeU32(words, adrWord, (((0x10000000u64 | ((byteDelta & 3u64) << 29u64)) | (((byteDelta >> 2u64) & 0x7ffffu64) << 5u64)) | T0))
   val rcs: Array<U64, 24> = [
     0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64, 0x8000000080008000u64,
@@ -654,8 +655,11 @@ private fun emitKeccakSubroutines(words: &mut Slice<U32>, state: &mut Array<U64,
   ]
   for (i in 0u64 until 24u64) {
     val rc: U64 = rcs[i]
-    emitWord(words, state, (rc & 0xffffffffu64))
-    emitWord(words, state, (rc >> 32u64))
+    // Each vector round uses the same constant in both lanes.
+    for (lane in 0u64 until 2u64) {
+      emitWord(words, state, (rc & 0xffffffffu64))
+      emitWord(words, state, (rc >> 32u64))
+    }
   }
 }
 
@@ -2278,7 +2282,10 @@ private fun emitStubs(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
       val back: U64 = emitWord(words, state, A_B)
       patchBranch(words, state, back, rejoinWord)
     } else {
-      patchBranch(words, state, branchWord, state[WORDCOUNT_S])
+      val slow = state[WORDCOUNT_S]
+      patchBranch(words, state, branchWord, slow)
+      if (extraBranch1 != 0u64) { patchBranch(words, state, extraBranch1, slow) }
+      if (extraBranch2 != 0u64) { patchBranch(words, state, extraBranch2, slow) }
       fallback(words, state, targetPc, gasCredit)
     }
   }
@@ -3020,17 +3027,277 @@ private fun sroaWordAt(offset: U64, offsets: &Array<U64, 8>, ids: &Array<U64, 8>
   128u64
 }
 
+private const KECCAK_UNKNOWN: U64 = 0u64
+private const KECCAK_VALUE: U64 = 1u64
+private const KECCAK_LITERAL: U64 = 2u64
+private const KECCAK_MASK: U64 = 3u64
+private const KECCAK_MEMORY: U64 = 4u64
+
+// The second input can use existing values, low-bit masks and unchanged memory.
+private data KeccakWord(val kind: U64, val payload: U64, val bits: U64)
+private data KeccakPair(val pc: U64, val first: KeccakWord, val second: KeccakWord)
+private const UNKNOWN_KECCAK_WORD: KeccakWord = KeccakWord(KECCAK_UNKNOWN, 0u64, 0u64)
+private const NO_KECCAK_PAIR: KeccakPair = KeccakPair(0u64, UNKNOWN_KECCAK_WORD, UNKNOWN_KECCAK_WORD)
+
+private fun keccakWordLiteral(state: &Array<U64, 2048>, word: &KeccakWord): U64 {
+  if (word.kind == KECCAK_LITERAL) { return word.payload }
+  if (word.kind == KECCAK_VALUE && valueBacking(state, word.payload) == CONSTANT && word.bits <= 64u64) {
+    val low = valueLiteral(state, word.payload, 0u64)
+    return if (word.bits < 64u64) { low & ((1u64 << (word.bits & 63u64)) -% 1u64) } else { low }
+  }
+  0xffffffffffffffffu64
+}
+
+private fun keccakMaskLimb(bits: U64, limb: U64): U64 {
+  val start = limb *% 64u64
+  if (bits <= start) { return 0u64 }
+  val n = bits -% start
+  if (n >= 64u64) { return 0xffffffffffffffffu64 }
+  (1u64 << (n & 63u64)) -% 1u64
+}
+
+private fun keccakLowMask(state: &Array<U64, 2048>, word: &KeccakWord): U64 {
+  if (word.kind == KECCAK_MASK) { return word.bits }
+  if (word.kind == KECCAK_LITERAL) {
+    val x = word.payload
+    if ((x & (x +% 1u64)) == 0u64) { return 64u64 -% clz(x) }
+  }
+  if (word.kind == KECCAK_VALUE && valueBacking(state, word.payload) == CONSTANT) {
+    for (limb in 0u64 until 4u64) {
+      if ((valueLiteral(state, word.payload, limb) & keccakMaskLimb(word.bits, limb)) != keccakMaskLimb(word.bits, limb)) {
+        return 257u64
+      }
+    }
+    return word.bits
+  }
+  257u64
+}
+
+private fun keccakAnd(state: &Array<U64, 2048>, a: &KeccakWord, b: &KeccakWord): KeccakWord {
+  val mask = keccakLowMask(state, a)
+  if (mask > 256u64) { return UNKNOWN_KECCAK_WORD }
+  if (mask == 0u64) { return KeccakWord(KECCAK_LITERAL, 0u64, 0u64) }
+  if (b.kind == KECCAK_VALUE || b.kind == KECCAK_MASK) {
+    return KeccakWord(b.kind, b.payload, minBits(mask, b.bits))
+  }
+  if (b.kind == KECCAK_LITERAL) {
+    return KeccakWord(KECCAK_LITERAL, b.payload & keccakMaskLimb(mask, 0u64), minBits(mask, b.bits))
+  }
+  UNKNOWN_KECCAK_WORD
+}
+
+private fun keccakPush(code: &Slice<U8>, pc: U64, n: U64): KeccakWord {
+  var low = 0u64
+  var width = 0u64
+  var allLowOnes = true
+  var lowOnes = 0u64
+  var seenPartial = false
+  for (i in 0u64 until n) {
+    val b = readByte(code, pc +% n -% i)
+    if (b != 0u64) { width = i *% 8u64 +% 64u64 -% clz(b) }
+    if (i < 8u64) { low = low | (b << ((i *% 8u64) & 63u64)) }
+    if (!seenPartial) {
+      if ((b & (b +% 1u64)) == 0u64) { lowOnes = lowOnes +% (64u64 -% clz(b)) }
+      else { allLowOnes = false }
+      seenPartial = b != 255u64
+    } else if (b != 0u64) {
+      allLowOnes = false
+    }
+  }
+  if (width <= 64u64) { return KeccakWord(KECCAK_LITERAL, low, width) }
+  if (allLowOnes) { return KeccakWord(KECCAK_MASK, 0u64, lowOnes) }
+  UNKNOWN_KECCAK_WORD
+}
+
+private fun keccakFutureWord(off: U64, covered: U64, stores: U64,
+                             offsets: &Array<U64, 8>, values: &Array<KeccakWord, 8>): KeccakWord {
+  for (i in 0u64 until stores) {
+    val slot = (stores -% 1u64 -% i) & 7u64
+    val written = offsets[slot]
+    if (off == written) { return values[slot] }
+    if (jitWordOverlap(off, written)) { return UNKNOWN_KECCAK_WORD }
+  }
+  if (off +% 32u64 <= covered) { return KeccakWord(KECCAK_MEMORY, off, 256u64) }
+  UNKNOWN_KECCAK_WORD
+}
+
+private fun planKeccakPair(state: &Array<U64, 2048>, code: &Slice<U8>, start: U64, end: U64): KeccakPair {
+  val h = state[HEIGHT_S]
+  if (h < 2u64 || h > 96u64 || state[VALUECOUNT_S] >= 112u64) { return NO_KECCAK_PAIR }
+  val offset = state[STACK_S + ((h -% 1u64) & 127u64)]
+  val length = state[STACK_S + ((h -% 2u64) & 127u64)]
+  if (valueBacking(state, offset) != CONSTANT || valueBits(state, offset) > 12u64 ||
+      valueBacking(state, length) != CONSTANT || valueBits(state, length) > 7u64) { return NO_KECCAK_PAIR }
+  val n = valueLiteral(state, length, 0u64)
+  if ((n != 32u64 || state[KECCAK32_WORD_S] == 0u64) &&
+      (n != 64u64 || state[KECCAK64_WORD_S] == 0u64)) { return NO_KECCAK_PAIR }
+  val off = valueLiteral(state, offset, 0u64)
+  val covered = maxBits(state[CHECKED_MSIZE_S], off +% n)
+
+  // Model stack dependencies and fixed MSTORE writes. Other allowed memory
+  // operations are reads. Storage operations still run at their original PCs.
+  var stack: Array<KeccakWord, 128> = [UNKNOWN_KECCAK_WORD; 128]
+  for (i in 0u64 until (h -% 2u64)) {
+    val id = state[STACK_S + (i & 127u64)]
+    stack[i & 127u64] = KeccakWord(KECCAK_VALUE, id, valueBits(state, id))
+  }
+  var height = h -% 1u64  // The first hash result remains unknown to the analysis.
+  var offsets: Array<U64, 8> = [0u64; 8]
+  var values: Array<KeccakWord, 8> = [UNKNOWN_KECCAK_WORD; 8]
+  var stores = 0u64
+  var pc = start +% 1u64
+  for (step in 0u64 until 32u64) {
+    if (pc >= end || height >= 128u64) { break }
+    val op = readByte(code, pc)
+    val a = stack[(height -% 1u64) & 127u64]
+    val b = stack[(height -% 2u64) & 127u64]
+    if (op == OP_KECCAK256) {
+      val dst = keccakWordLiteral(state, a)
+      if (height < 2u64 || dst > 4095u64 || keccakWordLiteral(state, b) != n) { break }
+      val first = keccakFutureWord(dst, covered, stores, offsets, values)
+      val second = if (n == 64u64) { keccakFutureWord(dst +% 32u64, covered, stores, offsets, values) } else { first }
+      if (first.kind == KECCAK_UNKNOWN || second.kind == KECCAK_UNKNOWN) { break }
+      return KeccakPair(pc, first, second)
+    }
+    if (op >= OP_PUSH0 && op <= OP_PUSH32) {
+      stack[height & 127u64] = keccakPush(code, pc, op -% OP_PUSH0)
+      height = height +% 1u64
+    } else if (op >= OP_DUP1 && op <= OP_DUP16) {
+      val depth = op -% OP_DUP1 +% 1u64
+      if (height < depth) { break }
+      stack[height & 127u64] = stack[(height -% depth) & 127u64]
+      height = height +% 1u64
+    } else if (op >= OP_SWAP1 && op <= OP_SWAP16) {
+      val depth = op -% OP_SWAP1 +% 2u64
+      if (height < depth) { break }
+      val at = (height -% depth) & 127u64
+      stack[(height -% 1u64) & 127u64] = stack[at]
+      stack[at] = a
+    } else if (op == OP_AND || op == OP_ADD || op == OP_SUB || op == OP_MSTORE || op == OP_SSTORE) {
+      if (height < 2u64) { break }
+      height = height -% 2u64
+      if (op == OP_MSTORE) {
+        val dst = keccakWordLiteral(state, a)
+        if (dst > 4095u64 || stores >= 8u64) { break }
+        offsets[stores & 7u64] = dst
+        values[stores & 7u64] = b
+        stores = stores +% 1u64
+      } else if (op != OP_SSTORE) {
+        var value = UNKNOWN_KECCAK_WORD
+        if (op == OP_AND) {
+          value = keccakAnd(state, a, b)
+          if (value.kind == KECCAK_UNKNOWN) { value = keccakAnd(state, b, a) }
+        } else {
+          // Literal offsets and sizes can be assembled with ADD or SUB.
+          // Stay in the low limb and abandon wrapping subtraction.
+          val lhs = keccakWordLiteral(state, a)
+          val rhs = keccakWordLiteral(state, b)
+          if (lhs <= 0xffffffffu64 && rhs <= 0xffffffffu64 && (op == OP_ADD || lhs >= rhs)) {
+            val literal = if (op == OP_ADD) { lhs +% rhs } else { lhs -% rhs }
+            value = KeccakWord(KECCAK_LITERAL, literal, 64u64 -% clz(literal))
+          }
+        }
+        stack[height & 127u64] = value
+        height = height +% 1u64
+      }
+    } else if (op == OP_SLOAD || op == OP_MLOAD || op == OP_CALLDATALOAD) {
+      if (height == 0u64) { break }
+      stack[(height -% 1u64) & 127u64] = UNKNOWN_KECCAK_WORD
+    } else if (op == OP_POP) {
+      if (height == 0u64) { break }
+      height = height -% 1u64
+    } else {
+      break
+    }
+    pc = pc +% 1u64 +% immediateSize(op)
+  }
+  NO_KECCAK_PAIR
+}
+
+private fun emitKeccakHighLimb(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                               lane: U64, source: U64, bits: U64) {
+  if (source == A_ZR || bits == 0u64) {
+    emitWord(words, state, jitEncodeInsHighD(lane, A_ZR))
+  } else {
+    if (bits < 64u64) { emitBitfield(words, state, false, source, source, 0u64, bits -% 1u64) }
+    emitRev(words, state, source, source)
+    emitWord(words, state, jitEncodeInsHighD(lane, source))
+  }
+}
+
+private fun emitKeccakHighWord(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                               word: &KeccakWord, first: U64) {
+  if (word.kind == KECCAK_MEMORY) {
+    addImm(words, state, ADDR, MEMORY, word.payload)
+    for (i in 0u64 until 4u64) {
+      emitLoadStore(words, state, A_LDR, T0, ADDR, i *% 8u64)
+      emitWord(words, state, jitEncodeInsHighD(first +% i, T0))
+    }
+  } else if (word.kind == KECCAK_VALUE && valueBacking(state, word.payload) != CONSTANT &&
+             !valueInRegs(state, word.payload)) {
+    for (pair in 0u64 until 2u64) {
+      val limb = pair *% 2u64
+      // Reading the original backing leaves the allocator and side-exit snapshots intact.
+      readPair(words, state, word.payload, limb, false)
+      val lowBits = word.bits -% minBits(word.bits, limb *% 64u64)
+      val highBits = lowBits -% minBits(lowBits, 64u64)
+      emitKeccakHighLimb(words, state, first +% (3u64 -% limb), T0, lowBits)
+      emitKeccakHighLimb(words, state, first +% (2u64 -% limb), T1, highBits)
+    }
+  } else {
+    for (i in 0u64 until 4u64) {
+      val limb = 3u64 -% i
+      val mask = keccakMaskLimb(word.bits, limb)
+      var r = A_ZR
+      if (word.kind == KECCAK_VALUE && valueBacking(state, word.payload) != CONSTANT) {
+        val reg = valueReg(state, word.payload, limb)
+        if (mask != 0u64 && reg != A_ZR) {
+          if (mask == 0xffffffffffffffffu64) {
+            emitRev(words, state, T0, reg)
+          } else {
+            emitBitfield(words, state, false, T0, reg, 0u64, 63u64 -% clz(mask))
+            emitRev(words, state, T0, T0)
+          }
+          r = T0
+        }
+      } else {
+        val literal = if (word.kind == KECCAK_VALUE) { valueLiteral(state, word.payload, limb) & mask }
+                      else if (word.kind == KECCAK_MASK) { mask }
+                      else if (limb == 0u64) { word.payload } else { 0u64 }
+        if (literal != 0u64) {
+          loadImmediate(words, state, T0, byteSwap(literal))
+          r = T0
+        }
+      }
+      emitWord(words, state, jitEncodeInsHighD(first +% i, r))
+    }
+  }
+}
+
+private fun emitKeccakSecondResult(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, id: U64) {
+  val slot = spillOffset(id)
+  for (pair in 0u64 until 2u64) {
+    val lane = 3u64 -% pair *% 2u64
+    emitWord(words, state, jitEncodeUmovHighD(T0, lane))
+    emitWord(words, state, jitEncodeUmovHighD(T1, lane -% 1u64))
+    emitRev(words, state, T0, T0)
+    emitRev(words, state, T1, T1)
+    emitPair(words, state, A_STP, T0, T1, A_SP, slot +% (pair *% 16u64).truncI64(), ADDR)
+  }
+}
+
 private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
                          stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
                          stubCount: &mut U64, stubPoolUsed: &mut U64,
-                         pc: U64, remaining: U64, offsets: &Array<U64, 8>, ids: &Array<U64, 8>) {
+                         pc: U64, remaining: U64, offsets: &Array<U64, 8>, ids: &Array<U64, 8>,
+                         pair: &KeccakPair, pending: U64): U64 {
   val offId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 1u64) & 127u64)]
   val lenId: U64 = state[STACK_S + ((state[HEIGHT_S] -% 2u64) & 127u64)]
   val constLen: Bool = (((valueBacking(state, lenId) == CONSTANT) && (valueBits(state, lenId) <= 8u64)) && (valueLiteral(state, lenId, 0u64) < 136u64))
   val canOutOfLine: Bool = ((((stubCount < MAX_STUBS) && (state[VALUECOUNT_S] < 127u64)) && (((stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S])) +% 14u64) <= STUB_POOL_CAP)) && (pc < 0xffffffu64) && (remaining < 0xffffffffu64))
   if (!canOutOfLine) {
     helperOp(words, state, OP_KECCAK256, pc, remaining)
-    return
+    return 128u64
   }
   setValuePins(state, offId, (valuePins(state, offId) +% 1u64))
   setValuePins(state, lenId, (valuePins(state, lenId) +% 1u64))
@@ -3041,6 +3308,9 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   if (!constLen) {
     materialize(words, state, lenId)
   }
+  val paired = pair.pc != 0u64
+  // The second digest is an unpublished SSA result in a private spill slot.
+  val reserved = if (paired) { newValue(state, SPILL_SLOT, 256u64) } else { 128u64 }
   val outputValue: U64 = newValue(state, DIRTY, 256u64)
   val out: U64 = materialize(words, state, outputValue)
   val o0: U64 = valueReg(state, out, 0u64)
@@ -3074,7 +3344,7 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
         miss2 = emitWord(words, state, (A_BCOND | A_LO))
         state[CHECKED_MSIZE_S] = needMem
       }
-      if (!hasWord0 || (cLen == 64u64 && !hasWord1)) {
+      if (pending == 128u64 && (!hasWord0 || (cLen == 64u64 && !hasWord1))) {
         if (cOff == 0u64) {
           emitMove(words, state, ADDR, MEMORY)
         } else {
@@ -3112,7 +3382,21 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
       miss = emitWord(words, state, (A_BCOND | A_LO))
       emitImm(words, state, A_SUB, GAS, GAS, extra)
     }
-    if (native32) {
+    if (pending < 128u64) {
+      val slot = spillOffset(pending)
+      emitPair(words, state, A_LDP, o0, o1, A_SP, slot, ADDR)
+      emitPair(words, state, A_LDP, o2, o3, A_SP, slot +% 16i64, ADDR)
+    } else if (paired) {
+      emitKeccakInputWord(words, state, word0, 0u64)
+      if (native64) { emitKeccakInputWord(words, state, word1, KECCAK32_LANES) }
+      emitKeccakHighWord(words, state, pair.first, 0u64)
+      if (native64) { emitKeccakHighWord(words, state, pair.second, KECCAK32_LANES) }
+      val target = if (native32) { state[KECCAK32_WORD_S] +% KECCAK32_LANES }
+                   else { state[KECCAK64_WORD_S] +% KECCAK64_LANES }
+      emitBl(words, state, target)
+      emitKeccakExtract(words, state, o0, o1, o2, o3)
+      emitKeccakSecondResult(words, state, reserved)
+    } else if (native32) {
       if (hasWord0) {
         emitKeccakInputWord(words, state, word0, 0u64)
         emitBl(words, state, state[KECCAK32_WORD_S] +% KECCAK32_LANES)
@@ -3309,7 +3593,15 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
     }
   }
   val rejoinWord: U64 = state[WORDCOUNT_S]
-  if (((miss != 0u64) || (miss1 != 0u64) || (miss2 != 0u64))) {
+  if (paired) {
+    // A miss exits before this hash. Rejoining would skip producing its paired digest.
+    val slow = emitWord(words, state, A_B)
+    val exit = state[WORDCOUNT_S]
+    if (miss != 0u64) { patchBranch(words, state, miss, exit) }
+    if (miss2 != 0u64) { patchBranch(words, state, miss2, exit) }
+    fallback(words, state, pc, remaining)
+    patchBranch(words, state, slow, state[WORDCOUNT_S])
+  } else if (((miss != 0u64) || (miss1 != 0u64) || (miss2 != 0u64))) {
     val mainBranch: U64 = (if ((miss != 0u64)) { miss } else { (if ((miss2 != 0u64)) { miss2 } else { miss1 }) })
     val ext1: U64 = (if ((mainBranch == miss)) { miss1 } else { (if ((mainBranch == miss2)) { miss1 } else { 0u64 }) })
     val ext2: U64 = (if ((mainBranch == miss)) { miss2 } else { 0u64 })
@@ -3326,6 +3618,7 @@ private fun inlineKeccak(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
   unpin(state, lenId)
   pushValue(state, outputValue)
   unpin(state, outputValue)
+  reserved
 }
 
 private fun helperOp(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64, pc: U64, gasCredit: U64) {
@@ -3405,6 +3698,10 @@ private fun predicate(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: 
   val gt: Bool = ((op == OP_GT) || (op == OP_SGT))
   val isLeft: U64 = (if (gt) { y } else { x })
   val right: U64 = (if (gt) { x } else { y })
+  if (((op == OP_SLT) || (op == OP_SGT)) && valueBits(state, right) == 0u64 && width == 256u64) {
+    emitReg(words, state, A_SUBS, A_ZR, valueReg(state, isLeft, 3u64), A_ZR)
+    return A_LT
+  }
   if ((((op == OP_SLT) || (op == OP_SGT)) && isKnownSigned64(state, x) && isKnownSigned64(state, y))) {
     emitReg(words, state, A_SUBS, A_ZR, valueReg(state, isLeft, 0u64), valueReg(state, right, 0u64))
     return A_LT
@@ -3811,6 +4108,109 @@ private fun trySmallMul(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, x:
   materialize(words, state, source)
   val out = pushResultReuse(words, state, bits, true, source, false, 0u64)
   emitWord(words, state, jitEncodeAddShifted(valueReg(state, out, 0u64), valueReg(state, source, 0u64), ctz(power)))
+  true
+}
+
+// A memory address derived by adding a proven small index to a wide
+// base can use the low limb after validating the original base. Any other
+// base resumes at ADD, where wrapped addresses retain their EVM meaning.
+private fun tryNarrowAddressAdd(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                                stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
+                                stubCount: &mut U64, stubPoolUsed: &mut U64,
+                                pc: U64, gasCredit: U64): Bool {
+  if (stubCount >= MAX_STUBS || stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S]) > STUB_POOL_CAP) { return false }
+  val top = state[HEIGHT_S] -% 1u64
+  val x = state[STACK_S + (top & 127u64)]
+  val y = state[STACK_S + ((top -% 1u64) & 127u64)]
+  val base = if (valueBits(state, x) > 64u64) { x } else { y }
+  val index = if (base == x) { y } else { x }
+  if (valueBits(state, base) <= 64u64 || valueBits(state, index) > 32u64 ||
+      valueBits(state, index) == 0u64 || valueBacking(state, base) == CONSTANT) { return false }
+  setValuePins(state, base, valuePins(state, base) +% 1u64)
+  setValuePins(state, index, valuePins(state, index) +% 1u64)
+  materialize(words, state, base)
+  materialize(words, state, index)
+  val tooWide = guardMemOperand(words, state, base)
+  stubPoolUsed = recordStub(state, stubMeta, stubPool, stubCount, stubPoolUsed, tooWide,
+                            STUB_KIND_FALLBACK, pc, gasCredit, state[HEIGHT_S])
+  stubCount = stubCount +% 1u64
+  for (i in 1u64 until 4u64) {
+    val r = valueReg(state, base, i)
+    if (r != A_ZR) { state[USED_S] = state[USED_S] & ~(1u64 << (r & 63u64)) }
+    setValueReg(state, base, i, A_ZR)
+  }
+  setValueBits(state, base, 32u64)
+  unpin(state, base)
+  unpin(state, index)
+  popValue(state)
+  popValue(state)
+  val out = pushResultReuse(words, state, 33u64, true, base, true, index)
+  emitReg(words, state, A_ADD, valueReg(state, out, 0u64), valueReg(state, base, 0u64), valueReg(state, index, 0u64))
+  unpin(state, base)
+  unpin(state, index)
+  true
+}
+
+// Keep a signed memory operand and its product in emitter scratch registers
+// when the adjacent addition can update a dead accumulator in place.
+private fun tryLoadMulAdd(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                          stubMeta: &mut Array<U64, 512>, stubPool: &mut Array<U64, 16384>,
+                          stubCount: &mut U64, stubPoolUsed: &mut U64, pc: U64, gasCredit: U64): Bool {
+  if (stubCount >= MAX_STUBS || stubPoolUsed +% snapNeedWords(state, state[HEIGHT_S]) > STUB_POOL_CAP) { return false }
+  val top = state[HEIGHT_S] -% 1u64
+  val off = state[STACK_S + (top & 127u64)]
+  val factor = state[STACK_S + ((top -% 1u64) & 127u64)]
+  val acc = state[STACK_S + ((top -% 2u64) & 127u64)]
+  if (!isKnownSigned64(state, factor) || valueBits(state, factor) == 0u64 ||
+      limbs(state, acc) != 4u64 || valueRefs(state, acc) != 1u64 || valuePins(state, acc) != 0u64 ||
+      valueBacking(state, acc) == CONSTANT) { return false }
+  setValuePins(state, off, valuePins(state, off) +% 1u64)
+  setValuePins(state, factor, valuePins(state, factor) +% 1u64)
+  setValuePins(state, acc, valuePins(state, acc) +% 1u64)
+  materialize(words, state, off)
+  materialize(words, state, factor)
+  materialize(words, state, acc)
+  val offReg = valueReg(state, off, 0u64)
+  val factorReg = valueReg(state, factor, 0u64)
+  val badOff = guardMemOperand(words, state, off)
+  if (offReg == A_ZR) {
+    loadImmediate(words, state, T0, 32u64)
+  } else {
+    emitImm(words, state, A_ADD, T0, offReg, 32u64)
+  }
+  emitReg(words, state, A_SUBS, A_ZR, MSIZE, T0)
+  val badWindow = emitWord(words, state, A_BCOND | A_LO)
+  emitReg(words, state, A_ADD, ADDR, MEMORY, offReg)
+  emitPair(words, state, A_LDP, T0, T1, ADDR, 16i64, TARGET)
+  emitRev(words, state, T1, T1)
+  emitShift(words, state, A_ASRV, TARGET, T1, 63u64)
+  emitReg(words, state, A_SUBS, A_ZR, T0, TARGET)
+  emitPair(words, state, A_LDP, ADDR, T0, ADDR, 0i64, T0)
+  emitWord(words, state, jitEncodeCcmpEq(ADDR, TARGET))
+  emitWord(words, state, jitEncodeCcmpEq(T0, TARGET))
+  val wide = emitWord(words, state, A_BCOND | A_NE)
+  stubPoolUsed = recordStubEx(state, stubMeta, stubPool, stubCount, stubPoolUsed, wide,
+                              STUB_KIND_FALLBACK, pc, gasCredit, state[HEIGHT_S], badOff, badWindow)
+  stubCount = stubCount +% 1u64
+  emitReg(words, state, A_MUL, T0, T1, factorReg)
+  emitReg(words, state, A_SMULH, T1, T1, factorReg)
+  emitShift(words, state, A_ASRV, ADDR, T1, 63u64)
+  unpin(state, off)
+  unpin(state, factor)
+  unpin(state, acc)
+  popValue(state)
+  popValue(state)
+  popValue(state)
+  val out = pushResultReuse(words, state, 256u64, true, acc, false, 0u64)
+  for (i in 0u64 until 4u64) {
+    val insn = if (i == 0u64) { A_ADDS } else if (i == 3u64) { A_ADC } else { A_ADCS }
+    val limb = if (i == 0u64) { T0 } else if (i == 1u64) { T1 } else { ADDR }
+    val r = valueReg(state, out, i)
+    emitReg(words, state, insn, r, r, limb)
+  }
+  unpin(state, off)
+  unpin(state, factor)
+  unpin(state, acc)
   true
 }
 
@@ -4549,6 +4949,39 @@ private fun tryCheckedMulDiv(words: &mut Slice<U32>, state: &mut Array<U64, 2048
   true
 }
 
+// For SDIV by two, add the dividend's sign bit before SAR to round
+// the quotient toward zero across all four limbs.
+private fun trySignedHalf(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                                    dividend: U64, divisor: U64): Bool {
+  if (valueBacking(state, divisor) != CONSTANT || valueBits(state, divisor) != 2u64 ||
+      valueLiteral(state, divisor, 0u64) != 2u64 || isKnownSigned64(state, dividend)) { return false }
+  val shift = 1u64
+  popValue(state)
+  popValue(state)
+  unpin(state, dividend)
+  unpin(state, divisor)
+  val x = dividend
+  if (valueBits(state, x) < 256u64) {
+    val out = pushResultReuse(words, state, valueBits(state, x) -% shift, true, x, false, 0u64)
+    shiftFixed(words, state, x, out, OP_SHR, shift)
+    return true
+  }
+  val out = pushResultReuse(words, state, 256u64, true, x, false, 0u64)
+  val high = valueReg(state, x, 3u64)
+  emitShift(words, state, A_LSRV, T0, high, 63u64)
+  for (i in 0u64 until 4u64) {
+    val insn = if (i == 0u64) { A_ADDS } else if (i == 3u64) { A_ADC } else { A_ADCS }
+    emitReg(words, state, insn, valueReg(state, out, i), valueReg(state, x, i), if (i == 0u64) { T0 } else { A_ZR })
+  }
+  for (i in 0u64 until 3u64) {
+    val r = valueReg(state, out, i)
+    emitExtract(words, state, r, valueReg(state, out, i +% 1u64), r, shift)
+  }
+  val r = valueReg(state, out, 3u64)
+  emitShift(words, state, A_ASRV, r, r, shift)
+  true
+}
+
 // Inline narrow division and modulo. Use the original EVM arithmetic helpers for wider operands.
 private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64) {
   val signedWord: Bool = ((op == OP_SDIV) || (op == OP_SMOD))
@@ -4560,6 +4993,11 @@ private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U
   setValuePins(state, yi, (valuePins(state, yi) +% 1u64))
   val x: U64 = materialize(words, state, xi)
   val y: U64 = yi
+  if (op == OP_SDIV && trySignedHalf(words, state, x, y)) {
+    unpin(state, xi)
+    unpin(state, yi)
+    return
+  }
   val k: U64 = (if ((!signedWord && !modular)) { val tmp2 = powerOfTwo(state, y); tmp2 } else { 256u64 })
   if ((k < 256u64)) {
     val tmp3 = popValue(state)
@@ -5923,6 +6361,8 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
   var calldataNext = 0u64
   for (seg in 0u64 until MAX_SEGMENTS) {
     state[SEG_S] = seg
+    var pairedAt = 0u64
+    var pairedValue = 128u64
     var remaining: U64 = curGas
     var contFallthrough: Bool = false
     var contFromJump: Bool = false
@@ -6090,7 +6530,9 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                           }
                         }
                       }
-                      if (!sroaHit) {
+                      val loadMulAdd = deferHigh && pc +% 2u64 < curLast && readByte(code, pc +% 2u64) == OP_ADD &&
+                        tryLoadMulAdd(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, remaining +% cost)
+                      if (!sroaHit && !loadMulAdd) {
                         var trackStore: Bool = false
                         var storeOff: U64 = 0u64
                         var storeVal: U64 = 128u64
@@ -6142,7 +6584,10 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                           }
                         }
                       }
-                      if (deferHigh) {
+                      if (loadMulAdd) {
+                        remaining = remaining -% 8u64
+                        pc = pc +% 2u64
+                      } else if (deferHigh) {
                         binaryOp(words, state, mulMeta, mulCount, OP_MUL)
                         state[RAW_LOAD_S] = 128u64
                         remaining = remaining -% 5u64
@@ -6159,8 +6604,20 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                       } else if ((op == OP_SSTORE)) {
                         inlineSstore(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, (remaining +% cost))
                       } else if ((op == OP_KECCAK256)) {
-                        if (!foldConstKeccak(words, state, sroaOff, sroaVal, sroaSegment, pc, remaining +% cost)) {
-                          inlineKeccak(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc, remaining +% cost, sroaOff, sroaVal)
+                        if (pc == pairedAt && pairedValue < 128u64) {
+                          inlineKeccak(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc,
+                                       remaining +% cost, sroaOff, sroaVal, NO_KECCAK_PAIR, pairedValue)
+                          unpin(state, pairedValue)
+                          pairedAt = 0u64
+                          pairedValue = 128u64
+                        } else if (!foldConstKeccak(words, state, sroaOff, sroaVal, sroaSegment, pc, remaining +% cost)) {
+                          val pair = planKeccakPair(state, code, pc, curLast)
+                          val produced = inlineKeccak(words, state, stubMeta, stubPool, stubCount, stubPoolUsed, pc,
+                                                     remaining +% cost, sroaOff, sroaVal, pair, 128u64)
+                          if (produced < 128u64) {
+                            pairedAt = pair.pc
+                            pairedValue = produced
+                          }
                         }
                       } else {
                         if (op >= OP_LOG0 && op <= OP_LOG4) {
@@ -6186,7 +6643,12 @@ private fun emitBlock(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, code
                                 if ((env >= 0i64)) {
                                   envWord(words, state, (env).truncU64())
                                 } else {
-                                  if (tryMulShift(words, state, code, op, pc, curLast)) {
+                                  val next = if (pc +% 1u64 < curLast) { readByte(code, pc +% 1u64) } else { 0u64 }
+                                  if (op == OP_ADD && (next == OP_MLOAD || next == OP_MSTORE) &&
+                                      tryNarrowAddressAdd(words, state, stubMeta, stubPool, stubCount,
+                                                          stubPoolUsed, pc, remaining +% cost)) {
+                                    // The following memory opcode still performs its normal window check.
+                                  } else if (tryMulShift(words, state, code, op, pc, curLast)) {
                                     remaining = remaining -% 6u64
                                     pc = pc +% 3u64
                                   } else if (tryDeadSwapPop(words, state, code, mulMeta, mulCount, op, pc, curLast)) {

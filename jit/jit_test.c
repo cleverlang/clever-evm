@@ -70,6 +70,92 @@ static void test_const_keccak(Frame *f) {
     assert(memcmp(f->stack, digest, sizeof(digest)) == 0);
 }
 
+static void test_paired_keccak(Frame *f) {
+    uint8_t code[] = {
+        0x60, 6, 0x60, 32, 0x52,
+        0x36, 0x5f, 0x35, 0x5f, 0x52,
+        0x60, 0, 0x5f, 0x20,
+        0x90, 0x5f, 0x52,
+        0x60, 0, 0x60, 16, 0x01,            /* Assemble the second length with ADD. */
+        0x60, 1, 0x60, 1, 0x03, 0x20, 0x00 /* Assemble offset zero with SUB. */
+    };
+    for (size_t i = 0; i < sizeof(f->input); ++i) f->input[i] = (uint8_t)(i + 17);
+    for (uint8_t len = 32; len <= 64; len += 32) {
+        code[11] = len;
+        code[18] = len - 16;
+        uint8_t first[64] = {[63] = 6}, second[64] = {[31] = 32, [63] = 6};
+        uint64_t digests[8];
+        memcpy(first, f->input, sizeof(f->input));
+        clever_evm_keccak256(first, len, digests, 4);
+        clever_evm_keccak256(second, len, digests + 4, 4);
+        load(f, code, sizeof(code));
+        assert(run(f, sizeof(code), 1000) == 0);
+        assert(f->res[8] == 2 && memcmp(f->stack, digests, sizeof(digests)) == 0);
+        uint64_t just_short = 999 - f->res[1];
+        assert(run(f, sizeof(code), just_short) == 16);
+        assert(f->res[7] == sizeof(code) - 2 && f->res[1] == 0);
+        assert(memcmp(f->stack, digests, 4 * sizeof(uint64_t)) == 0);
+    }
+}
+
+static void test_signed_mac(Frame *f) {
+    const uint8_t code[] = {
+        0x5f, 0x35, 0x36, 0x52,             /* Store input at CALLDATASIZE. */
+        0x5f, 0x35,                         /* Accumulator. */
+        0x5f, 0x35, 0x5f, 0x0b,             /* Signed low byte of input. */
+        0x36, 0x51, 0x02, 0x01, 0x00
+    };
+    load(f, code, sizeof(code));
+    memset(f->input, 0, sizeof(f->input));
+    f->input[31] = 254;
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 54, 64);
+    assert(f->stack[0] == UINT64_MAX - 253);
+    assert(f->stack[1] == UINT64_MAX && f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+    assert(run(f, sizeof(code), 45) == 16);
+    outcome(f, sizeof(code) - 2, 2, 0, 64);
+
+    /* A wide memory operand takes the original EVM path. */
+    f->input[21] = 1;
+    f->input[31] = 3;
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 54, 64);
+    assert(f->stack[0] == 12 && f->stack[1] == (UINT64_C(1) << 18));
+    assert(!(f->stack[2] | f->stack[3]));
+}
+
+static void test_address_add(Frame *f) {
+    const uint8_t code[] = {
+        0x60, 42, 0x5f, 0x52,
+        0x5f, 0x35, 0x60, 1, 0x01, 0x51, 0x00
+    };
+    load(f, code, sizeof(code));
+    memset(f->input, 0, sizeof(f->input));
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 72, 64);
+    assert(f->stack[0] == 42 * 256);
+    assert(run(f, sizeof(code), 27) == 16);
+    outcome(f, sizeof(code) - 2, 1, 0, 32);
+
+    /* The native guard must resume at ADD for a full-width wrapping base. */
+    memset(f->input, 0xff, sizeof(f->input));
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 75, 32);
+    assert(f->stack[0] == 42 && !(f->stack[1] | f->stack[2] | f->stack[3]));
+}
+
+static void test_signed_shift_division(Frame *f) {
+    const uint8_t code[] = {0x60, 2, 0x5f, 0x35, 0x05, 0x00};
+    load(f, code, sizeof(code));
+    memset(f->input, 0xff, sizeof(f->input));
+    f->input[23] = 0xfe;
+    f->input[31] = 0xfd; /* -2^64 - 3. */
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 87, 0);
+    assert(f->stack[0] == (UINT64_MAX >> 1));
+    assert(f->stack[1] == UINT64_MAX && f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+}
+
 static void test_log_and_halt(Frame *f) {
     uint64_t state[8] = {0}, journal[8] = {0}, logs[24];
     uint8_t ldata[32];
@@ -346,6 +432,10 @@ int main(void) {
     assert(f.stack[0] == 9 && f.stack[1] == 1536 && f.stack[2] == 65536 && f.stack[3] == 0);
 
     test_const_keccak(&f);
+    test_paired_keccak(&f);
+    test_signed_mac(&f);
+    test_address_add(&f);
+    test_signed_shift_division(&f);
     test_log_and_halt(&f);
     test_warm_storage(&f);
     puts("jit_test: resume, gas, stack, storage, logs, Keccak, memory, division, jump bitmap and code identity ok");
