@@ -246,6 +246,29 @@ law secp_fe4_square_max(): {
   proof by lean:
     rfl
 
+law secp_fe4_weak_representatives(): {
+  val max = 0xFFFFFFFFFFFFFFFFu64
+  val prime = U256(FE_P0, max, max, max)
+  val upper = U256(max, max, max, max)
+  val negativeUpper = U256(0xFFFFFFFDFFFFF85Fu64, max, max, max)
+  fe4IsZero(fe4Add(prime, prime)) &&
+  fe4IsZero(fe4Mul(prime, upper)) &&
+  eq256(fe4Norm(fe4Add(upper, upper)), u256(2u64 *% (FE_R -% 1u64))) &&
+  eq256(fe4Norm(fe4Sub(z256(), upper)), negativeUpper)
+}
+  proof by lean:
+    rfl
+
+law secp_fe4_weak_half_max(): {
+  val max = 0xFFFFFFFFFFFFFFFFu64
+  val upper = U256(max, max, max, max)
+  val half = fe4Half(upper)
+  eq256(fe4Norm(half), u256((FE_R -% 1u64) >> 1)) &&
+  eq256(fe4Norm(fe4Dbl(half)), fe4Norm(upper))
+}
+  proof by lean:
+    rfl
+
 law secp_fe4_interleaved_inverse_and_squares(): {
   val r = u256(2u64)
   val x = u256(3u64)
