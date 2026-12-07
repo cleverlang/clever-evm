@@ -113,13 +113,13 @@ fun bls12381FieldInvRoundtripOk(): Bool {
   okFp && okFp2
 }
 
-// Exercise signed redundant inputs and both pseudo-Mersenne folds against the
+// Exercise redundant inputs and both pseudo-Mersenne folds against the
 // 4x64 field reference, including the cross-limb and modulus boundaries.
 fun secpFe52Boundary(x: U256, y: U256): Bool {
   val a = fe52FromWord(x)
   val b = fe52FromWord(y)
   val sum = fe52Add(a, b)
-  val diff = fe52Sub(a, b)
+  val diff = fe52Sub(a, b, 2u64)
   val product = fe52Mul(sum, diff)
   val square = fe52Sqr(diff)
   val oldsum = fe4Add(x, y)
@@ -130,7 +130,7 @@ fun secpFe52Boundary(x: U256, y: U256): Bool {
   eq256(fe52Norm(fe52Half(a)), fe4Norm(fe4Half(x))) &&
   eq256(fe52Norm(product), fe4Norm(fe4Mul(oldsum, olddiff))) &&
   eq256(fe52Norm(square), fe4Norm(fe4Sqr(olddiff))) &&
-  fe52IsZero(fe52Sub(a, a))
+  fe52IsZero(fe52Sub(a, a, 2u64))
 }
 
 // ==== Precompile Algebraic Laws (Lean 4 Kernel Verified) ====
@@ -175,17 +175,17 @@ law precomp_bls12381_fp_fp2_inv_roundtrip(): bls12381FieldInvRoundtripOk()
   proof by lean:
     rfl
 
-// Signed radix decomposition used before multiplication by the reduction constant.
-law secp_fe52_split52(v: I128):
-  (((v >> 52) << 52) +% (v & 0xFFFFFFFFFFFFFi128)) == v
+// Unsigned radix decomposition used before multiplication by the reduction constant.
+law secp_fe52_split52(v: U128):
+  (((v >> 52) << 52) +% (v & 0xFFFFFFFFFFFFFu128)) == v
   proof by bv
 
-law secp_fe52_split48(v: I128):
-  (((v >> 48) << 48) +% (v & 0xFFFFFFFFFFFFi128)) == v
+law secp_fe52_split48(v: U128):
+  (((v >> 48) << 48) +% (v & 0xFFFFFFFFFFFFu128)) == v
   proof by bv
 
 law secp_fe52_fold_constant():
-  FE52_R260 == (FE_R.truncI64() << 4)
+  FE52_R260 == (FE_R << 4)
   proof by lean:
     rfl
 
@@ -195,7 +195,7 @@ law secp_fe52_boundary_max():
   proof by lean:
     rfl
 
-law secp_fe52_boundary_signed():
+law secp_fe52_boundary_borrow():
   secpFe52Boundary(U256(0x000FFFFFFFFFFFFFu64, 0x1234567812345678u64, 0x8000000000000000u64, 0u64),
                    U256(0u64, 0x1234567812345678u64, 0x8000000000000001u64, 0x8000000000000000u64))
   proof by lean:
@@ -206,14 +206,33 @@ law secp_fe52_zero_modulus():
   proof by lean:
     rfl
 
-// Arithmetic right shift by five covers the whole signed range [-2^58, 2^58).
-// Widening before or after add, subtract or double gives the same value.
-law secp_fe52_lazy_limb_exact(v: I64, w: I64): {
-  val a = v >> 5
-  val b = w >> 5
-  (a +% b).toI128() == a.toI128() +% b.toI128() &&
-  (a -% b).toI128() == a.toI128() -% b.toI128() &&
-  (a << 1).toI128() == a.toI128() +% a.toI128()
+// A double-modulus offset dominates a weakly normalized low limb and
+// keeps the subtraction exact when computed with wrapping U64 primitives.
+law secp_fe52_lazy_limb_exact(v: U64, w: U64): {
+  val a = v & FE52_MASK
+  val b = w & FE52_MASK
+  val bias = FE52_P0 << 1
+  (a +% b).toU128() == a.toU128() +% b.toU128() &&
+  (a +% bias -% b).toU128() == a.toU128() +% bias.toU128() -% b.toU128() &&
+  (a << 1).toU128() == a.toU128() +% a.toU128()
+}
+  proof by bv
+
+// The two odd-pivot inverses used by the batched divsteps remove all
+// selected low bits. Only the low six bits can affect either result.
+law secp_divsteps_neg_inverse(f: U64, g: U64): {
+  val x = (f & 63u64) | 1u64
+  val y = g & 63u64
+  val w6 = (x *% y *% (x *% x -% 2u64)) & 63u64
+  val w4 = (0u64 -% ((x +% (((x +% 1u64) & 4u64) << 1)) *% y)) & 15u64
+  ((y +% x *% w6) & 63u64) == 0u64 && ((y +% x *% w4) & 15u64) == 0u64
+}
+  proof by bv
+
+law secp_fe52_zero_filter(k: U64): {
+  val multiple = k & 31u64
+  val low = (multiple *% FE52_P0) & FE52_MASK
+  ((low *% 0x7f6e22ddacacfu64) & FE52_MASK) == multiple
 }
   proof by bv
 

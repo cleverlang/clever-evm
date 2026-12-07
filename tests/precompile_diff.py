@@ -37,10 +37,12 @@ def check_generator_table():
     source = (ROOT / "src/secp256k1.clvr").read_text()
 
     def read(name):
-        array = re.search(rf"const {name}: Array<U64, \d+> = \[(.*?)\]", source, re.S)
-        limbs = [int(x, 16) for x in re.findall(r"0x[\da-fA-F]+", array[1])]
-        return [sum(limb << (64 * k) for k, limb in enumerate(limbs[i:i + 4]))
-                for i in range(0, len(limbs), 4)]
+        array = re.search(rf"const {name}: Array<SecpFe, (\d+)> = \[(.*?)\]", source, re.S)
+        limbs = [int(x, 16) for x in re.findall(r"0x[\da-fA-F]+", array[2])]
+        if len(limbs) != 5 * int(array[1]):
+            raise SystemExit(f"{name}: invalid limb count")
+        return [sum(limb << (52 * k) for k, limb in enumerate(limbs[i:i + 5]))
+                for i in range(0, len(limbs), 5)]
 
     def add(a, b):
         x, y = a
