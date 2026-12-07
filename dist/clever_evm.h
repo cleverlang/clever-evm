@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_evm_analyze
@@ -106,3 +110,6 @@ uint64_t clever_evm_state_root(uint64_t *at, uint64_t at_len, const uint64_t *st
  */
 void clever_evm_rollback(uint64_t *at, uint64_t at_len, uint64_t *st, uint64_t st_len, uint64_t *tt, uint64_t tt_len, uint64_t *jr, uint64_t jr_len);
 
+#ifdef __cplusplus
+}
+#endif
