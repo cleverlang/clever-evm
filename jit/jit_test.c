@@ -139,6 +139,17 @@ static void test_leaf_continuation(Frame *f) {
     assert(run(f, sizeof(code), 34) == 16);
     outcome(f, 14, 2, 0, 0);
     assert(f->stack[0] == 42 && f->stack[4] == 7);
+
+    const uint8_t split[] = {
+        0x60, 7, 0x60, 40, 0x60, 9, 0x56,
+        0x5b, 0x00,
+        0x5b, 0x60, 14, 0x56, 0x00,
+        0x5b, 0x60, 2, 0x01, 0x90, 0x56,
+    };
+    load(f, split, sizeof(split));
+    assert(run(f, sizeof(split), 100) == 0);
+    outcome(f, 8, 1, 52, 0);
+    assert(f->stack[0] == 42);
 }
 
 static void test_signed_mac(Frame *f) {
@@ -228,6 +239,56 @@ static void test_signed_shift_division(Frame *f) {
     outcome(f, sizeof(code) - 1, 1, 87, 0);
     assert(f->stack[0] == (UINT64_MAX >> 1));
     assert(f->stack[1] == UINT64_MAX && f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+}
+
+static void test_load_windows(Frame *f) {
+    const uint8_t wide_shift[] = {0x5f, 0x35, 0x60, 135, 0x1c, 0x00};
+    load(f, wide_shift, sizeof(wide_shift));
+    for (unsigned i = 0; i < 32; ++i) f->input[i] = (uint8_t)(240 + i);
+    assert(run(f, sizeof(wide_shift), 100) == 0);
+    outcome(f, 5, 1, 89, 0);
+    assert(f->stack[0] == UINT64_C(0xeff1f3f5f7f9fbfd));
+    assert(f->stack[1] == UINT64_C(0x01e1e3e5e7e9ebed));
+    assert(!(f->stack[2] | f->stack[3]));
+
+    const uint8_t memory_sign[] = {
+        0x5f, 0x35, 0x36, 0x52,
+        0x60, 32, 0x51, 0x60, 240, 0x1d, 0x00,
+    };
+    load(f, memory_sign, sizeof(memory_sign));
+    assert(run(f, sizeof(memory_sign), 100) == 0);
+    outcome(f, 10, 1, 72, 64);
+    assert(f->stack[0] == UINT64_C(0xfffffffffffff0f1));
+    assert(f->stack[1] == UINT64_MAX && f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+
+    const uint8_t dynamic_sign[] = {0x5f, 0x35, 0x34, 0x0b, 0x00};
+    load(f, dynamic_sign, sizeof(dynamic_sign));
+    memset(f->input, 0, sizeof(f->input));
+    f->input[22] = 0x80;
+    f->input[23] = 0x31;
+    f->env[8] = 9;
+    assert(run(f, sizeof(dynamic_sign), 100) == 0);
+    outcome(f, 4, 1, 88, 0);
+    assert(f->stack[0] == 0 && f->stack[1] == UINT64_C(0xffffffffffff8031));
+    assert(f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+    f->env[9] = 1;
+    assert(run(f, sizeof(dynamic_sign), 100) == 0);
+    assert(f->stack[0] == 0 && f->stack[1] == 0x8031 && !(f->stack[2] | f->stack[3]));
+    f->env[8] = f->env[9] = 0;
+}
+
+static void test_overlapping_copy(Frame *f) {
+    const uint8_t code[] = {
+        0x61, 1, 2, 0x5f, 0x52,
+        0x61, 3, 4, 0x60, 32, 0x52,
+        0x60, 5, 0x60, 64, 0x52,
+        0x60, 3, 0x60, 31, 0x60, 30, 0x5e,
+        0x5f, 0x51, 0x60, 32, 0x51, 0x60, 64, 0x51, 0x00,
+    };
+    load(f, code, sizeof(code));
+    assert(run(f, sizeof(code), 100) == 0);
+    assert(f->res[8] == 3 && f->res[9] == 96);
+    assert(f->stack[0] == 0x0200 && f->stack[4] == 0x0304 && f->stack[8] == 5);
 }
 
 static void test_log_and_halt(Frame *f) {
@@ -515,6 +576,8 @@ int main(void) {
     test_taken_loop_body(&f);
     test_address_add(&f);
     test_signed_shift_division(&f);
+    test_load_windows(&f);
+    test_overlapping_copy(&f);
     test_log_and_halt(&f);
     test_warm_storage(&f);
     puts("jit_test: resume, gas, stack, storage, logs, Keccak, memory, division, jump bitmap and code identity ok");

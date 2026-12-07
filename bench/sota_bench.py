@@ -107,6 +107,7 @@ def main():
     ap.add_argument("--clever-jit", default=os.path.join(ROOT, "out", "bench", "txbench-jit"))
     ap.add_argument("--baseline", help="previous Clever JIT binary to time in the same rounds")
     ap.add_argument("--evm2", default=os.path.join(ROOT, "ref", "evm2-nocache", "target", "release", "evm2ref-nocache"))
+    ap.add_argument("--evm2-llvm", help="cache-free evm2ref binary with LLVM support")
     ap.add_argument("--revm", default=os.path.join(ROOT, "ref", "revm", "target", "release", "revmref"))
     ap.add_argument("--guillotine", default=os.path.join(ROOT, "out", "bench", "guillotineref"))
     ap.add_argument("--kingfisher", default=os.environ.get("KINGFISHER_BIN", os.path.join(ROOT, "deps", "needlefish", "zig-out", "bin", "evm-compare")))
@@ -114,6 +115,8 @@ def main():
     a = ap.parse_args()
     if a.baseline and not os.path.isfile(a.baseline):
         ap.error(f"baseline binary missing: {a.baseline}")
+    if a.evm2_llvm and not os.path.isfile(a.evm2_llvm):
+        ap.error(f"LLVM JIT binary missing: {a.evm2_llvm}")
 
     only = set(a.only.split(",")) if a.only else None
     os.makedirs(a.fixture_dir, exist_ok=True)
@@ -123,6 +126,8 @@ def main():
         engines.append(("revm", lambda p, n, jp: [a.revm, "txbench", p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.evm2):
         engines.append(("evm2", lambda p, n, jp: [a.evm2, "txbench", p, str(n)], {}, parse_bench_line))
+    if a.evm2_llvm:
+        engines.append(("evm2-llvm", lambda p, n, jp: [a.evm2_llvm, "txbench-llvm", p, str(n)], {}, parse_bench_line))
     if os.path.exists(a.guillotine):
         g_env = {"GUILLOTINE_NO_KECCAK_CACHE": "1"}
         engines.append(("guill-int", lambda p, n, jp: [a.guillotine, "interp", p, str(n)], g_env, parse_bench_line))
@@ -217,7 +222,7 @@ def main():
 
     if rows and "clvr-jit" in names:
         print("-" * len(hdr), flush=True)
-        for ref in ["revm", "evm2", "guill-int", "kf-int", "guill-jit", "kf-jit", "clvr-int", "baseline"]:
+        for ref in ["revm", "evm2", "evm2-llvm", "guill-int", "kf-int", "guill-jit", "kf-jit", "clvr-int", "baseline"]:
             if ref in names:
                 g = math.exp(sum(math.log(r["ns"][ref] / r["ns"]["clvr-jit"]) for r in rows) / len(rows))
                 print(f"GEOMEAN clvr-jit vs {ref:10s}: {g:.3f}x  (wins: {sum(r['ns'][ref] > r['ns']['clvr-jit']*1.03 for r in rows)}/{len(rows)})", flush=True)

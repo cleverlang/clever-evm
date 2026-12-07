@@ -54,7 +54,7 @@ def integrate_top_call(source):
       clv_st64(jit_context + 88, {self});
       if (jit_top->features & JIT_STORAGE) jit_start_storage(&jit_frame);
       if (jit_top->features & JIT_MULMOD) __builtin_memset(jit_modulus, 0, sizeof jit_modulus);
-      clever_jit_run(jit_top, &jit_frame);
+      clever_jit_run_entry(jit_top, &jit_frame, jit_top->entries[0]);
       if (jit_frame.halt) return jit_top_result(&jit_frame, {res}, {rd}, {rd_len},
                                               {at}, {at_len}, {tt}, {tt_len}, {mark});
     }}

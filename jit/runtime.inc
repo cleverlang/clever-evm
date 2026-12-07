@@ -79,8 +79,10 @@ static uint64_t jit_top_result(const CleverJitFrame *f, uint8_t *res,
         uint8_t *tt, uint64_t tt_len, uint64_t mark) {
     uint64_t off = clv_ld64(f->context + 40);
     uint64_t len = clv_ld64(f->context + 48);
-    if (off > f->memory_len || len > f->memory_len - off || len > rd_len) return 65; /* ST_HOST_MEM */
-    if (len) __builtin_memcpy(rd, f->memory + off, len);
+    if (len) {
+        if (off > f->memory_len || len > f->memory_len - off || len > rd_len) return 65; /* ST_HOST_MEM */
+        __builtin_memcpy(rd, f->memory + off, len);
+    }
     uint64_t status = jit_publish(f, res);
     if (status == 2) { /* ST_REVERT */
         jit_jRevert(f->storage, f->storage_len, tt, tt_len, at, at_len,
@@ -582,6 +584,25 @@ static uint64_t jit_helper(CleverJitFrame *f, uint8_t *args, unsigned op,
 }
 
 #if defined(__x86_64__)
+static uint64_t jit_mcopy_x86(CleverJitFrame *f, uint8_t *dst, uint8_t *src,
+                              uint8_t *len, uint64_t gas, uint64_t msize) {
+    if (!jit_fits64(len)) return UINT64_MAX;
+    uint64_t n = clv_ld64(len);
+    if (!n) return 0;
+    if (n > UINT32_MAX) return UINT64_MAX;
+    uint64_t copy_gas = ((n + 31) >> 5) * 3;
+    if (gas < copy_gas) return UINT64_MAX;
+    struct clv_ret_u64_u64_u64 source =
+        jit_memExpand(f->memory, f->memory_len, msize, gas - copy_gas, src, len);
+    if (source.r0) return UINT64_MAX;
+    struct clv_ret_u64_u64_u64 dest =
+        jit_memExpand(f->memory, f->memory_len, source.r2, source.r1, dst, len);
+    if (dest.r0) return UINT64_MAX;
+    __builtin_memmove(f->memory + clv_ld64(dst), f->memory + clv_ld64(src), n);
+    f->msize = dest.r2;
+    return gas - dest.r1;
+}
+
 /* The native stack points above the operands, with the first operand at -32.
  * Adapt it to the buffer convention shared by the two backends' helpers. */
 static uint64_t jit_helper_x86(CleverJitFrame *f, uint8_t *top, unsigned instruction,
@@ -591,6 +612,8 @@ static uint64_t jit_helper_x86(CleverJitFrame *f, uint8_t *top, unsigned instruc
     uint8_t *dest = top - 32 * pops;
     if (op == 0x54 || op == 0x55)
         return jit_storage(f, top - 32, top - 64, dest, gas, op == 0x55);
+    if (op == 0x5e)
+        return jit_mcopy_x86(f, top - 32, top - 64, top - 96, gas, msize);
     uint8_t args[224];
     for (unsigned i = 0; i < pops; ++i)
         __builtin_memcpy(args + 32 * i, top - 32 * (i + 1), 32);
