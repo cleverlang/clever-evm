@@ -122,6 +122,18 @@ static void test_signed_mac(Frame *f) {
     assert(!(f->stack[2] | f->stack[3]));
 }
 
+static void test_signed_shift_division(Frame *f) {
+    const uint8_t code[] = {0x60, 2, 0x5f, 0x35, 0x05, 0x00};
+    load(f, code, sizeof(code));
+    memset(f->input, 0xff, sizeof(f->input));
+    f->input[23] = 0xfe;
+    f->input[31] = 0xfd; /* -2^64 - 3. */
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, sizeof(code) - 1, 1, 87, 0);
+    assert(f->stack[0] == (UINT64_MAX >> 1));
+    assert(f->stack[1] == UINT64_MAX && f->stack[2] == UINT64_MAX && f->stack[3] == UINT64_MAX);
+}
+
 static void test_log_and_halt(Frame *f) {
     uint64_t state[8] = {0}, journal[8] = {0}, logs[24];
     uint8_t ldata[32];
@@ -400,6 +412,7 @@ int main(void) {
     test_const_keccak(&f);
     test_paired_keccak(&f);
     test_signed_mac(&f);
+    test_signed_shift_division(&f);
     test_log_and_halt(&f);
     test_warm_storage(&f);
     puts("jit_test: resume, gas, stack, storage, logs, Keccak, memory, division, jump bitmap and code identity ok");

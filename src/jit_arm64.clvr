@@ -3689,6 +3689,10 @@ private fun predicate(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: 
   val gt: Bool = ((op == OP_GT) || (op == OP_SGT))
   val isLeft: U64 = (if (gt) { y } else { x })
   val right: U64 = (if (gt) { x } else { y })
+  if (((op == OP_SLT) || (op == OP_SGT)) && valueBits(state, right) == 0u64 && width == 256u64) {
+    emitReg(words, state, A_SUBS, A_ZR, valueReg(state, isLeft, 3u64), A_ZR)
+    return A_LT
+  }
   if ((((op == OP_SLT) || (op == OP_SGT)) && isKnownSigned64(state, x) && isKnownSigned64(state, y))) {
     emitReg(words, state, A_SUBS, A_ZR, valueReg(state, isLeft, 0u64), valueReg(state, right, 0u64))
     return A_LT
@@ -4896,6 +4900,39 @@ private fun tryCheckedMulDiv(words: &mut Slice<U32>, state: &mut Array<U64, 2048
   true
 }
 
+// For SDIV by two, add the dividend's sign bit before SAR to round
+// the quotient toward zero across all four limbs.
+private fun trySignedHalf(words: &mut Slice<U32>, state: &mut Array<U64, 2048>,
+                                    dividend: U64, divisor: U64): Bool {
+  if (valueBacking(state, divisor) != CONSTANT || valueBits(state, divisor) != 2u64 ||
+      valueLiteral(state, divisor, 0u64) != 2u64 || isKnownSigned64(state, dividend)) { return false }
+  val shift = 1u64
+  popValue(state)
+  popValue(state)
+  unpin(state, dividend)
+  unpin(state, divisor)
+  val x = dividend
+  if (valueBits(state, x) < 256u64) {
+    val out = pushResultReuse(words, state, valueBits(state, x) -% shift, true, x, false, 0u64)
+    shiftFixed(words, state, x, out, OP_SHR, shift)
+    return true
+  }
+  val out = pushResultReuse(words, state, 256u64, true, x, false, 0u64)
+  val high = valueReg(state, x, 3u64)
+  emitShift(words, state, A_LSRV, T0, high, 63u64)
+  for (i in 0u64 until 4u64) {
+    val insn = if (i == 0u64) { A_ADDS } else if (i == 3u64) { A_ADC } else { A_ADCS }
+    emitReg(words, state, insn, valueReg(state, out, i), valueReg(state, x, i), if (i == 0u64) { T0 } else { A_ZR })
+  }
+  for (i in 0u64 until 3u64) {
+    val r = valueReg(state, out, i)
+    emitExtract(words, state, r, valueReg(state, out, i +% 1u64), r, shift)
+  }
+  val r = valueReg(state, out, 3u64)
+  emitShift(words, state, A_ASRV, r, r, shift)
+  true
+}
+
 // Inline narrow division and modulo. Use the original EVM arithmetic helpers for wider operands.
 private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U64) {
   val signedWord: Bool = ((op == OP_SDIV) || (op == OP_SMOD))
@@ -4907,6 +4944,11 @@ private fun division(words: &mut Slice<U32>, state: &mut Array<U64, 2048>, op: U
   setValuePins(state, yi, (valuePins(state, yi) +% 1u64))
   val x: U64 = materialize(words, state, xi)
   val y: U64 = yi
+  if (op == OP_SDIV && trySignedHalf(words, state, x, y)) {
+    unpin(state, xi)
+    unpin(state, yi)
+    return
+  }
   val k: U64 = (if ((!signedWord && !modular)) { val tmp2 = powerOfTwo(state, y); tmp2 } else { 256u64 })
   if ((k < 256u64)) {
     val tmp3 = popValue(state)
