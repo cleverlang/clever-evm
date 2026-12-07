@@ -1,4 +1,4 @@
-// From clever-pq at 94e0ff2e9bc5ea77802fec6b09687c89fe4d8230.
+// From clever-pq-turbo at 38dd33c.
 // Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See pq-license.txt.
 
@@ -121,85 +121,95 @@ private inline fun vCanon(a: Secret<Vec<U16, 8>>): Secret<Vec<U16, 8>> {
 
 // ---- NEON SIMD Forward NTT (FIPS 203 Algorithm 9) ----
 
-private fun nttLayer128(a: &mut Array<Secret<U16>, 256>) {
-  val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[1])
-  val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[1])
-  for (v in 0u64 until 16u64) {
+private inline fun mlkemFwdButterfly(x: Secret<Vec<U16, 8>>, y: Secret<Vec<U16, 8>>, k: U64): (Secret<Vec<U16, 8>>, Secret<Vec<U16, 8>>) {
+  val index = k & 15u64
+  val t = vFqMul(y, Vec<U16, 8>.splat(MLKEM_ZETA_S[index]), Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[index]))
+  (x +% t, x -% t)
+}
+
+// Lengths 128, 64, 32 and 16 preserve the coefficient index modulo 16.
+// Keep one strided group in registers through all four layers.
+private fun mlkemOuterNtt(a: &mut Array<Secret<U16>, 256>) {
+  for (v in 0u64 until 2u64) {
     val off = 8u64 * v
-    val x = Vec<U16, 8>.load(a, off)
-    val y = Vec<U16, 8>.load(a, off + 128u64)
-    val t = vFqMul(y, w, wsh)
-    (x +% t).store(a, off)
-    (x -% t).store(a, off + 128u64)
-  }
-}
+    val x0 = Vec<U16, 8>.load(a, off)
+    val x1 = Vec<U16, 8>.load(a, off + 16u64)
+    val x2 = Vec<U16, 8>.load(a, off + 32u64)
+    val x3 = Vec<U16, 8>.load(a, off + 48u64)
+    val x4 = Vec<U16, 8>.load(a, off + 64u64)
+    val x5 = Vec<U16, 8>.load(a, off + 80u64)
+    val x6 = Vec<U16, 8>.load(a, off + 96u64)
+    val x7 = Vec<U16, 8>.load(a, off + 112u64)
+    val x8 = Vec<U16, 8>.load(a, off + 128u64)
+    val x9 = Vec<U16, 8>.load(a, off + 144u64)
+    val x10 = Vec<U16, 8>.load(a, off + 160u64)
+    val x11 = Vec<U16, 8>.load(a, off + 176u64)
+    val x12 = Vec<U16, 8>.load(a, off + 192u64)
+    val x13 = Vec<U16, 8>.load(a, off + 208u64)
+    val x14 = Vec<U16, 8>.load(a, off + 224u64)
+    val x15 = Vec<U16, 8>.load(a, off + 240u64)
 
-private fun nttLayer64(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 2u64) {
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[2u64 + b])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[2u64 + b])
-    val start = 128u64 * b
-    for (v in 0u64 until 8u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 64u64)
-      val t = vFqMul(y, w, wsh)
-      (x +% t).store(a, off)
-      (x -% t).store(a, off + 64u64)
-    }
-  }
-}
+    // Butterfly length 128.
+    val (y0, y8) = mlkemFwdButterfly(x0, x8, 1u64)
+    val (y1, y9) = mlkemFwdButterfly(x1, x9, 1u64)
+    val (y2, y10) = mlkemFwdButterfly(x2, x10, 1u64)
+    val (y3, y11) = mlkemFwdButterfly(x3, x11, 1u64)
+    val (y4, y12) = mlkemFwdButterfly(x4, x12, 1u64)
+    val (y5, y13) = mlkemFwdButterfly(x5, x13, 1u64)
+    val (y6, y14) = mlkemFwdButterfly(x6, x14, 1u64)
+    val (y7, y15) = mlkemFwdButterfly(x7, x15, 1u64)
 
-private fun nttLayer32(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 4u64) {
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[4u64 + b])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[4u64 + b])
-    val start = 64u64 * b
-    for (v in 0u64 until 4u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 32u64)
-      val t = vFqMul(y, w, wsh)
-      (x +% t).store(a, off)
-      (x -% t).store(a, off + 32u64)
-    }
-  }
-}
+    // Butterfly length 64.
+    val (z0, z4) = mlkemFwdButterfly(y0, y4, 2u64)
+    val (z1, z5) = mlkemFwdButterfly(y1, y5, 2u64)
+    val (z2, z6) = mlkemFwdButterfly(y2, y6, 2u64)
+    val (z3, z7) = mlkemFwdButterfly(y3, y7, 2u64)
+    val (z8, z12) = mlkemFwdButterfly(y8, y12, 3u64)
+    val (z9, z13) = mlkemFwdButterfly(y9, y13, 3u64)
+    val (z10, z14) = mlkemFwdButterfly(y10, y14, 3u64)
+    val (z11, z15) = mlkemFwdButterfly(y11, y15, 3u64)
 
-private fun nttLayer16(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 8u64) {
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[8u64 + b])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[8u64 + b])
-    val start = 32u64 * b
-    for (v in 0u64 until 2u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 16u64)
-      val t = vFqMul(y, w, wsh)
-      (x +% t).store(a, off)
-      (x -% t).store(a, off + 16u64)
-    }
-  }
-}
+    // Butterfly length 32.
+    val (w0, w2) = mlkemFwdButterfly(z0, z2, 4u64)
+    val (w1, w3) = mlkemFwdButterfly(z1, z3, 4u64)
+    val (w4, w6) = mlkemFwdButterfly(z4, z6, 5u64)
+    val (w5, w7) = mlkemFwdButterfly(z5, z7, 5u64)
+    val (w8, w10) = mlkemFwdButterfly(z8, z10, 6u64)
+    val (w9, w11) = mlkemFwdButterfly(z9, z11, 6u64)
+    val (w12, w14) = mlkemFwdButterfly(z12, z14, 7u64)
+    val (w13, w15) = mlkemFwdButterfly(z13, z15, 7u64)
 
-private fun nttLayer8(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 16u64) {
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[16u64 + b])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[16u64 + b])
-    val off = 16u64 * b
-    val x = Vec<U16, 8>.load(a, off)
-    val y = Vec<U16, 8>.load(a, off + 8u64)
-    val t = vFqMul(y, w, wsh)
-    (x +% t).store(a, off)
-    (x -% t).store(a, off + 8u64)
+    // Butterfly length 16.
+    val (u0, u1) = mlkemFwdButterfly(w0, w1, 8u64)
+    val (u2, u3) = mlkemFwdButterfly(w2, w3, 9u64)
+    val (u4, u5) = mlkemFwdButterfly(w4, w5, 10u64)
+    val (u6, u7) = mlkemFwdButterfly(w6, w7, 11u64)
+    val (u8, u9) = mlkemFwdButterfly(w8, w9, 12u64)
+    val (u10, u11) = mlkemFwdButterfly(w10, w11, 13u64)
+    val (u12, u13) = mlkemFwdButterfly(w12, w13, 14u64)
+    val (u14, u15) = mlkemFwdButterfly(w14, w15, 15u64)
+
+    u0.store(a, off)
+    u1.store(a, off + 16u64)
+    u2.store(a, off + 32u64)
+    u3.store(a, off + 48u64)
+    u4.store(a, off + 64u64)
+    u5.store(a, off + 80u64)
+    u6.store(a, off + 96u64)
+    u7.store(a, off + 112u64)
+    u8.store(a, off + 128u64)
+    u9.store(a, off + 144u64)
+    u10.store(a, off + 160u64)
+    u11.store(a, off + 176u64)
+    u12.store(a, off + 192u64)
+    u13.store(a, off + 208u64)
+    u14.store(a, off + 224u64)
+    u15.store(a, off + 240u64)
   }
 }
 
 fun mlkemNtt(a: &mut Array<Secret<U16>, 256>) {
-  nttLayer128(a)
-  nttLayer64(a)
-  nttLayer32(a)
-  nttLayer16(a)
+  mlkemOuterNtt(a)
   // Fused layers len = 8, 4, 2 + Barrett + canonicalize in 2 Vec<U16, 8> registers (16 coeffs/iter!)
   for (p in 0u64 until 16u64) {
     val off = 16u64 * p
@@ -245,64 +255,90 @@ fun mlkemNtt(a: &mut Array<Secret<U16>, 256>) {
 
 // ---- NEON SIMD Inverse NTT * 2^16 (FIPS 203 Algorithm 10, cancels 2^-16 of MontRed) ----
 
-private fun invNttLayer8(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 16u64) {
-    val k = 31u64 - b
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[k])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[k])
-    val off = 16u64 * b
-    val x = Vec<U16, 8>.load(a, off)
-    val y = Vec<U16, 8>.load(a, off + 8u64)
-    (x +% y).store(a, off)
-    vFqMul(y -% x, w, wsh).store(a, off + 8u64)
-  }
+private inline fun mlkemInvButterfly(x: Secret<Vec<U16, 8>>, y: Secret<Vec<U16, 8>>, k: U64): (Secret<Vec<U16, 8>>, Secret<Vec<U16, 8>>) {
+  val index = k & 15u64
+  (x +% y, vFqMul(y -% x, Vec<U16, 8>.splat(MLKEM_ZETA_S[index]), Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[index])))
 }
 
-private fun invNttLayer16(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 8u64) {
-    val k = 15u64 - b
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[k])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[k])
-    val start = 32u64 * b
-    for (v in 0u64 until 2u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 16u64)
-      (x +% y).store(a, off)
-      vFqMul(y -% x, w, wsh).store(a, off + 16u64)
-    }
-  }
-}
+// Reverse the strided layers, preserving the reductions and final Montgomery scale.
+private fun mlkemOuterInvNtt(a: &mut Array<Secret<U16>, 256>) {
+  val scale = Vec<U16, 8>.splat(512u16)
+  val scaleSh = Vec<U16, 8>.splat(5040u16)
+  for (v in 0u64 until 2u64) {
+    val off = 8u64 * v
+    val x0 = Vec<U16, 8>.load(a, off)
+    val x1 = Vec<U16, 8>.load(a, off + 16u64)
+    val x2 = Vec<U16, 8>.load(a, off + 32u64)
+    val x3 = Vec<U16, 8>.load(a, off + 48u64)
+    val x4 = Vec<U16, 8>.load(a, off + 64u64)
+    val x5 = Vec<U16, 8>.load(a, off + 80u64)
+    val x6 = Vec<U16, 8>.load(a, off + 96u64)
+    val x7 = Vec<U16, 8>.load(a, off + 112u64)
+    val x8 = Vec<U16, 8>.load(a, off + 128u64)
+    val x9 = Vec<U16, 8>.load(a, off + 144u64)
+    val x10 = Vec<U16, 8>.load(a, off + 160u64)
+    val x11 = Vec<U16, 8>.load(a, off + 176u64)
+    val x12 = Vec<U16, 8>.load(a, off + 192u64)
+    val x13 = Vec<U16, 8>.load(a, off + 208u64)
+    val x14 = Vec<U16, 8>.load(a, off + 224u64)
+    val x15 = Vec<U16, 8>.load(a, off + 240u64)
 
-private fun invNttLayer32(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 4u64) {
-    val k = 7u64 - b
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[k])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[k])
-    val start = 64u64 * b
-    for (v in 0u64 until 4u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 32u64)
-      (x +% y).store(a, off)
-      vFqMul(y -% x, w, wsh).store(a, off + 32u64)
-    }
-  }
-}
+    // Butterfly length 16.
+    val (y0, y1) = mlkemInvButterfly(x0, x1, 15u64)
+    val (y2, y3) = mlkemInvButterfly(x2, x3, 14u64)
+    val (y4, y5) = mlkemInvButterfly(x4, x5, 13u64)
+    val (y6, y7) = mlkemInvButterfly(x6, x7, 12u64)
+    val (y8, y9) = mlkemInvButterfly(x8, x9, 11u64)
+    val (y10, y11) = mlkemInvButterfly(x10, x11, 10u64)
+    val (y12, y13) = mlkemInvButterfly(x12, x13, 9u64)
+    val (y14, y15) = mlkemInvButterfly(x14, x15, 8u64)
 
-private fun invNttLayer64(a: &mut Array<Secret<U16>, 256>) {
-  for (b in 0u64 until 2u64) {
-    val k = 3u64 - b
-    val w = Vec<U16, 8>.splat(MLKEM_ZETA_S[k])
-    val wsh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[k])
-    val start = 128u64 * b
-    for (v in 0u64 until 8u64) {
-      val off = start + 8u64 * v
-      val x = Vec<U16, 8>.load(a, off)
-      val y = Vec<U16, 8>.load(a, off + 64u64)
-      (x +% y).store(a, off)
-      vFqMul(y -% x, w, wsh).store(a, off + 64u64)
-    }
+    // Butterfly length 32.
+    val (z0, z2) = mlkemInvButterfly(y0, y2, 7u64)
+    val (z1, z3) = mlkemInvButterfly(y1, y3, 7u64)
+    val (z4, z6) = mlkemInvButterfly(y4, y6, 6u64)
+    val (z5, z7) = mlkemInvButterfly(y5, y7, 6u64)
+    val (z8, z10) = mlkemInvButterfly(y8, y10, 5u64)
+    val (z9, z11) = mlkemInvButterfly(y9, y11, 5u64)
+    val (z12, z14) = mlkemInvButterfly(y12, y14, 4u64)
+    val (z13, z15) = mlkemInvButterfly(y13, y15, 4u64)
+
+    // Butterfly length 64.
+    val (w0, w4) = mlkemInvButterfly(z0, z4, 3u64)
+    val (w1, w5) = mlkemInvButterfly(z1, z5, 3u64)
+    val (w2, w6) = mlkemInvButterfly(z2, z6, 3u64)
+    val (w3, w7) = mlkemInvButterfly(z3, z7, 3u64)
+    val (w8, w12) = mlkemInvButterfly(z8, z12, 2u64)
+    val (w9, w13) = mlkemInvButterfly(z9, z13, 2u64)
+    val (w10, w14) = mlkemInvButterfly(z10, z14, 2u64)
+    val (w11, w15) = mlkemInvButterfly(z11, z15, 2u64)
+
+    // Butterfly length 128.
+    val (u0, u8) = mlkemInvButterfly(vBarrett(w0), vBarrett(w8), 1u64)
+    val (u1, u9) = mlkemInvButterfly(vBarrett(w1), vBarrett(w9), 1u64)
+    val (u2, u10) = mlkemInvButterfly(vBarrett(w2), vBarrett(w10), 1u64)
+    val (u3, u11) = mlkemInvButterfly(vBarrett(w3), vBarrett(w11), 1u64)
+    val (u4, u12) = mlkemInvButterfly(vBarrett(w4), vBarrett(w12), 1u64)
+    val (u5, u13) = mlkemInvButterfly(vBarrett(w5), vBarrett(w13), 1u64)
+    val (u6, u14) = mlkemInvButterfly(vBarrett(w6), vBarrett(w14), 1u64)
+    val (u7, u15) = mlkemInvButterfly(vBarrett(w7), vBarrett(w15), 1u64)
+
+    vCanon(vFqMul(u0, scale, scaleSh)).store(a, off)
+    vCanon(vFqMul(u1, scale, scaleSh)).store(a, off + 16u64)
+    vCanon(vFqMul(u2, scale, scaleSh)).store(a, off + 32u64)
+    vCanon(vFqMul(u3, scale, scaleSh)).store(a, off + 48u64)
+    vCanon(vFqMul(u4, scale, scaleSh)).store(a, off + 64u64)
+    vCanon(vFqMul(u5, scale, scaleSh)).store(a, off + 80u64)
+    vCanon(vFqMul(u6, scale, scaleSh)).store(a, off + 96u64)
+    vCanon(vFqMul(u7, scale, scaleSh)).store(a, off + 112u64)
+    vCanon(vFqMul(u8, scale, scaleSh)).store(a, off + 128u64)
+    vCanon(vFqMul(u9, scale, scaleSh)).store(a, off + 144u64)
+    vCanon(vFqMul(u10, scale, scaleSh)).store(a, off + 160u64)
+    vCanon(vFqMul(u11, scale, scaleSh)).store(a, off + 176u64)
+    vCanon(vFqMul(u12, scale, scaleSh)).store(a, off + 192u64)
+    vCanon(vFqMul(u13, scale, scaleSh)).store(a, off + 208u64)
+    vCanon(vFqMul(u14, scale, scaleSh)).store(a, off + 224u64)
+    vCanon(vFqMul(u15, scale, scaleSh)).store(a, off + 240u64)
   }
 }
 
@@ -346,26 +382,7 @@ fun mlkemInvNttMont(a: &mut Array<Secret<U16>, 256>) {
     vBarrett(q0 +% q1).store(a, off)
     vBarrett(vFqMul(q1 -% q0, w8, w8sh)).store(a, off + 8u64)
   }
-  invNttLayer16(a)
-  invNttLayer32(a)
-  invNttLayer64(a)
-  for (v in 0u64 until 32u64) {
-    vBarrett(Vec<U16, 8>.load(a, 8u64 * v)).store(a, 8u64 * v)
-  }
-  // Layer len = 128 fused with final scale by 2^16 / 128 mod q = 512 (sh = 5040) + canonicalize
-  val w128 = Vec<U16, 8>.splat(MLKEM_ZETA_S[1])
-  val w128sh = Vec<U16, 8>.splat(MLKEM_ZETA_S_SH[1])
-  val wf = Vec<U16, 8>.splat(512u16)
-  val wfsh = Vec<U16, 8>.splat(5040u16)
-  for (v in 0u64 until 16u64) {
-    val off = 8u64 * v
-    val x = Vec<U16, 8>.load(a, off)
-    val y = Vec<U16, 8>.load(a, off + 128u64)
-    val s = x +% y
-    val d = vFqMul(y -% x, w128, w128sh)
-    vCanon(vFqMul(s, wf, wfsh)).store(a, off)
-    vCanon(vFqMul(d, wf, wfsh)).store(a, off + 128u64)
-  }
+  mlkemOuterInvNtt(a)
 }
 
 // ---- Vectorized BaseMul-Accumulate & Polynomial ops ----
@@ -464,22 +481,32 @@ fun mlkemAdd(r: &mut Array<Secret<U16>, 256>, a: &Array<Secret<U16>, 256>) {
   }
 }
 
-// ---- Public matrix sampling (SampleNTT 1x, 2x, 4x) ----
+// ---- Public matrix sampling (SampleNTT 1x, 2x, 3x) ----
+
+private inline fun mlkemRejEight(t: &mut Array<U16, 384>, bytes: Vec<U8, 16>, n: U64): U64 {
+  // Each input triple yields two 12-bit candidates, starting at bit 0 and bit 12.
+  val pairs = bytes.shuffle(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11)
+  val words = Vec<U16, 8>.from(pairs)
+  val odd = Vec<U16, 8>(0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16)
+  val candidates = blend(odd, words >> 4, words) & Vec<U16, 8>.splat(0x0FFFu16)
+  val accepted = candidates.lt(Vec<U16, 8>.splat(MLKEM_Q))
+  val mask = maskBits(Vec<U8, 16>.from(accepted))
+  val (packed, count) = compressLanes(Vec<U8, 16>.from(candidates), mask)
+  // At most 112 candidates are appended to an initial count below 256.
+  if (n <= 376u64) {
+    Vec<U16, 8>.from(packed).store(t, n)
+    return n + (count >> 1)
+  }
+  n
+}
 
 private fun mlkemRejBlock(t: &mut Array<U16, 384>, buf: &Array<U8, 168>, n0: U64): U64 {
   var n = n0
-  for (i in 0u64 until 56u64) {
-    val b0 = buf[3u64 * i].toU16()
-    val b1 = buf[3u64 * i + 1u64].toU16()
-    val b2 = buf[3u64 * i + 2u64].toU16()
-    val d1 = b0 | ((b1 & 15u16) << 8)
-    val d2 = (b1 >> 4) | (b2 << 4)
-    if (n < 384u64) { t[n] = d1 }
-    n = n +% (d1 < MLKEM_Q).toU64()
-    if (n < 384u64) { t[n] = d2 }
-    n = n +% (d2 < MLKEM_Q).toU64()
+  for (i in 0u64 until 13u64) {
+    n = mlkemRejEight(t, Vec<U8, 16>.load(buf, 12u64 * i), n)
   }
-  n
+  val tail = Vec<U8, 16>.load(buf, 152u64).shuffle(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0)
+  mlkemRejEight(t, tail, n)
 }
 
 fun mlkemSampleNtt(p: &mut Array<U16, 256>, seed: &Array<U8, 34>): Bool {
@@ -488,7 +515,7 @@ fun mlkemSampleNtt(p: &mut Array<U16, 256>, seed: &Array<U8, 34>): Bool {
   var t: Array<U16, 384> = [0u16; 384]
   shake128Start34(s, seed)
   var n = 0u64
-  // Five blocks give 280 attempts, the bound in FIPS 203 Appendix B.
+  // Five blocks give 280 attempts, the FIPS 203 Appendix B bound.
   for (blk in 0u64 until 5u64) {
     shake128Block(s, b)
     n = mlkemRejBlock(t, b, n)
@@ -500,30 +527,39 @@ fun mlkemSampleNtt(p: &mut Array<U16, 256>, seed: &Array<U8, 34>): Bool {
   false
 }
 
-fun mlkemSampleNtt2(
+fun mlkemSampleNtt3(
   p0: &mut Array<U16, 256>,
   p1: &mut Array<U16, 256>,
+  p2: &mut Array<U16, 256>,
   seed0: &Array<U8, 34>,
-  seed1: &Array<U8, 34>
+  seed1: &Array<U8, 34>,
+  seed2: &Array<U8, 34>
 ): Bool {
   var s0: Array<U64, 25> = [0u64; 25]
   var s1: Array<U64, 25> = [0u64; 25]
+  var s2: Array<U64, 25> = [0u64; 25]
   var b0: Array<U8, 168> = [0u8; 168]
   var b1: Array<U8, 168> = [0u8; 168]
+  var b2: Array<U8, 168> = [0u8; 168]
   var t0: Array<U16, 384> = [0u16; 384]
   var t1: Array<U16, 384> = [0u16; 384]
+  var t2: Array<U16, 384> = [0u16; 384]
   shake128Start34(s0, seed0)
   shake128Start34(s1, seed1)
+  shake128Start34(s2, seed2)
   var n0 = 0u64
   var n1 = 0u64
-  // Five blocks give 280 attempts, the bound in FIPS 203 Appendix B.
+  var n2 = 0u64
+  // Five blocks give 280 attempts, the FIPS 203 Appendix B bound.
   for (blk in 0u64 until 5u64) {
-    shake128Block2(s0, s1, b0, b1)
+    shake128Block3(s0, s1, s2, b0, b1, b2)
     if (n0 < 256u64) { n0 = mlkemRejBlock(t0, b0, n0) }
     if (n1 < 256u64) { n1 = mlkemRejBlock(t1, b1, n1) }
-    if (n0 >= 256u64 && n1 >= 256u64) {
+    if (n2 < 256u64) { n2 = mlkemRejBlock(t2, b2, n2) }
+    if (n0 >= 256u64 && n1 >= 256u64 && n2 >= 256u64) {
       p0.copyFrom(t0.sub(0u64, 256u64))
       p1.copyFrom(t1.sub(0u64, 256u64))
+      p2.copyFrom(t2.sub(0u64, 256u64))
       return true
     }
   }
@@ -532,17 +568,29 @@ fun mlkemSampleNtt2(
 
 // ---- Secret CBD2 sampling (1x and 2x) ----
 
+private inline fun vCbd2(nibbles: Secret<Vec<U8, 16>>): (Secret<Vec<U16, 8>>, Secret<Vec<U16, 8>>) {
+  val mask = Vec<U8, 16>.splat(3u8)
+  val diff = (nibbles & mask) -% ((nibbles >> 2) & mask)
+  // Each difference lies in [-2, 2]. Use its high bit to extend it to U16.
+  val high = diff.ltS(Vec<U8, 16>.splat(0u8))
+  val lo = shuffle2(diff, high, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+  val hi = shuffle2(diff, high, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+  (vCanon(Vec<U16, 8>.from(lo)), vCanon(Vec<U16, 8>.from(hi)))
+}
+
 fun mlkemCbd2(p: &mut Array<Secret<U16>, 256>, buf: &Array<Secret<U8>, 128>) {
-  for (i in 0u64 until 32u64) {
-    val t = buf.loadLe32(4u64 * i)
-    val d = (t & 0x55555555u32) +% ((t >> 1) & 0x55555555u32)
-    for (j in 0u64 until 8u64) {
-      val sh1 = (4u64 * j).truncU32()
-      val sh2 = (4u64 * j + 2u64).truncU32()
-      val x = ((d >> sh1) & 3u32).truncU16()
-      val y = ((d >> sh2) & 3u32).truncU16()
-      p[8u64 * i + j] = mlkemCsub(x +% MLKEM_Q -% y)
-    }
+  val mask = Vec<U8, 16>.splat(0x55u8)
+  for (i in 0u64 until 8u64) {
+    val bytes = Vec<U8, 16>.load(buf, 16u64 * i)
+    val counts = (bytes & mask) +% ((bytes >> 1) & mask)
+    val hi = counts >> 4
+    val (a, b) = vCbd2(shuffle2(counts, hi, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23))
+    val (c, d) = vCbd2(shuffle2(counts, hi, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31))
+    val off = 32u64 * i
+    a.store(p, off)
+    b.store(p, off + 8u64)
+    c.store(p, off + 16u64)
+    d.store(p, off + 24u64)
   }
 }
 

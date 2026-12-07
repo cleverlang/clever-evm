@@ -1,4 +1,4 @@
-// From clever-pq at 94e0ff2e9bc5ea77802fec6b09687c89fe4d8230.
+// From clever-pq-turbo at 38dd33c.
 // Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See pq-license.txt.
 
@@ -11,42 +11,56 @@ package evm
 // ciphertext is typed `Secret<..>`. Only genuinely public outputs (rho, encapsulation key ek,
 // ciphertext ct, and the boolean result of key checks) cross `declassify`.
 
-// ---- Matrix expansion (2x batched SHAKE128 with ARMv8.2 SHA-3) ----
+// ---- Matrix expansion (3x batched SHAKE128 with ARMv8.2 SHA-3) ----
 
 private fun mlkemMatrix768(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>): Bool {
   var s0: Array<U8, 34> = [0u8; 34]
-  var s1: Array<U8, 34> = [0u8; 34]
   s0.sub(0u64, 32u64).copyFrom(rho)
+  var s1: Array<U8, 34> = [0u8; 34]
   s1.sub(0u64, 32u64).copyFrom(rho)
-  for (k in 0u64 until 4u64) {
-    val e0 = 2u64 * k
-    val e1 = e0 + 1u64
-    s0[32] = (e0 / 3u64).truncU8()
-    s0[33] = (e0 % 3u64).truncU8()
-    s1[32] = (e1 / 3u64).truncU8()
-    s1[33] = (e1 % 3u64).truncU8()
-    if (!mlkemSampleNtt2(a.sub(512u64 * k, 256u64), a.sub(512u64 * k + 256u64, 256u64), s0, s1)) { return false }
+  var s2: Array<U8, 34> = [0u8; 34]
+  s2.sub(0u64, 32u64).copyFrom(rho)
+  for (row in 0u64 until 3u64) {
+    s0[32] = row.truncU8()
+    s0[33] = 0u8
+    s1[32] = row.truncU8()
+    s1[33] = 1u8
+    s2[32] = row.truncU8()
+    s2[33] = 2u8
+    val off = 768u64 * row
+    if (!mlkemSampleNtt3(
+      a.sub(off, 256u64),
+      a.sub(off + 256u64, 256u64),
+      a.sub(off + 512u64, 256u64),
+      s0, s1, s2
+    )) { return false }
   }
-  s0[32] = 2u8
-  s0[33] = 2u8
-  mlkemSampleNtt(a.sub(2048u64, 256u64), s0)
+  true
 }
 
 private fun mlkemMatrix1024(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>): Bool {
   var s0: Array<U8, 34> = [0u8; 34]
   var s1: Array<U8, 34> = [0u8; 34]
+  var s2: Array<U8, 34> = [0u8; 34]
   s0.sub(0u64, 32u64).copyFrom(rho)
   s1.sub(0u64, 32u64).copyFrom(rho)
-  for (k in 0u64 until 8u64) {
-    val e0 = 2u64 * k
+  s2.sub(0u64, 32u64).copyFrom(rho)
+  for (k in 0u64 until 5u64) {
+    val e0 = 3u64 * k
     val e1 = e0 + 1u64
+    val e2 = e0 + 2u64
     s0[32] = (e0 >> 2).truncU8()
     s0[33] = (e0 & 3u64).truncU8()
     s1[32] = (e1 >> 2).truncU8()
     s1[33] = (e1 & 3u64).truncU8()
-    if (!mlkemSampleNtt2(a.sub(512u64 * k, 256u64), a.sub(512u64 * k + 256u64, 256u64), s0, s1)) { return false }
+    s2[32] = (e2 >> 2).truncU8()
+    s2[33] = (e2 & 3u64).truncU8()
+    val off = 768u64 * k
+    if (!mlkemSampleNtt3(a.sub(off, 256u64), a.sub(off + 256u64, 256u64), a.sub(off + 512u64, 256u64), s0, s1, s2)) { return false }
   }
-  true
+  s0[32] = 3u8
+  s0[33] = 3u8
+  mlkemSampleNtt(a.sub(3840u64, 256u64), s0)
 }
 
 // =========================================================================

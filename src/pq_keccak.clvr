@@ -1,4 +1,4 @@
-// From clever-pq at 94e0ff2e9bc5ea77802fec6b09687c89fe4d8230.
+// From clever-pq-turbo at 38dd33c.
 // Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See pq-license.txt.
 
@@ -6,14 +6,9 @@ package evm
 
 // FIPS 202 Keccak-f[1600], SHA3-256, SHA3-512, SHAKE128, SHAKE256.
 //
-// Both public and `Secret<..>` paths use `Vec<U64, 2>` with `eor3`, `rax1`, `xar`, and
-// `bcax`: on ARMv8.2+SHA3 (Apple Silicon) clang lowers every round to hardware SHA-3
-// vector instructions (`EOR3`, `RAX1`, `XAR`, `BCAX`) with zero `declassify`, and on Wasm
-// both emitters lower them to portable / SIMD128 vector operations.
-//
-// 2x (`keccakF1600x2*`) packs two independent states into the two lanes of 25 128-bit
-// vector registers (zero spilling on 32-register ARM64); 4x (`keccakF1600x4*`) processes
-// four independent states for batched ML-KEM and ML-DSA matrix/noise/mask expansion.
+// The compiler intrinsics select the ARMv8.2 SHA-3 permutation on native C.
+// Their portable reference body is used by Wasm and by C without SHA-3 support.
+// Both mutable secret-state arguments keep their original labels.
 
 private const KECCAK_RC: Array<U64, 24> = [
   0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808au64,
@@ -26,216 +21,248 @@ private const KECCAK_RC: Array<U64, 24> = [
   0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64
 ]
 
-// ---- Public Keccak-f[1600] (1x, 2x, 4x) ----
-
-fun keccakF1600x2(s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>) {
+// Pack two states into the NEON lanes and keep the third in scalar registers.
+// Interleave the independent operations through theta, rho/pi and chi.
+private fun keccakInterleaved3(
+  s0: &mut Array<U64, 25>,
+  s1: &mut Array<U64, 25>,
+  s2: &mut Array<U64, 25>
+) {
   var a0 = Vec<U64, 2>(s0[0], s1[0])
+  var as0 = s2[0]
   var a1 = Vec<U64, 2>(s0[1], s1[1])
+  var as1 = s2[1]
   var a2 = Vec<U64, 2>(s0[2], s1[2])
+  var as2 = s2[2]
   var a3 = Vec<U64, 2>(s0[3], s1[3])
+  var as3 = s2[3]
   var a4 = Vec<U64, 2>(s0[4], s1[4])
+  var as4 = s2[4]
   var a5 = Vec<U64, 2>(s0[5], s1[5])
+  var as5 = s2[5]
   var a6 = Vec<U64, 2>(s0[6], s1[6])
+  var as6 = s2[6]
   var a7 = Vec<U64, 2>(s0[7], s1[7])
+  var as7 = s2[7]
   var a8 = Vec<U64, 2>(s0[8], s1[8])
+  var as8 = s2[8]
   var a9 = Vec<U64, 2>(s0[9], s1[9])
+  var as9 = s2[9]
   var a10 = Vec<U64, 2>(s0[10], s1[10])
+  var as10 = s2[10]
   var a11 = Vec<U64, 2>(s0[11], s1[11])
+  var as11 = s2[11]
   var a12 = Vec<U64, 2>(s0[12], s1[12])
+  var as12 = s2[12]
   var a13 = Vec<U64, 2>(s0[13], s1[13])
+  var as13 = s2[13]
   var a14 = Vec<U64, 2>(s0[14], s1[14])
+  var as14 = s2[14]
   var a15 = Vec<U64, 2>(s0[15], s1[15])
+  var as15 = s2[15]
   var a16 = Vec<U64, 2>(s0[16], s1[16])
+  var as16 = s2[16]
   var a17 = Vec<U64, 2>(s0[17], s1[17])
+  var as17 = s2[17]
   var a18 = Vec<U64, 2>(s0[18], s1[18])
+  var as18 = s2[18]
   var a19 = Vec<U64, 2>(s0[19], s1[19])
+  var as19 = s2[19]
   var a20 = Vec<U64, 2>(s0[20], s1[20])
+  var as20 = s2[20]
   var a21 = Vec<U64, 2>(s0[21], s1[21])
+  var as21 = s2[21]
   var a22 = Vec<U64, 2>(s0[22], s1[22])
+  var as22 = s2[22]
   var a23 = Vec<U64, 2>(s0[23], s1[23])
+  var as23 = s2[23]
   var a24 = Vec<U64, 2>(s0[24], s1[24])
+  var as24 = s2[24]
   for (r in 0u32 until 24u32) {
+    // Theta.
     val c0 = eor3(a0, a5, eor3(a10, a15, a20))
+    val cs0 = as0 ^ as5 ^ as10 ^ as15 ^ as20
     val c1 = eor3(a1, a6, eor3(a11, a16, a21))
+    val cs1 = as1 ^ as6 ^ as11 ^ as16 ^ as21
     val c2 = eor3(a2, a7, eor3(a12, a17, a22))
+    val cs2 = as2 ^ as7 ^ as12 ^ as17 ^ as22
     val c3 = eor3(a3, a8, eor3(a13, a18, a23))
+    val cs3 = as3 ^ as8 ^ as13 ^ as18 ^ as23
     val c4 = eor3(a4, a9, eor3(a14, a19, a24))
+    val cs4 = as4 ^ as9 ^ as14 ^ as19 ^ as24
     val d0 = rax1(c4, c1)
+    val ds0 = cs4 ^ rotl(cs1, 1)
     val d1 = rax1(c0, c2)
+    val ds1 = cs0 ^ rotl(cs2, 1)
     val d2 = rax1(c1, c3)
+    val ds2 = cs1 ^ rotl(cs3, 1)
     val d3 = rax1(c2, c4)
+    val ds3 = cs2 ^ rotl(cs4, 1)
     val d4 = rax1(c3, c0)
+    val ds4 = cs3 ^ rotl(cs0, 1)
+
+    // Rho and pi.
     val b0 = a0 ^ d0
+    val bs0 = as0 ^ ds0
     val b1 = xar(a6, d1, 20)
+    val bs1 = rotl(as6 ^ ds1, 44)
     val b2 = xar(a12, d2, 21)
+    val bs2 = rotl(as12 ^ ds2, 43)
     val b3 = xar(a18, d3, 43)
+    val bs3 = rotl(as18 ^ ds3, 21)
     val b4 = xar(a24, d4, 50)
+    val bs4 = rotl(as24 ^ ds4, 14)
     val b5 = xar(a3, d3, 36)
+    val bs5 = rotl(as3 ^ ds3, 28)
     val b6 = xar(a9, d4, 44)
+    val bs6 = rotl(as9 ^ ds4, 20)
     val b7 = xar(a10, d0, 61)
+    val bs7 = rotl(as10 ^ ds0, 3)
     val b8 = xar(a16, d1, 19)
+    val bs8 = rotl(as16 ^ ds1, 45)
     val b9 = xar(a22, d2, 3)
+    val bs9 = rotl(as22 ^ ds2, 61)
     val b10 = xar(a1, d1, 63)
+    val bs10 = rotl(as1 ^ ds1, 1)
     val b11 = xar(a7, d2, 58)
+    val bs11 = rotl(as7 ^ ds2, 6)
     val b12 = xar(a13, d3, 39)
+    val bs12 = rotl(as13 ^ ds3, 25)
     val b13 = xar(a19, d4, 56)
+    val bs13 = rotl(as19 ^ ds4, 8)
     val b14 = xar(a20, d0, 46)
+    val bs14 = rotl(as20 ^ ds0, 18)
     val b15 = xar(a4, d4, 37)
+    val bs15 = rotl(as4 ^ ds4, 27)
     val b16 = xar(a5, d0, 28)
+    val bs16 = rotl(as5 ^ ds0, 36)
     val b17 = xar(a11, d1, 54)
+    val bs17 = rotl(as11 ^ ds1, 10)
     val b18 = xar(a17, d2, 49)
+    val bs18 = rotl(as17 ^ ds2, 15)
     val b19 = xar(a23, d3, 8)
+    val bs19 = rotl(as23 ^ ds3, 56)
     val b20 = xar(a2, d2, 2)
+    val bs20 = rotl(as2 ^ ds2, 62)
     val b21 = xar(a8, d3, 9)
+    val bs21 = rotl(as8 ^ ds3, 55)
     val b22 = xar(a14, d4, 25)
+    val bs22 = rotl(as14 ^ ds4, 39)
     val b23 = xar(a15, d0, 23)
+    val bs23 = rotl(as15 ^ ds0, 41)
     val b24 = xar(a21, d1, 62)
+    val bs24 = rotl(as21 ^ ds1, 2)
+
+    // Chi and iota.
     a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(KECCAK_RC[r])
+    as0 = bs0 ^ (bs2 & ~bs1) ^ KECCAK_RC[r]
     a1 = bcax(b1, b3, b2)
+    as1 = bs1 ^ (bs3 & ~bs2)
     a2 = bcax(b2, b4, b3)
+    as2 = bs2 ^ (bs4 & ~bs3)
     a3 = bcax(b3, b0, b4)
+    as3 = bs3 ^ (bs0 & ~bs4)
     a4 = bcax(b4, b1, b0)
+    as4 = bs4 ^ (bs1 & ~bs0)
     a5 = bcax(b5, b7, b6)
+    as5 = bs5 ^ (bs7 & ~bs6)
     a6 = bcax(b6, b8, b7)
+    as6 = bs6 ^ (bs8 & ~bs7)
     a7 = bcax(b7, b9, b8)
+    as7 = bs7 ^ (bs9 & ~bs8)
     a8 = bcax(b8, b5, b9)
+    as8 = bs8 ^ (bs5 & ~bs9)
     a9 = bcax(b9, b6, b5)
+    as9 = bs9 ^ (bs6 & ~bs5)
     a10 = bcax(b10, b12, b11)
+    as10 = bs10 ^ (bs12 & ~bs11)
     a11 = bcax(b11, b13, b12)
+    as11 = bs11 ^ (bs13 & ~bs12)
     a12 = bcax(b12, b14, b13)
+    as12 = bs12 ^ (bs14 & ~bs13)
     a13 = bcax(b13, b10, b14)
+    as13 = bs13 ^ (bs10 & ~bs14)
     a14 = bcax(b14, b11, b10)
+    as14 = bs14 ^ (bs11 & ~bs10)
     a15 = bcax(b15, b17, b16)
+    as15 = bs15 ^ (bs17 & ~bs16)
     a16 = bcax(b16, b18, b17)
+    as16 = bs16 ^ (bs18 & ~bs17)
     a17 = bcax(b17, b19, b18)
+    as17 = bs17 ^ (bs19 & ~bs18)
     a18 = bcax(b18, b15, b19)
+    as18 = bs18 ^ (bs15 & ~bs19)
     a19 = bcax(b19, b16, b15)
+    as19 = bs19 ^ (bs16 & ~bs15)
     a20 = bcax(b20, b22, b21)
+    as20 = bs20 ^ (bs22 & ~bs21)
     a21 = bcax(b21, b23, b22)
+    as21 = bs21 ^ (bs23 & ~bs22)
     a22 = bcax(b22, b24, b23)
+    as22 = bs22 ^ (bs24 & ~bs23)
     a23 = bcax(b23, b20, b24)
+    as23 = bs23 ^ (bs20 & ~bs24)
     a24 = bcax(b24, b21, b20)
+    as24 = bs24 ^ (bs21 & ~bs20)
   }
   s0[0] = a0.lane(0); s1[0] = a0.lane(1)
+  s2[0] = as0
   s0[1] = a1.lane(0); s1[1] = a1.lane(1)
+  s2[1] = as1
   s0[2] = a2.lane(0); s1[2] = a2.lane(1)
+  s2[2] = as2
   s0[3] = a3.lane(0); s1[3] = a3.lane(1)
+  s2[3] = as3
   s0[4] = a4.lane(0); s1[4] = a4.lane(1)
+  s2[4] = as4
   s0[5] = a5.lane(0); s1[5] = a5.lane(1)
+  s2[5] = as5
   s0[6] = a6.lane(0); s1[6] = a6.lane(1)
+  s2[6] = as6
   s0[7] = a7.lane(0); s1[7] = a7.lane(1)
+  s2[7] = as7
   s0[8] = a8.lane(0); s1[8] = a8.lane(1)
+  s2[8] = as8
   s0[9] = a9.lane(0); s1[9] = a9.lane(1)
+  s2[9] = as9
   s0[10] = a10.lane(0); s1[10] = a10.lane(1)
+  s2[10] = as10
   s0[11] = a11.lane(0); s1[11] = a11.lane(1)
+  s2[11] = as11
   s0[12] = a12.lane(0); s1[12] = a12.lane(1)
+  s2[12] = as12
   s0[13] = a13.lane(0); s1[13] = a13.lane(1)
+  s2[13] = as13
   s0[14] = a14.lane(0); s1[14] = a14.lane(1)
+  s2[14] = as14
   s0[15] = a15.lane(0); s1[15] = a15.lane(1)
+  s2[15] = as15
   s0[16] = a16.lane(0); s1[16] = a16.lane(1)
+  s2[16] = as16
   s0[17] = a17.lane(0); s1[17] = a17.lane(1)
+  s2[17] = as17
   s0[18] = a18.lane(0); s1[18] = a18.lane(1)
+  s2[18] = as18
   s0[19] = a19.lane(0); s1[19] = a19.lane(1)
+  s2[19] = as19
   s0[20] = a20.lane(0); s1[20] = a20.lane(1)
+  s2[20] = as20
   s0[21] = a21.lane(0); s1[21] = a21.lane(1)
+  s2[21] = as21
   s0[22] = a22.lane(0); s1[22] = a22.lane(1)
+  s2[22] = as22
   s0[23] = a23.lane(0); s1[23] = a23.lane(1)
+  s2[23] = as23
   s0[24] = a24.lane(0); s1[24] = a24.lane(1)
+  s2[24] = as24
 }
 
 fun keccakF1600(s: &mut Array<U64, 25>) {
-  var a0 = Vec<U64, 2>(s[0], 0u64)
-  var a1 = Vec<U64, 2>(s[1], 0u64)
-  var a2 = Vec<U64, 2>(s[2], 0u64)
-  var a3 = Vec<U64, 2>(s[3], 0u64)
-  var a4 = Vec<U64, 2>(s[4], 0u64)
-  var a5 = Vec<U64, 2>(s[5], 0u64)
-  var a6 = Vec<U64, 2>(s[6], 0u64)
-  var a7 = Vec<U64, 2>(s[7], 0u64)
-  var a8 = Vec<U64, 2>(s[8], 0u64)
-  var a9 = Vec<U64, 2>(s[9], 0u64)
-  var a10 = Vec<U64, 2>(s[10], 0u64)
-  var a11 = Vec<U64, 2>(s[11], 0u64)
-  var a12 = Vec<U64, 2>(s[12], 0u64)
-  var a13 = Vec<U64, 2>(s[13], 0u64)
-  var a14 = Vec<U64, 2>(s[14], 0u64)
-  var a15 = Vec<U64, 2>(s[15], 0u64)
-  var a16 = Vec<U64, 2>(s[16], 0u64)
-  var a17 = Vec<U64, 2>(s[17], 0u64)
-  var a18 = Vec<U64, 2>(s[18], 0u64)
-  var a19 = Vec<U64, 2>(s[19], 0u64)
-  var a20 = Vec<U64, 2>(s[20], 0u64)
-  var a21 = Vec<U64, 2>(s[21], 0u64)
-  var a22 = Vec<U64, 2>(s[22], 0u64)
-  var a23 = Vec<U64, 2>(s[23], 0u64)
-  var a24 = Vec<U64, 2>(s[24], 0u64)
-  for (r in 0u32 until 24u32) {
-    val c0 = eor3(a0, a5, eor3(a10, a15, a20))
-    val c1 = eor3(a1, a6, eor3(a11, a16, a21))
-    val c2 = eor3(a2, a7, eor3(a12, a17, a22))
-    val c3 = eor3(a3, a8, eor3(a13, a18, a23))
-    val c4 = eor3(a4, a9, eor3(a14, a19, a24))
-    val d0 = rax1(c4, c1)
-    val d1 = rax1(c0, c2)
-    val d2 = rax1(c1, c3)
-    val d3 = rax1(c2, c4)
-    val d4 = rax1(c3, c0)
-    val b0 = a0 ^ d0
-    val b1 = xar(a6, d1, 20)
-    val b2 = xar(a12, d2, 21)
-    val b3 = xar(a18, d3, 43)
-    val b4 = xar(a24, d4, 50)
-    val b5 = xar(a3, d3, 36)
-    val b6 = xar(a9, d4, 44)
-    val b7 = xar(a10, d0, 61)
-    val b8 = xar(a16, d1, 19)
-    val b9 = xar(a22, d2, 3)
-    val b10 = xar(a1, d1, 63)
-    val b11 = xar(a7, d2, 58)
-    val b12 = xar(a13, d3, 39)
-    val b13 = xar(a19, d4, 56)
-    val b14 = xar(a20, d0, 46)
-    val b15 = xar(a4, d4, 37)
-    val b16 = xar(a5, d0, 28)
-    val b17 = xar(a11, d1, 54)
-    val b18 = xar(a17, d2, 49)
-    val b19 = xar(a23, d3, 8)
-    val b20 = xar(a2, d2, 2)
-    val b21 = xar(a8, d3, 9)
-    val b22 = xar(a14, d4, 25)
-    val b23 = xar(a15, d0, 23)
-    val b24 = xar(a21, d1, 62)
-    a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>(KECCAK_RC[r], 0u64)
-    a1 = bcax(b1, b3, b2)
-    a2 = bcax(b2, b4, b3)
-    a3 = bcax(b3, b0, b4)
-    a4 = bcax(b4, b1, b0)
-    a5 = bcax(b5, b7, b6)
-    a6 = bcax(b6, b8, b7)
-    a7 = bcax(b7, b9, b8)
-    a8 = bcax(b8, b5, b9)
-    a9 = bcax(b9, b6, b5)
-    a10 = bcax(b10, b12, b11)
-    a11 = bcax(b11, b13, b12)
-    a12 = bcax(b12, b14, b13)
-    a13 = bcax(b13, b10, b14)
-    a14 = bcax(b14, b11, b10)
-    a15 = bcax(b15, b17, b16)
-    a16 = bcax(b16, b18, b17)
-    a17 = bcax(b17, b19, b18)
-    a18 = bcax(b18, b15, b19)
-    a19 = bcax(b19, b16, b15)
-    a20 = bcax(b20, b22, b21)
-    a21 = bcax(b21, b23, b22)
-    a22 = bcax(b22, b24, b23)
-    a23 = bcax(b23, b20, b24)
-    a24 = bcax(b24, b21, b20)
-  }
-  s[0] = a0.lane(0); s[1] = a1.lane(0); s[2] = a2.lane(0); s[3] = a3.lane(0); s[4] = a4.lane(0)
-  s[5] = a5.lane(0); s[6] = a6.lane(0); s[7] = a7.lane(0); s[8] = a8.lane(0); s[9] = a9.lane(0)
-  s[10] = a10.lane(0); s[11] = a11.lane(0); s[12] = a12.lane(0); s[13] = a13.lane(0); s[14] = a14.lane(0)
-  s[15] = a15.lane(0); s[16] = a16.lane(0); s[17] = a17.lane(0); s[18] = a18.lane(0); s[19] = a19.lane(0)
-  s[20] = a20.lane(0); s[21] = a21.lane(0); s[22] = a22.lane(0); s[23] = a23.lane(0); s[24] = a24.lane(0)
+  keccakP1600(s)
+}
+
+fun keccakF1600x2(s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>) {
+  keccakP1600x2(s0, s1)
 }
 
 inline fun keccakF1600x4(
@@ -248,216 +275,12 @@ inline fun keccakF1600x4(
   keccakF1600x2(s2, s3)
 }
 
-// ---- Secret<..> Keccak-f[1600] (1x, 2x, 4x) with ARMv8.2 SHA-3 instructions, 0 declassify ----
-
-fun keccakF1600x2Secret(s0: &mut Array<Secret<U64>, 25>, s1: &mut Array<Secret<U64>, 25>) {
-  var a0: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[0], s1[0])
-  var a1: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[1], s1[1])
-  var a2: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[2], s1[2])
-  var a3: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[3], s1[3])
-  var a4: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[4], s1[4])
-  var a5: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[5], s1[5])
-  var a6: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[6], s1[6])
-  var a7: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[7], s1[7])
-  var a8: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[8], s1[8])
-  var a9: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[9], s1[9])
-  var a10: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[10], s1[10])
-  var a11: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[11], s1[11])
-  var a12: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[12], s1[12])
-  var a13: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[13], s1[13])
-  var a14: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[14], s1[14])
-  var a15: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[15], s1[15])
-  var a16: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[16], s1[16])
-  var a17: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[17], s1[17])
-  var a18: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[18], s1[18])
-  var a19: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[19], s1[19])
-  var a20: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[20], s1[20])
-  var a21: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[21], s1[21])
-  var a22: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[22], s1[22])
-  var a23: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[23], s1[23])
-  var a24: Secret<Vec<U64, 2>> = Vec<U64, 2>(s0[24], s1[24])
-  for (r in 0u32 until 24u32) {
-    val c0 = eor3(a0, a5, eor3(a10, a15, a20))
-    val c1 = eor3(a1, a6, eor3(a11, a16, a21))
-    val c2 = eor3(a2, a7, eor3(a12, a17, a22))
-    val c3 = eor3(a3, a8, eor3(a13, a18, a23))
-    val c4 = eor3(a4, a9, eor3(a14, a19, a24))
-    val d0 = rax1(c4, c1)
-    val d1 = rax1(c0, c2)
-    val d2 = rax1(c1, c3)
-    val d3 = rax1(c2, c4)
-    val d4 = rax1(c3, c0)
-    val b0 = a0 ^ d0
-    val b1 = xar(a6, d1, 20)
-    val b2 = xar(a12, d2, 21)
-    val b3 = xar(a18, d3, 43)
-    val b4 = xar(a24, d4, 50)
-    val b5 = xar(a3, d3, 36)
-    val b6 = xar(a9, d4, 44)
-    val b7 = xar(a10, d0, 61)
-    val b8 = xar(a16, d1, 19)
-    val b9 = xar(a22, d2, 3)
-    val b10 = xar(a1, d1, 63)
-    val b11 = xar(a7, d2, 58)
-    val b12 = xar(a13, d3, 39)
-    val b13 = xar(a19, d4, 56)
-    val b14 = xar(a20, d0, 46)
-    val b15 = xar(a4, d4, 37)
-    val b16 = xar(a5, d0, 28)
-    val b17 = xar(a11, d1, 54)
-    val b18 = xar(a17, d2, 49)
-    val b19 = xar(a23, d3, 8)
-    val b20 = xar(a2, d2, 2)
-    val b21 = xar(a8, d3, 9)
-    val b22 = xar(a14, d4, 25)
-    val b23 = xar(a15, d0, 23)
-    val b24 = xar(a21, d1, 62)
-    a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>.splat(KECCAK_RC[r])
-    a1 = bcax(b1, b3, b2)
-    a2 = bcax(b2, b4, b3)
-    a3 = bcax(b3, b0, b4)
-    a4 = bcax(b4, b1, b0)
-    a5 = bcax(b5, b7, b6)
-    a6 = bcax(b6, b8, b7)
-    a7 = bcax(b7, b9, b8)
-    a8 = bcax(b8, b5, b9)
-    a9 = bcax(b9, b6, b5)
-    a10 = bcax(b10, b12, b11)
-    a11 = bcax(b11, b13, b12)
-    a12 = bcax(b12, b14, b13)
-    a13 = bcax(b13, b10, b14)
-    a14 = bcax(b14, b11, b10)
-    a15 = bcax(b15, b17, b16)
-    a16 = bcax(b16, b18, b17)
-    a17 = bcax(b17, b19, b18)
-    a18 = bcax(b18, b15, b19)
-    a19 = bcax(b19, b16, b15)
-    a20 = bcax(b20, b22, b21)
-    a21 = bcax(b21, b23, b22)
-    a22 = bcax(b22, b24, b23)
-    a23 = bcax(b23, b20, b24)
-    a24 = bcax(b24, b21, b20)
-  }
-  s0[0] = a0.lane(0); s1[0] = a0.lane(1)
-  s0[1] = a1.lane(0); s1[1] = a1.lane(1)
-  s0[2] = a2.lane(0); s1[2] = a2.lane(1)
-  s0[3] = a3.lane(0); s1[3] = a3.lane(1)
-  s0[4] = a4.lane(0); s1[4] = a4.lane(1)
-  s0[5] = a5.lane(0); s1[5] = a5.lane(1)
-  s0[6] = a6.lane(0); s1[6] = a6.lane(1)
-  s0[7] = a7.lane(0); s1[7] = a7.lane(1)
-  s0[8] = a8.lane(0); s1[8] = a8.lane(1)
-  s0[9] = a9.lane(0); s1[9] = a9.lane(1)
-  s0[10] = a10.lane(0); s1[10] = a10.lane(1)
-  s0[11] = a11.lane(0); s1[11] = a11.lane(1)
-  s0[12] = a12.lane(0); s1[12] = a12.lane(1)
-  s0[13] = a13.lane(0); s1[13] = a13.lane(1)
-  s0[14] = a14.lane(0); s1[14] = a14.lane(1)
-  s0[15] = a15.lane(0); s1[15] = a15.lane(1)
-  s0[16] = a16.lane(0); s1[16] = a16.lane(1)
-  s0[17] = a17.lane(0); s1[17] = a17.lane(1)
-  s0[18] = a18.lane(0); s1[18] = a18.lane(1)
-  s0[19] = a19.lane(0); s1[19] = a19.lane(1)
-  s0[20] = a20.lane(0); s1[20] = a20.lane(1)
-  s0[21] = a21.lane(0); s1[21] = a21.lane(1)
-  s0[22] = a22.lane(0); s1[22] = a22.lane(1)
-  s0[23] = a23.lane(0); s1[23] = a23.lane(1)
-  s0[24] = a24.lane(0); s1[24] = a24.lane(1)
+fun keccakF1600Secret(s: &mut Array<Secret<U64>, 25>) {
+  keccakP1600(s)
 }
 
-fun keccakF1600Secret(s: &mut Array<Secret<U64>, 25>) {
-  var a0: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[0], 0u64)
-  var a1: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[1], 0u64)
-  var a2: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[2], 0u64)
-  var a3: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[3], 0u64)
-  var a4: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[4], 0u64)
-  var a5: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[5], 0u64)
-  var a6: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[6], 0u64)
-  var a7: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[7], 0u64)
-  var a8: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[8], 0u64)
-  var a9: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[9], 0u64)
-  var a10: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[10], 0u64)
-  var a11: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[11], 0u64)
-  var a12: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[12], 0u64)
-  var a13: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[13], 0u64)
-  var a14: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[14], 0u64)
-  var a15: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[15], 0u64)
-  var a16: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[16], 0u64)
-  var a17: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[17], 0u64)
-  var a18: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[18], 0u64)
-  var a19: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[19], 0u64)
-  var a20: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[20], 0u64)
-  var a21: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[21], 0u64)
-  var a22: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[22], 0u64)
-  var a23: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[23], 0u64)
-  var a24: Secret<Vec<U64, 2>> = Vec<U64, 2>(s[24], 0u64)
-  for (r in 0u32 until 24u32) {
-    val c0 = eor3(a0, a5, eor3(a10, a15, a20))
-    val c1 = eor3(a1, a6, eor3(a11, a16, a21))
-    val c2 = eor3(a2, a7, eor3(a12, a17, a22))
-    val c3 = eor3(a3, a8, eor3(a13, a18, a23))
-    val c4 = eor3(a4, a9, eor3(a14, a19, a24))
-    val d0 = rax1(c4, c1)
-    val d1 = rax1(c0, c2)
-    val d2 = rax1(c1, c3)
-    val d3 = rax1(c2, c4)
-    val d4 = rax1(c3, c0)
-    val b0 = a0 ^ d0
-    val b1 = xar(a6, d1, 20)
-    val b2 = xar(a12, d2, 21)
-    val b3 = xar(a18, d3, 43)
-    val b4 = xar(a24, d4, 50)
-    val b5 = xar(a3, d3, 36)
-    val b6 = xar(a9, d4, 44)
-    val b7 = xar(a10, d0, 61)
-    val b8 = xar(a16, d1, 19)
-    val b9 = xar(a22, d2, 3)
-    val b10 = xar(a1, d1, 63)
-    val b11 = xar(a7, d2, 58)
-    val b12 = xar(a13, d3, 39)
-    val b13 = xar(a19, d4, 56)
-    val b14 = xar(a20, d0, 46)
-    val b15 = xar(a4, d4, 37)
-    val b16 = xar(a5, d0, 28)
-    val b17 = xar(a11, d1, 54)
-    val b18 = xar(a17, d2, 49)
-    val b19 = xar(a23, d3, 8)
-    val b20 = xar(a2, d2, 2)
-    val b21 = xar(a8, d3, 9)
-    val b22 = xar(a14, d4, 25)
-    val b23 = xar(a15, d0, 23)
-    val b24 = xar(a21, d1, 62)
-    a0 = bcax(b0, b2, b1) ^ Vec<U64, 2>(KECCAK_RC[r], 0u64)
-    a1 = bcax(b1, b3, b2)
-    a2 = bcax(b2, b4, b3)
-    a3 = bcax(b3, b0, b4)
-    a4 = bcax(b4, b1, b0)
-    a5 = bcax(b5, b7, b6)
-    a6 = bcax(b6, b8, b7)
-    a7 = bcax(b7, b9, b8)
-    a8 = bcax(b8, b5, b9)
-    a9 = bcax(b9, b6, b5)
-    a10 = bcax(b10, b12, b11)
-    a11 = bcax(b11, b13, b12)
-    a12 = bcax(b12, b14, b13)
-    a13 = bcax(b13, b10, b14)
-    a14 = bcax(b14, b11, b10)
-    a15 = bcax(b15, b17, b16)
-    a16 = bcax(b16, b18, b17)
-    a17 = bcax(b17, b19, b18)
-    a18 = bcax(b18, b15, b19)
-    a19 = bcax(b19, b16, b15)
-    a20 = bcax(b20, b22, b21)
-    a21 = bcax(b21, b23, b22)
-    a22 = bcax(b22, b24, b23)
-    a23 = bcax(b23, b20, b24)
-    a24 = bcax(b24, b21, b20)
-  }
-  s[0] = a0.lane(0); s[1] = a1.lane(0); s[2] = a2.lane(0); s[3] = a3.lane(0); s[4] = a4.lane(0)
-  s[5] = a5.lane(0); s[6] = a6.lane(0); s[7] = a7.lane(0); s[8] = a8.lane(0); s[9] = a9.lane(0)
-  s[10] = a10.lane(0); s[11] = a11.lane(0); s[12] = a12.lane(0); s[13] = a13.lane(0); s[14] = a14.lane(0)
-  s[15] = a15.lane(0); s[16] = a16.lane(0); s[17] = a17.lane(0); s[18] = a18.lane(0); s[19] = a19.lane(0)
-  s[20] = a20.lane(0); s[21] = a21.lane(0); s[22] = a22.lane(0); s[23] = a23.lane(0); s[24] = a24.lane(0)
+fun keccakF1600x2Secret(s0: &mut Array<Secret<U64>, 25>, s1: &mut Array<Secret<U64>, 25>) {
+  keccakP1600x2(s0, s1)
 }
 
 inline fun keccakF1600x4Secret(
@@ -491,23 +314,25 @@ fun shake256Absorb(s: &mut Array<U64, 25>, pos0: U64, inp: &Bytes): U64 {
       }
     }
   }
-  // Remaining bytes (or unaligned stream)
+  // Continue an existing block with whole lanes whenever the sponge is lane-aligned.
   for (k in 0u64 until n) {
-    if (off < n) {
-      val byte = inp[off].toU64()
-      val lane = pos >> 3
-      val sh = ((pos & 7u64) << 3).truncU32()
+    if (off >= n) { break }
+    val lane = pos >> 3
+    val byteInLane = pos & 7u64
+    if (lane < 17u64 && byteInLane == 0u64 && n - off >= 8u64) {
+      s[lane] = s[lane] ^ inp.loadLe64(off)
+      pos = pos +% 8u64
+      off = off +% 8u64
+    } else {
       if (lane < 17u64) {
-        s[lane] = s[lane] ^ (byte << sh)
+        s[lane] = s[lane] ^ (inp[off].toU64() << (byteInLane << 3).truncU32())
       }
       pos = pos +% 1u64
-      if (pos >= 136u64) {
-        keccakF1600(s)
-        pos = 0u64
-      }
       off = off +% 1u64
-    } else {
-      return pos
+    }
+    if (pos >= 136u64) {
+      keccakF1600(s)
+      pos = 0u64
     }
   }
   pos
@@ -577,6 +402,18 @@ inline fun shake128Block2(
   }
 }
 
+inline fun shake128Block3(
+  s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>, s2: &mut Array<U64, 25>,
+  out0: &mut Array<U8, 168>, out1: &mut Array<U8, 168>, out2: &mut Array<U8, 168>
+) {
+  keccakInterleaved3(s0, s1, s2)
+  for (i in 0u64 until 21u64) {
+    out0.storeLe64(8u64 * i, s0[i])
+    out1.storeLe64(8u64 * i, s1[i])
+    out2.storeLe64(8u64 * i, s2[i])
+  }
+}
+
 inline fun shake128Block4(
   s0: &mut Array<U64, 25>,
   s1: &mut Array<U64, 25>,
@@ -637,7 +474,7 @@ fun shake256SqueezeSmall(s: &mut Array<U64, 25>, out: &mut Bytes) {
   }
 }
 
-// ---- Secret<..> sponges (SHA3-512, SHAKE256, 2x/4x block squeeze) ----
+// ---- Secret<..> sponges (SHA3-512, SHAKE256, 1x/2x block squeeze) ----
 
 // Absorb arbitrary-length secret bytes into SHAKE256 state `s` (rate 136) at `pos0 < 136`.
 fun shake256AbsorbSecret(s: &mut Array<Secret<U64>, 25>, pos0: U64, inp: &Slice<Secret<U8>>): U64 {
@@ -657,21 +494,23 @@ fun shake256AbsorbSecret(s: &mut Array<Secret<U64>, 25>, pos0: U64, inp: &Slice<
     }
   }
   for (k in 0u64 until n) {
-    if (off < n) {
-      val byte = inp[off].toU64()
-      val lane = pos >> 3
-      val sh = ((pos & 7u64) << 3).truncU32()
+    if (off >= n) { break }
+    val lane = pos >> 3
+    val byteInLane = pos & 7u64
+    if (lane < 17u64 && byteInLane == 0u64 && n - off >= 8u64) {
+      s[lane] = s[lane] ^ inp.loadLe64(off)
+      pos = pos +% 8u64
+      off = off +% 8u64
+    } else {
       if (lane < 17u64) {
-        s[lane] = s[lane] ^ (byte << sh)
+        s[lane] = s[lane] ^ (inp[off].toU64() << (byteInLane << 3).truncU32())
       }
       pos = pos +% 1u64
-      if (pos >= 136u64) {
-        keccakF1600Secret(s)
-        pos = 0u64
-      }
       off = off +% 1u64
-    } else {
-      return pos
+    }
+    if (pos >= 136u64) {
+      keccakF1600Secret(s)
+      pos = 0u64
     }
   }
   pos
