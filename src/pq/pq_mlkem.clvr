@@ -1,4 +1,4 @@
-// From clever-pq-turbo at 38dd33c.
+// From clever-pq at 2566f84 (cleverlang/clever-pq PR #3), adapted for the EVM.
 // Copyright 2026 betterclever. SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // See pq-license.txt.
 
@@ -11,9 +11,13 @@ package evm
 // ciphertext is typed `Secret<..>`. Only genuinely public outputs (rho, encapsulation key ek,
 // ciphertext ct, and the boolean result of key checks) cross `declassify`.
 
-// ---- Matrix expansion (3x batched SHAKE128 with ARMv8.2 SHA-3) ----
+// ---- Matrix expansion (four independent SHAKE128 streams) ----
 
-private fun mlkemMatrix768(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>): Bool {
+private inline fun mlkemMatrixCoordinate(row: U64, col: U64, transpose: Bool): U16 {
+  (if (transpose) { row | (col << 8) } else { col | (row << 8) }).truncU16()
+}
+
+private fun mlkemMatrix768Narrow(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>, transpose: Bool): Bool {
   var s0: Array<U8, 34> = [0u8; 34]
   s0.sub(0u64, 32u64).copyFrom(rho)
   var s1: Array<U8, 34> = [0u8; 34]
@@ -21,12 +25,12 @@ private fun mlkemMatrix768(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>): Bool 
   var s2: Array<U8, 34> = [0u8; 34]
   s2.sub(0u64, 32u64).copyFrom(rho)
   for (row in 0u64 until 3u64) {
-    s0[32] = row.truncU8()
-    s0[33] = 0u8
-    s1[32] = row.truncU8()
-    s1[33] = 1u8
-    s2[32] = row.truncU8()
-    s2[33] = 2u8
+    s0[32] = if (transpose) { row.truncU8() } else { 0u8 }
+    s0[33] = if (transpose) { 0u8 } else { row.truncU8() }
+    s1[32] = if (transpose) { row.truncU8() } else { 1u8 }
+    s1[33] = if (transpose) { 1u8 } else { row.truncU8() }
+    s2[32] = if (transpose) { row.truncU8() } else { 2u8 }
+    s2[33] = if (transpose) { 2u8 } else { row.truncU8() }
     val off = 768u64 * row
     if (!mlkemSampleNtt3(
       a.sub(off, 256u64),
@@ -38,7 +42,35 @@ private fun mlkemMatrix768(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>): Bool 
   true
 }
 
-private fun mlkemMatrix1024(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>): Bool {
+private fun mlkemMatrix768Wide(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>, transpose: Bool): Bool {
+  for (batch in 0u64 until 2u64) {
+    val e = 4u64 * batch
+    val e1 = e + 1u64
+    val e2 = e + 2u64
+    val e3 = e + 3u64
+    val off = 256u64 * e
+    if (!mlkemSampleNtt4(
+      a.sub(off, 256u64), a.sub(off + 256u64, 256u64),
+      a.sub(off + 512u64, 256u64), a.sub(off + 768u64, 256u64), rho,
+      mlkemMatrixCoordinate(e / 3u64, e % 3u64, transpose),
+      mlkemMatrixCoordinate(e1 / 3u64, e1 % 3u64, transpose),
+      mlkemMatrixCoordinate(e2 / 3u64, e2 % 3u64, transpose),
+      mlkemMatrixCoordinate(e3 / 3u64, e3 % 3u64, transpose)
+    )) { return false }
+  }
+  var seed: Array<U8, 34> = [0u8; 34]
+  seed.sub(0u64, 32u64).copyFrom(rho)
+  seed[32] = 2u8
+  seed[33] = 2u8
+  if (!mlkemSampleNtt(a.sub(2048u64, 256u64), seed)) { return false }
+  true
+}
+
+private inline fun mlkemMatrix768(a: &mut Array<U16, 2304>, rho: &Array<U8, 32>, transpose: Bool): Bool {
+  if (PQ_WIDE_SIMD) { mlkemMatrix768Wide(a, rho, transpose) } else { mlkemMatrix768Narrow(a, rho, transpose) }
+}
+
+private fun mlkemMatrix1024Narrow(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>, transpose: Bool): Bool {
   var s0: Array<U8, 34> = [0u8; 34]
   var s1: Array<U8, 34> = [0u8; 34]
   var s2: Array<U8, 34> = [0u8; 34]
@@ -49,18 +81,35 @@ private fun mlkemMatrix1024(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>): Bool
     val e0 = 3u64 * k
     val e1 = e0 + 1u64
     val e2 = e0 + 2u64
-    s0[32] = (e0 >> 2).truncU8()
-    s0[33] = (e0 & 3u64).truncU8()
-    s1[32] = (e1 >> 2).truncU8()
-    s1[33] = (e1 & 3u64).truncU8()
-    s2[32] = (e2 >> 2).truncU8()
-    s2[33] = (e2 & 3u64).truncU8()
+    s0[32] = (if (transpose) { e0 >> 2 } else { e0 & 3u64 }).truncU8()
+    s0[33] = (if (transpose) { e0 & 3u64 } else { e0 >> 2 }).truncU8()
+    s1[32] = (if (transpose) { e1 >> 2 } else { e1 & 3u64 }).truncU8()
+    s1[33] = (if (transpose) { e1 & 3u64 } else { e1 >> 2 }).truncU8()
+    s2[32] = (if (transpose) { e2 >> 2 } else { e2 & 3u64 }).truncU8()
+    s2[33] = (if (transpose) { e2 & 3u64 } else { e2 >> 2 }).truncU8()
     val off = 768u64 * k
     if (!mlkemSampleNtt3(a.sub(off, 256u64), a.sub(off + 256u64, 256u64), a.sub(off + 512u64, 256u64), s0, s1, s2)) { return false }
   }
   s0[32] = 3u8
   s0[33] = 3u8
-  mlkemSampleNtt(a.sub(3840u64, 256u64), s0)
+  if (!mlkemSampleNtt(a.sub(3840u64, 256u64), s0)) { return false }
+  true
+}
+
+private fun mlkemMatrix1024Wide(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>, transpose: Bool): Bool {
+  for (row, batch in a.chunksExact(1024)) {
+    if (!mlkemSampleNtt4(
+      batch.sub(0u64, 256u64), batch.sub(256u64, 256u64),
+      batch.sub(512u64, 256u64), batch.sub(768u64, 256u64), rho,
+      mlkemMatrixCoordinate(row, 0u64, transpose), mlkemMatrixCoordinate(row, 1u64, transpose),
+      mlkemMatrixCoordinate(row, 2u64, transpose), mlkemMatrixCoordinate(row, 3u64, transpose)
+    )) { return false }
+  }
+  true
+}
+
+private inline fun mlkemMatrix1024(a: &mut Array<U16, 4096>, rho: &Array<U8, 32>, transpose: Bool): Bool {
+  if (PQ_WIDE_SIMD) { mlkemMatrix1024Wide(a, rho, transpose) } else { mlkemMatrix1024Narrow(a, rho, transpose) }
 }
 
 // =========================================================================
@@ -75,6 +124,7 @@ private fun mlkem768PkeEncrypt(
 ): Bool {
   var a: Array<U16, 2304> = [0u16; 2304]
   var y: Array<Secret<U16>, 768> = [0u16; 768]
+  var gammaB: Array<Secret<U16>, 384> = [0u16; 384]
   var e1: Array<Secret<U16>, 768> = [0u16; 768]
   var t: Array<U16, 256> = [0u16; 256]
   var u: Array<Secret<U16>, 256> = [0u16; 256]
@@ -84,17 +134,17 @@ private fun mlkem768PkeEncrypt(
   var c4: Array<Secret<U8>, 128> = [0u8; 128]
   var rho: Array<U8, 32> = [0u8; 32]
   rho.copyFrom(ek.sub(1152u64, 32u64))
-  if (!mlkemMatrix768(a, rho)) { return false }
-  mlkemNoise2(y.sub(0u64, 256u64), y.sub(256u64, 256u64), r, 0u8, 1u8)
-  mlkemNoise2(y.sub(512u64, 256u64), e1.sub(0u64, 256u64), r, 2u8, 3u8)
+  if (!mlkemMatrix768(a, rho, true)) { return false }
+  mlkemNoise4(y.sub(0u64, 256u64), y.sub(256u64, 256u64), y.sub(512u64, 256u64), e1.sub(0u64, 256u64), r, 0u8)
   mlkemNoise2(e1.sub(256u64, 256u64), e1.sub(512u64, 256u64), r, 4u8, 5u8)
   for (i in 0u64 until 3u64) {
     mlkemNtt(y.sub(256u64 * i, 256u64))
+    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), y.sub(256u64 * i, 256u64)) }
   }
   for (i in 0u64 until 3u64) {
     acc.fill(0u32)
     for (j in 0u64 until 3u64) {
-      mlkemMulAcc(acc, a.sub(768u64 * i + 256u64 * j, 256u64), y.sub(256u64 * j, 256u64))
+      mlkemMulAccMatrix(acc, a.sub(768u64 * i + 256u64 * j, 256u64), y.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
     }
     mlkemAccReduce(u, acc)
     mlkemInvNttMont(u)
@@ -105,7 +155,7 @@ private fun mlkem768PkeEncrypt(
   acc.fill(0u32)
   for (i in 0u64 until 3u64) {
     mlkemDecode12Public(t, ek.sub(384u64 * i, 384u64))
-    mlkemMulAcc(acc, t, y.sub(256u64 * i, 256u64))
+    mlkemMulAccMatrix(acc, t, y.sub(256u64 * i, 256u64), gammaB.sub(128u64 * i, 128u64))
   }
   mlkemAccReduce(u, acc)
   mlkemInvNttMont(u)
@@ -146,13 +196,8 @@ fun mlkem768Encaps(
 ): Bool {
   var h: Array<U8, 32> = [0u8; 32]
   sha3_256(h, ek)
-  var gin: Array<Secret<U8>, 64> = [0u8; 64]
-  for (i in 0u64 until 32u64) {
-    gin[i] = m[i]
-    gin[32u64 + i] = h[i]
-  }
   var g: Array<Secret<U8>, 64> = [0u8; 64]
-  sha3_512Secret(g, gin)
+  sha3_512Secret64(g, m, h)
   var r: Array<Secret<U8>, 32> = [0u8; 32]
   for (i in 0u64 until 32u64) {
     ss[i] = g[i]
@@ -171,13 +216,8 @@ fun mlkem768Decaps(
 ): Bool {
   var m: Array<Secret<U8>, 32> = [0u8; 32]
   mlkem768PkeDecrypt(m, dk, ct)
-  var gin: Array<Secret<U8>, 64> = [0u8; 64]
-  for (i in 0u64 until 32u64) {
-    gin[i] = m[i]
-    gin[32u64 + i] = dk[2336u64 + i]
-  }
   var g: Array<Secret<U8>, 64> = [0u8; 64]
-  sha3_512Secret(g, gin)
+  sha3_512Secret64(g, m, dk.sub(2336u64, 32u64))
   var r: Array<Secret<U8>, 32> = [0u8; 32]
   for (i in 0u64 until 32u64) { r[i] = g[32u64 + i] }
   var jin: Array<Secret<U8>, 1120> = [0u8; 1120]
@@ -231,6 +271,7 @@ private fun mlkem1024PkeEncrypt(
 ): Bool {
   var a: Array<U16, 4096> = [0u16; 4096]
   var y: Array<Secret<U16>, 1024> = [0u16; 1024]
+  var gammaB: Array<Secret<U16>, 512> = [0u16; 512]
   var e1: Array<Secret<U16>, 1024> = [0u16; 1024]
   var t: Array<U16, 256> = [0u16; 256]
   var u: Array<Secret<U16>, 256> = [0u16; 256]
@@ -240,18 +281,17 @@ private fun mlkem1024PkeEncrypt(
   var c5: Array<Secret<U8>, 160> = [0u8; 160]
   var rho: Array<U8, 32> = [0u8; 32]
   rho.copyFrom(ek.sub(1536u64, 32u64))
-  if (!mlkemMatrix1024(a, rho)) { return false }
-  mlkemNoise2(y.sub(0u64, 256u64), y.sub(256u64, 256u64), r, 0u8, 1u8)
-  mlkemNoise2(y.sub(512u64, 256u64), y.sub(768u64, 256u64), r, 2u8, 3u8)
-  mlkemNoise2(e1.sub(0u64, 256u64), e1.sub(256u64, 256u64), r, 4u8, 5u8)
-  mlkemNoise2(e1.sub(512u64, 256u64), e1.sub(768u64, 256u64), r, 6u8, 7u8)
+  if (!mlkemMatrix1024(a, rho, true)) { return false }
+  mlkemNoise4(y.sub(0u64, 256u64), y.sub(256u64, 256u64), y.sub(512u64, 256u64), y.sub(768u64, 256u64), r, 0u8)
+  mlkemNoise4(e1.sub(0u64, 256u64), e1.sub(256u64, 256u64), e1.sub(512u64, 256u64), e1.sub(768u64, 256u64), r, 4u8)
   for (i in 0u64 until 4u64) {
     mlkemNtt(y.sub(256u64 * i, 256u64))
+    if (PQ_WIDE_SIMD) { mlkemCacheOdd(gammaB.sub(128u64 * i, 128u64), y.sub(256u64 * i, 256u64)) }
   }
   for (i in 0u64 until 4u64) {
     acc.fill(0u32)
     for (j in 0u64 until 4u64) {
-      mlkemMulAcc(acc, a.sub(1024u64 * i + 256u64 * j, 256u64), y.sub(256u64 * j, 256u64))
+      mlkemMulAccMatrix(acc, a.sub(1024u64 * i + 256u64 * j, 256u64), y.sub(256u64 * j, 256u64), gammaB.sub(128u64 * j, 128u64))
     }
     mlkemAccReduce(u, acc)
     mlkemInvNttMont(u)
@@ -262,7 +302,7 @@ private fun mlkem1024PkeEncrypt(
   acc.fill(0u32)
   for (i in 0u64 until 4u64) {
     mlkemDecode12Public(t, ek.sub(384u64 * i, 384u64))
-    mlkemMulAcc(acc, t, y.sub(256u64 * i, 256u64))
+    mlkemMulAccMatrix(acc, t, y.sub(256u64 * i, 256u64), gammaB.sub(128u64 * i, 128u64))
   }
   mlkemAccReduce(u, acc)
   mlkemInvNttMont(u)
@@ -303,13 +343,8 @@ fun mlkem1024Encaps(
 ): Bool {
   var h: Array<U8, 32> = [0u8; 32]
   sha3_256(h, ek)
-  var gin: Array<Secret<U8>, 64> = [0u8; 64]
-  for (i in 0u64 until 32u64) {
-    gin[i] = m[i]
-    gin[32u64 + i] = h[i]
-  }
   var g: Array<Secret<U8>, 64> = [0u8; 64]
-  sha3_512Secret(g, gin)
+  sha3_512Secret64(g, m, h)
   var r: Array<Secret<U8>, 32> = [0u8; 32]
   for (i in 0u64 until 32u64) {
     ss[i] = g[i]
@@ -328,13 +363,8 @@ fun mlkem1024Decaps(
 ): Bool {
   var m: Array<Secret<U8>, 32> = [0u8; 32]
   mlkem1024PkeDecrypt(m, dk, ct)
-  var gin: Array<Secret<U8>, 64> = [0u8; 64]
-  for (i in 0u64 until 32u64) {
-    gin[i] = m[i]
-    gin[32u64 + i] = dk[3104u64 + i]
-  }
   var g: Array<Secret<U8>, 64> = [0u8; 64]
-  sha3_512Secret(g, gin)
+  sha3_512Secret64(g, m, dk.sub(3104u64, 32u64))
   var r: Array<Secret<U8>, 32> = [0u8; 32]
   for (i in 0u64 until 32u64) { r[i] = g[32u64 + i] }
   var jin: Array<Secret<U8>, 1600> = [0u8; 1600]

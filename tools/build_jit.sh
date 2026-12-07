@@ -25,18 +25,18 @@ fi
 mkdir -p out/jit/tmp out/test out/bench
 export TMPDIR="$PWD/out/jit/tmp"
 if [[ $mode != --native ]]; then
-  if [[ ! -s out/c/clever_evm.c || ! -s out/c/clever_evm.h ]]; then
-    mkdir -p out/c
-    CLEVER_TV=strict tools/clever.sh c src/api.clvr --require-noabort -o out/jit/strict.c >/dev/null
-    tools/clever.sh header src/api.clvr -o out/jit/strict.h
-    mv out/jit/strict.c out/c/clever_evm.c
-    mv out/jit/strict.h out/c/clever_evm.h
+  if [[ ! -s out/c/clever_evm.wide.c || ! -s out/c/clever_evm.narrow.c || ! -s out/c/clever_evm.h ]]; then
+    tools/clever_c.sh out/c
   fi
   jit_compiler=${CLEVER_JIT_BIN:-${CLEVER_BIN:-$PWD/deps/clever/clever}}
   source="src/jit/jit_$backend.clvr"
   CLEVER_BIN="$jit_compiler" CLEVER_TV=strict tools/clever.sh c "$source" --require-noabort -o "out/jit/jit_$backend.c"
   CLEVER_BIN="$jit_compiler" tools/clever.sh header "$source" -o "out/jit/jit_$backend.h"
-  python3 -I jit/integrate.py out/c/clever_evm.c out/jit/clever_evm.c
+  # one dispatch per post-quantum SIMD profile, then the two joined as in out/c/clever_evm.c
+  for profile in wide narrow; do
+    python3 -I jit/integrate.py "out/c/clever_evm.$profile.c" "out/jit/clever_evm.$profile.c"
+  done
+  tools/clever_c.sh --join out/jit/clever_evm.wide.c out/jit/clever_evm.narrow.c out/jit/clever_evm.c
 fi
 if [[ $mode == --generate ]]; then exit 0; fi
 flags=(-std=c11 -O3 "$cpu" -DCLEVER_EVM_JIT -Iout/c -Iout/jit -Ijit)

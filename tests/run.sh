@@ -7,11 +7,12 @@
 #                           items and 15,000 tries), EEST under ASan/UBSan, tested laws --n 20000
 #
 #  1. obligations: `clever check`; the opcode table is what tools/gen_tables.py makes; every
-#     law of src/laws/laws.clvr, src/laws/jit_laws.clvr and src/laws/precomp_laws.clvr proven
+#     law of src/laws/laws.clvr, jit_laws.clvr, precomp_laws.clvr and jit_x86_laws.clvr proven
 #     by the kernel, each alone (none failed); the tested laws of src/laws/tested.clvr pass and
 #     are exactly tests/tested_laws.txt; every export
-#     `@noabort(strict)` and `clever c --require-noabort` proves them; no trap site in C or
-#     Wasm (tools/sites.py), no trap call in the emitted C, no `unsafe` in src/
+#     `@noabort(strict)` and `clever c --require-noabort` proves them; no trap site in C (both
+#     post-quantum SIMD profiles) or Wasm, nor in the ARM64 and x86-64 JITs (tools/sites.py),
+#     no trap call in the emitted C, no `unsafe` in src/
 #  2. wasm: both builds (tools/build_wasm.sh) pass wasm-validate
 #  3. differential, against revm 27.1.0 and alloy-rlp / alloy-trie: tests/difftest.py
 #     (single frames), tests/txtest.py (transactions with calls, creates, full post-state),
@@ -43,10 +44,10 @@ F=$([[ $full == 1 ]] && echo --full || true)
 
 # ---- the parts, each run under one hold of the host lock ----
 part_proofs() {
-  # every law alone (tools/prove_laws.sh, prove_jit_laws.sh, prove_precomp_laws.sh), then the
-  # negative control must fail
+  # every law alone (tools/prove_laws.sh, prove_jit_laws.sh, prove_precomp_laws.sh,
+  # prove_jit_x86_laws.sh), then the negative control must fail
   laws=0
-  for k in laws jit_laws precomp_laws; do
+  for k in laws jit_laws precomp_laws jit_x86_laws; do
     tools/prove_$k.sh > "$OUT/$k.log" 2>&1 || true   # the checks below name what failed
     grep '^FAILED' "$OUT/$k.log" && fail "a law of src/laws/$k.clvr is not proven"
     n=$(grep -c '^proven' "$OUT/$k.log" || true)
@@ -66,7 +67,11 @@ part_build() {
     s=$(python3 -I tools/sites.py src/api.clvr --target $t 2>&1)
     [[ $s == 'no trap sites' ]] || { echo "$s"; fail "trap sites left ($t)"; }
   done
-  for e in src/jit/jit_arm64.clvr src/jit/jit_cfg.clvr; do
+  narrow=$(tools/narrow_src.sh)
+  s=$(python3 -I tools/sites.py "$narrow/src/api.clvr" --target c 2>&1)
+  rm -rf "$narrow"
+  [[ $s == 'no trap sites' ]] || { echo "$s"; fail "trap sites left (c, narrow PQ SIMD profile)"; }
+  for e in src/jit/jit_arm64.clvr src/jit/jit_x86_64.clvr src/jit/jit_cfg.clvr; do
     s=$(python3 -I tools/sites.py $e 2>&1)
     [[ $s == 'no trap sites' ]] || { echo "$s"; fail "trap sites left ($e)"; }
   done
@@ -75,7 +80,7 @@ part_build() {
   sed 's/^/   /' "$OUT/wasm.log"
   tools/build_rv32.sh > "$OUT/rv32.log" 2>&1 || { cat "$OUT/rv32.log"; fail "rv32 build"; }
   run tools/run_rv32.sh
-  echo "   $(grep -c '^export fun' src/api.clvr) exports @noabort(strict), proven (--require-noabort); no trap site (C, Wasm)"
+  echo "   $(grep -c '^export fun' src/api.clvr) exports @noabort(strict), proven (--require-noabort); no trap site (C wide and narrow, Wasm, both JITs)"
 }
 part_diff() {
   if [[ $full == 1 ]]; then seeds="1 2 3"; nd=50000; nt=20000; np=10000; nr=50000; else seeds=1; nd=20000; nt=5000; np=3000; nr=20000; fi
