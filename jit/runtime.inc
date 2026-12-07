@@ -574,9 +574,105 @@ static uint64_t jit_helper(CleverJitFrame *f, uint8_t *args, unsigned op,
     }
 }
 
+#if defined(__x86_64__)
+/* The native stack points above the operands, with the first operand at -32.
+ * Adapt it to the buffer convention shared by the two backends' helpers. */
+static uint64_t jit_helper_x86(CleverJitFrame *f, uint8_t *top, unsigned instruction,
+                               uint64_t gas, uint64_t msize) {
+    unsigned op = instruction & 255, pops = (instruction >> 8) & 255;
+    bool result = (instruction >> 16) != 0;
+    uint8_t *dest = top - 32 * pops;
+    uint8_t args[224];
+    for (unsigned i = 0; i < pops; ++i)
+        __builtin_memcpy(args + 32 * i, top - 32 * (i + 1), 32);
+    uint8_t *out = args + 192;
+    switch (op) {
+    case 0x0b: jit_signextend256(out, args, args + 32); break;
+    case 0x1a: {
+        uint64_t index = clv_ld64(args);
+        uint64_t value = jit_fits64(args) && index < 32 ? args[63 - index] : 0;
+        clv_st64(dest, value);
+        __builtin_memset(dest + 8, 0, 24);
+        return 0;
+    }
+    case 0x1b:
+    case 0x1c: {
+        uint64_t count = clv_ld64(args);
+        if (!jit_fits64(args) || count >= 256) {
+            __builtin_memset(dest, 0, 32);
+            return 0;
+        }
+        unsigned whole = (unsigned)count >> 6, bits = (unsigned)count & 63;
+        bool left = op == 0x1b;
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned j = left ? i - whole : i + whole;
+            uint64_t value = 0;
+            if (j < 4) {
+                uint64_t limb = clv_ld64(args + 32 + 8 * j);
+                value = left ? limb << bits : limb >> bits;
+                unsigned adjacent = left ? j - 1 : j + 1;
+                if (bits && adjacent < 4) {
+                    limb = clv_ld64(args + 32 + 8 * adjacent);
+                    value |= left ? limb >> (64 - bits) : limb << (64 - bits);
+                }
+            }
+            clv_st64(dest + 8 * i, value);
+        }
+        return 0;
+    }
+    case 0x1d: jit_sar256(out, args + 32, args); break;
+    case 0x35: {
+        uint8_t input[32] = {0};
+        uint64_t off = clv_ld64(args);
+        if (jit_fits64(args) && off < f->input_len) {
+            uint64_t n = f->input_len - off;
+            __builtin_memcpy(input, f->input + off, n < 32 ? n : 32);
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            clv_st64(dest + 8 * i, __builtin_bswap64(clv_ld64(input + 24 - 8 * i)));
+        return 0;
+    }
+    case 0x51:
+    case 0x52:
+    case 0x53: {
+        uint64_t cost = jit_memory(f, args, op, gas, msize);
+        if (cost == UINT64_MAX) return cost;
+        uint8_t *memory = f->memory + clv_ld64(args);
+        if (op == 0x53) *memory = args[32];
+        else for (unsigned i = 0; i < 4; ++i) {
+            if (op == 0x51) clv_st64(dest + 8 * i, __builtin_bswap64(clv_ld64(memory + 24 - 8 * i)));
+            else clv_st64(memory + 24 - 8 * i, __builtin_bswap64(clv_ld64(args + 32 + 8 * i)));
+        }
+        return cost;
+    }
+    case 0xf3:
+    case 0xfd: {
+        struct clv_ret_u64_u64_u64 grown =
+            jit_memExpand(f->memory, f->memory_len, msize, gas, args, args + 32);
+        if (grown.r0) return UINT64_MAX;
+        uint64_t len = clv_ld64(args + 32);
+        clv_st64(f->context + 40, len ? clv_ld64(args) : 0);
+        clv_st64(f->context + 48, len);
+        f->msize = grown.r2;
+        f->halt = op == 0xf3 ? 2 : 3;
+        return gas - grown.r1;
+    }
+    default: {
+        uint64_t cost = jit_helper(f, args, op, gas, msize);
+        if (cost != UINT64_MAX && result) __builtin_memcpy(dest, out, 32);
+        return cost;
+    }
+    }
+    __builtin_memcpy(dest, out, 32);
+    return 0;
+}
+#endif
+
 static uintptr_t jit_helper_address(void) {
 #if defined(__arm64e__)
     return (uintptr_t)__builtin_ptrauth_strip(&jit_helper, 0);
+#elif defined(__x86_64__)
+    return (uintptr_t)&jit_helper_x86;
 #else
     return (uintptr_t)&jit_helper;
 #endif

@@ -1,0 +1,1094 @@
+{
+  "measured_utc_date": "2026-12-07",
+  "host": {
+    "cpu": "AMD EPYC 9B45 (Zen 5)",
+    "vcpus": 8,
+    "benchmark_cpu": 3,
+    "platform": "Linux x86_64, Arch Linux, KVM",
+    "kernel": "7.2.9-arch1-1"
+  },
+  "build": {
+    "base_commit": "b24052c41c9fd533e070dfc854373c57b9b144d3",
+    "cleverlang_commit": "c2bb09da2f241255a2edbd3eb8dea12d2ef660cb",
+    "native_c_flags": "-std=c11 -O3 -march=native",
+    "gcc": "16.2.1",
+    "txbench_jit_sha256": "4eb2c06df3fdbe3e74f3386125c9d33dc04a3a55d4d4e69870a43df174c3c205",
+    "revm": "27.1.0",
+    "evm2_commit": "4bd268166e93c13a3965013a37e94b4c403f0da7",
+    "evm2_llvm": "23.1.5",
+    "kingfisher_commit": "6de18ad59815e1b053a38e9ba2bf821110f6b57a",
+    "kingfisher_zig": "0.17.1",
+    "keccak_digest_caches": "disabled"
+  },
+  "correctness": {
+    "translation_validation": "strict",
+    "trap_sites": {
+      "src/api.clvr": 0,
+      "src/jit/jit_x86_64.clvr": 0
+    },
+    "laws": {
+      "core": {
+        "proven": 90,
+        "total": 90
+      },
+      "precompiles": {
+        "proven": 29,
+        "total": 29
+      },
+      "existing_jit": {
+        "proven": 71,
+        "total": 71
+      },
+      "x86_jit": {
+        "proven": 10,
+        "total": 10
+      }
+    },
+    "jit_test": {
+      "Linux/x86_64": "pass",
+      "Linux/x86_64 SSE2 and scalar fallback": "pass",
+      "Darwin/arm64": "pass"
+    },
+    "eest_v5_4_0": {
+      "pass": 35716,
+      "fail": 0,
+      "skip": 0
+    },
+    "difftest": {
+      "cases": 20000,
+      "disagreements": 0,
+      "unsupported": 367
+    },
+    "difftest_extended": {
+      "cases": 20500,
+      "compared": 20124,
+      "disagreements": 0,
+      "unsupported": 376
+    },
+    "txtest": {
+      "cases": 2500,
+      "disagreements": 0,
+      "unsupported": 0
+    },
+    "exact_revm_chart_transactions": {
+      "pass": 9,
+      "total": 9
+    }
+  },
+  "chart": {
+    "command": "taskset -c 3 python3 -I bench/sota_bench.py --chart --rounds 5 --baseline out/bench/txbench-jit-baseline --kingfisher deps/needlefish/zig-out/bin/evm-compare",
+    "method": "Median of five interleaved rounds. The baseline is the minimal native x86_64 compiler built before tuning.",
+    "engines": [
+      "revm",
+      "evm2",
+      "kf-int",
+      "kf-jit",
+      "clvr-int",
+      "clvr-jit",
+      "baseline"
+    ],
+    "rows": [
+      {
+        "name": "weth",
+        "gas": 51318,
+        "iters": 98931,
+        "ns": {
+          "revm": 3115.9,
+          "evm2": 1634.6,
+          "kf-int": 1112.0,
+          "kf-jit": 1092.0,
+          "clvr-int": 1835.3,
+          "clvr-jit": 1430.7,
+          "baseline": 1528.1
+        },
+        "runs": {
+          "revm": [
+            3114.7,
+            3104.3,
+            3115.9,
+            3145.6,
+            3213.4
+          ],
+          "evm2": [
+            1639.5,
+            1642.2,
+            1612.5,
+            1633.4,
+            1634.6
+          ],
+          "kf-int": [
+            1112.0,
+            1112.0,
+            1132.0,
+            1132.0,
+            1102.0
+          ],
+          "kf-jit": [
+            1072.0,
+            1092.0,
+            1132.0,
+            1062.0,
+            1101.0
+          ],
+          "clvr-int": [
+            2303.0,
+            1835.3,
+            1821.0,
+            1838.7,
+            1823.0
+          ],
+          "clvr-jit": [
+            1754.7,
+            1430.7,
+            1361.4,
+            1341.2,
+            1476.8
+          ],
+          "baseline": [
+            2182.5,
+            1981.4,
+            1472.1,
+            1485.4,
+            1528.1
+          ]
+        }
+      },
+      {
+        "name": "fibonacci-calldata",
+        "gas": 84203,
+        "iters": 11468,
+        "ns": {
+          "revm": 60404.1,
+          "evm2": 16026.4,
+          "kf-int": 9434.0,
+          "kf-jit": 3185.0,
+          "clvr-int": 24946.3,
+          "clvr-jit": 637.7,
+          "baseline": 10011.7
+        },
+        "runs": {
+          "revm": [
+            61376.7,
+            60404.1,
+            60479.7,
+            59617.9,
+            59601.7
+          ],
+          "evm2": [
+            16014.9,
+            16159.9,
+            16026.4,
+            16045.5,
+            16011.9
+          ],
+          "kf-int": [
+            9414.0,
+            9434.0,
+            9454.0,
+            9414.0,
+            9434.0
+          ],
+          "kf-jit": [
+            3205.0,
+            3185.0,
+            3185.0,
+            3185.0,
+            3189.5
+          ],
+          "clvr-int": [
+            24988.9,
+            24946.3,
+            24952.9,
+            24904.0,
+            24893.1
+          ],
+          "clvr-jit": [
+            647.2,
+            634.5,
+            637.7,
+            638.6,
+            636.0
+          ],
+          "baseline": [
+            10011.7,
+            10020.1,
+            9960.7,
+            10014.9,
+            9949.7
+          ]
+        }
+      },
+      {
+        "name": "onchain-lm-v2",
+        "gas": 456640284,
+        "iters": 3,
+        "ns": {
+          "revm": 331676881.3,
+          "evm2": 171760021.0,
+          "kf-int": 87444719.0,
+          "kf-jit": 87461994.0,
+          "clvr-int": 435646132.0,
+          "clvr-jit": 171991628.3,
+          "baseline": 273816162.3
+        },
+        "runs": {
+          "revm": [
+            331649760.7,
+            333120126.0,
+            331644369.0,
+            331676881.3,
+            331936353.7
+          ],
+          "evm2": [
+            171407528.7,
+            171760021.0,
+            172244991.3,
+            171660067.7,
+            172337460.0
+          ],
+          "kf-int": [
+            87557107.0,
+            87512070.0,
+            87444719.0,
+            87421224.0,
+            85427343.0
+          ],
+          "kf-jit": [
+            87819962.0,
+            87828164.0,
+            87007403.0,
+            86453692.0,
+            87461994.0
+          ],
+          "clvr-int": [
+            436279625.7,
+            437746833.0,
+            435646132.0,
+            435171503.3,
+            435381652.0
+          ],
+          "clvr-jit": [
+            171991628.3,
+            172359076.0,
+            172025435.3,
+            171949371.3,
+            170613795.0
+          ],
+          "baseline": [
+            274208146.7,
+            273816162.3,
+            272005963.7,
+            273362291.3,
+            275972122.7
+          ]
+        }
+      },
+      {
+        "name": "snailtracer",
+        "gas": 205087902,
+        "iters": 7,
+        "ns": {
+          "revm": 63549225.1,
+          "evm2": 31614437.3,
+          "kf-int": 18453859.5,
+          "kf-jit": 12060059.0,
+          "clvr-int": 49539021.1,
+          "clvr-jit": 25572301.9,
+          "baseline": 27918356.4
+        },
+        "runs": {
+          "revm": [
+            63206559.7,
+            63636743.4,
+            63566279.3,
+            63549225.1,
+            63247768.7
+          ],
+          "evm2": [
+            31728133.6,
+            31477859.6,
+            31511753.3,
+            31614437.3,
+            31682236.1
+          ],
+          "kf-int": [
+            18563574.0,
+            18434394.5,
+            18415581.5,
+            18593583.0,
+            18453859.5
+          ],
+          "kf-jit": [
+            11950845.0,
+            12194921.0,
+            11996934.0,
+            12060059.0,
+            12280559.5
+          ],
+          "clvr-int": [
+            49417975.3,
+            49581263.0,
+            49471145.0,
+            49812160.9,
+            49539021.1
+          ],
+          "clvr-jit": [
+            25620784.4,
+            25467998.1,
+            25531251.7,
+            25644707.6,
+            25572301.9
+          ],
+          "baseline": [
+            27822001.9,
+            27918356.4,
+            28038246.1,
+            27998129.0,
+            27760536.7
+          ]
+        }
+      },
+      {
+        "name": "burntpix",
+        "gas": 92419348,
+        "iters": 12,
+        "ns": {
+          "revm": 51466208.8,
+          "evm2": 20284201.9,
+          "kf-int": 11086429.0,
+          "kf-jit": 7210105.0,
+          "clvr-int": 44448824.2,
+          "clvr-jit": 19721783.3,
+          "baseline": 27855375.5
+        },
+        "runs": {
+          "revm": [
+            51370093.7,
+            51566100.2,
+            51466208.8,
+            51635822.2,
+            51445009.4
+          ],
+          "evm2": [
+            20348297.2,
+            20437059.5,
+            20284201.9,
+            20242652.1,
+            20142148.8
+          ],
+          "kf-int": [
+            11040960.0,
+            11046329.0,
+            11245598.0,
+            11334772.0,
+            11086429.0
+          ],
+          "kf-jit": [
+            7208673.0,
+            7210105.0,
+            7207620.0,
+            7216784.0,
+            7276985.0
+          ],
+          "clvr-int": [
+            44601386.2,
+            44438865.0,
+            44412405.2,
+            44448824.2,
+            44496209.3
+          ],
+          "clvr-jit": [
+            19265362.9,
+            19669842.1,
+            20121997.8,
+            19737156.4,
+            19721783.3
+          ],
+          "baseline": [
+            27868571.2,
+            28254275.4,
+            27622773.2,
+            27840958.1,
+            27855375.5
+          ]
+        }
+      },
+      {
+        "name": "erc20_transfer",
+        "gas": 13529850,
+        "iters": 55,
+        "ns": {
+          "revm": 9787544.6,
+          "evm2": 4435755.6,
+          "kf-int": 3753239.0,
+          "kf-jit": 3711392.0,
+          "clvr-int": 5595149.7,
+          "clvr-jit": 4139374.7,
+          "baseline": 4795494.6
+        },
+        "runs": {
+          "revm": [
+            9787544.6,
+            9783011.1,
+            9694814.2,
+            9821230.9,
+            9814842.1
+          ],
+          "evm2": [
+            4456143.4,
+            4435755.6,
+            4415790.0,
+            4415865.0,
+            4620178.2
+          ],
+          "kf-int": [
+            3775773.0,
+            3701732.0,
+            3753239.0,
+            3758708.0,
+            3693314.5
+          ],
+          "kf-jit": [
+            3682864.0,
+            3706414.0,
+            3711392.0,
+            3742473.0,
+            3926444.5
+          ],
+          "clvr-int": [
+            5722404.5,
+            5575120.7,
+            5617248.3,
+            5566939.0,
+            5595149.7
+          ],
+          "clvr-jit": [
+            4198529.8,
+            4139374.7,
+            4669899.3,
+            4135952.1,
+            4132466.9
+          ],
+          "baseline": [
+            4819703.1,
+            4819177.1,
+            4786964.2,
+            4795494.6,
+            4791105.3
+          ]
+        }
+      },
+      {
+        "name": "factorial",
+        "gas": 87203,
+        "iters": 14609,
+        "ns": {
+          "revm": 49878.8,
+          "evm2": 16815.3,
+          "kf-int": 10416.0,
+          "kf-jit": 3775.0,
+          "clvr-int": 36539.3,
+          "clvr-jit": 406.0,
+          "baseline": 12015.9
+        },
+        "runs": {
+          "revm": [
+            50259.6,
+            49857.5,
+            50410.5,
+            49878.8,
+            48962.2
+          ],
+          "evm2": [
+            16947.2,
+            16843.2,
+            16815.3,
+            16810.6,
+            16809.1
+          ],
+          "kf-int": [
+            10416.0,
+            10415.0,
+            10386.0,
+            10416.0,
+            10436.0
+          ],
+          "kf-jit": [
+            3766.0,
+            3785.0,
+            3775.0,
+            3775.0,
+            3766.0
+          ],
+          "clvr-int": [
+            36418.1,
+            36539.3,
+            36548.8,
+            36404.9,
+            36595.6
+          ],
+          "clvr-jit": [
+            414.1,
+            406.9,
+            404.1,
+            406.0,
+            404.6
+          ],
+          "baseline": [
+            12030.8,
+            12024.2,
+            12015.0,
+            12006.2,
+            12015.9
+          ]
+        }
+      },
+      {
+        "name": "curve-stableswap-2pool",
+        "gas": 157780,
+        "iters": 5695,
+        "ns": {
+          "revm": 70186.7,
+          "evm2": 32995.1,
+          "kf-int": 18939.0,
+          "kf-jit": 14732.0,
+          "clvr-int": 56823.5,
+          "clvr-jit": 32325.2,
+          "baseline": 29906.8
+        },
+        "runs": {
+          "revm": [
+            70186.7,
+            70272.1,
+            69921.0,
+            69876.7,
+            70194.0
+          ],
+          "evm2": [
+            33157.4,
+            32968.6,
+            32995.1,
+            32917.6,
+            33010.0
+          ],
+          "kf-int": [
+            18939.0,
+            18918.5,
+            18883.5,
+            19249.0,
+            19013.5
+          ],
+          "kf-jit": [
+            14682.0,
+            14862.0,
+            14732.0,
+            14787.5,
+            14622.0
+          ],
+          "clvr-int": [
+            56638.8,
+            56840.7,
+            56823.5,
+            56833.1,
+            56802.0
+          ],
+          "clvr-jit": [
+            32288.1,
+            32286.2,
+            32400.8,
+            32325.2,
+            32428.7
+          ],
+          "baseline": [
+            30033.5,
+            29617.8,
+            29956.5,
+            29906.8,
+            29831.9
+          ]
+        }
+      },
+      {
+        "name": "hash_10k",
+        "gas": 2572907,
+        "iters": 90,
+        "ns": {
+          "revm": 5321092.0,
+          "evm2": 2767751.0,
+          "kf-int": 2355853.0,
+          "kf-jit": 2357325.5,
+          "clvr-int": 3618661.4,
+          "clvr-jit": 2947924.4,
+          "baseline": 3332866.3
+        },
+        "runs": {
+          "revm": [
+            5288298.4,
+            5312931.6,
+            5321092.0,
+            5347167.6,
+            5327745.1
+          ],
+          "evm2": [
+            2765902.0,
+            2764939.2,
+            3000231.0,
+            2767751.0,
+            2806049.1
+          ],
+          "kf-int": [
+            2355853.0,
+            2356654.0,
+            2352338.0,
+            2358247.0,
+            2354131.0
+          ],
+          "kf-jit": [
+            2358413.0,
+            2354702.0,
+            2358187.0,
+            2354000.0,
+            2357325.5
+          ],
+          "clvr-int": [
+            3612949.4,
+            3618661.4,
+            3616976.1,
+            3634240.8,
+            3677935.5
+          ],
+          "clvr-jit": [
+            2945942.2,
+            2958558.7,
+            2943514.9,
+            2947924.4,
+            2962432.7
+          ],
+          "baseline": [
+            3297752.5,
+            3347630.6,
+            3332866.3,
+            3486684.0,
+            3305737.6
+          ]
+        }
+      }
+    ]
+  },
+  "evm2_llvm_live": {
+    "method": "Median of five runs of the pinned upstream evm2 CLI using run --jit-only --no-open --spec-id cancun on CPU 3. The CLI was built with the JIT feature and without alloy-primitives/keccak-cache-global. The upstream fixture runner uses its own transaction setup.",
+    "rows": [
+      {
+        "name": "weth",
+        "iterations": 76882,
+        "ns": 2456.0,
+        "runs_ns": [
+          2453.0,
+          2471.0,
+          2481.0,
+          2456.0,
+          2442.0
+        ]
+      },
+      {
+        "name": "fibonacci-calldata",
+        "iterations": 15386,
+        "ns": 2274.0,
+        "runs_ns": [
+          2281.0,
+          2270.0,
+          2262.0,
+          2277.0,
+          2274.0
+        ]
+      },
+      {
+        "name": "onchain-lm-v2",
+        "iterations": 3,
+        "ns": 52592807.0,
+        "runs_ns": [
+          52893865.0,
+          52592807.0,
+          52621968.0,
+          52526798.0,
+          52561681.0
+        ]
+      },
+      {
+        "name": "snailtracer",
+        "iterations": 7,
+        "ns": 13929520.0,
+        "runs_ns": [
+          13929520.0,
+          13850537.0,
+          13875087.0,
+          13944416.0,
+          13957535.0
+        ]
+      },
+      {
+        "name": "burntpix",
+        "iterations": 12,
+        "ns": 6109973.0,
+        "runs_ns": [
+          6068852.0,
+          6109973.0,
+          6277099.0,
+          6124172.0,
+          6067989.0
+        ]
+      },
+      {
+        "name": "erc20_transfer",
+        "iterations": 55,
+        "ns": 4105519.0,
+        "runs_ns": [
+          4006539.0,
+          4060876.0000000005,
+          4173231.9999999995,
+          4105519.0,
+          4127395.0
+        ]
+      },
+      {
+        "name": "factorial",
+        "iterations": 14617,
+        "ns": 4104.0,
+        "runs_ns": [
+          4077.0,
+          4108.0,
+          4104.0,
+          4105.0,
+          4099.0
+        ]
+      },
+      {
+        "name": "curve-stableswap-2pool",
+        "iterations": 6455,
+        "ns": 23908.0,
+        "runs_ns": [
+          23695.0,
+          23994.0,
+          23924.0,
+          23790.0,
+          23908.0
+        ]
+      },
+      {
+        "name": "hash_10k",
+        "iterations": 90,
+        "ns": 2584885.0,
+        "runs_ns": [
+          2571821.0,
+          2584958.0,
+          2587182.0,
+          2584885.0,
+          2530257.0
+        ]
+      }
+    ]
+  },
+  "supplied_epyc_9255_llvm_ns": {
+    "fibonacci-calldata": 4300,
+    "factorial": 7200,
+    "burntpix": 10800000,
+    "onchain-lm-v2": 79100000,
+    "snailtracer": 21700000,
+    "curve-stableswap-2pool": 41700
+  },
+  "chart_comparisons": {
+    "revm": {
+      "geo_mean_speedup": 5.2319,
+      "faster": 9,
+      "wins_over_3_percent": 9,
+      "fixtures": 9
+    },
+    "evm2": {
+      "geo_mean_speedup": 2.2621,
+      "faster": 7,
+      "wins_over_3_percent": 5,
+      "fixtures": 9
+    },
+    "kf-int": {
+      "geo_mean_speedup": 1.4352,
+      "faster": 2,
+      "wins_over_3_percent": 2,
+      "fixtures": 9
+    },
+    "kf-jit": {
+      "geo_mean_speedup": 1.0017,
+      "faster": 2,
+      "wins_over_3_percent": 2,
+      "fixtures": 9
+    },
+    "clvr-int": {
+      "geo_mean_speedup": 3.7472,
+      "faster": 9,
+      "wins_over_3_percent": 9,
+      "fixtures": 9
+    },
+    "baseline": {
+      "geo_mean_speedup": 2.2497,
+      "faster": 8,
+      "wins_over_3_percent": 8,
+      "fixtures": 9
+    },
+    "evm2 LLVM on EPYC 9B45": {
+      "geo_mean_speedup": 1.0833,
+      "faster": 3,
+      "wins_over_3_percent": 3,
+      "fixtures": 9
+    },
+    "supplied evm2 LLVM on EPYC 9255": {
+      "geo_mean_speedup": 1.7907,
+      "faster": 3,
+      "wins_over_3_percent": 3,
+      "fixtures": 6
+    }
+  },
+  "ecrecover": {
+    "engines": [
+      "revm",
+      "evm2",
+      "clvr-int",
+      "clvr-jit"
+    ],
+    "rows": [
+      {
+        "name": "precompile-ecrecover/precompile/ecrecover",
+        "gas": 25676,
+        "iters": 9178,
+        "ns": {
+          "revm": 28496.7,
+          "evm2": 26579.1,
+          "clvr-int": 61396.4,
+          "clvr-jit": 58253.2
+        },
+        "runs": {
+          "revm": [
+            28743.7,
+            28496.7,
+            28474.3,
+            28406.6,
+            28503.9
+          ],
+          "evm2": [
+            26462.5,
+            27133.3,
+            26579.1,
+            26621.4,
+            26554.7
+          ],
+          "clvr-int": [
+            61396.4,
+            61414.0,
+            61350.4,
+            61901.0,
+            61346.6
+          ],
+          "clvr-jit": [
+            58253.2,
+            58175.5,
+            58327.5,
+            58268.8,
+            58235.6
+          ]
+        }
+      },
+      {
+        "name": "precompile-ecrecover/precompile/ecrecover/ethpandaops",
+        "gas": 25676,
+        "iters": 7948,
+        "ns": {
+          "revm": 27363.2,
+          "evm2": 25627.9,
+          "clvr-int": 54663.9,
+          "clvr-jit": 53233.2
+        },
+        "runs": {
+          "revm": [
+            27318.4,
+            27498.6,
+            27340.4,
+            27363.2,
+            27396.7
+          ],
+          "evm2": [
+            25520.6,
+            25652.6,
+            27248.9,
+            25458.5,
+            25627.9
+          ],
+          "clvr-int": [
+            54663.9,
+            54600.1,
+            54848.0,
+            54461.9,
+            54677.3
+          ],
+          "clvr-jit": [
+            53073.6,
+            53159.8,
+            53697.7,
+            53364.2,
+            53233.2
+          ]
+        }
+      }
+    ]
+  },
+  "post_quantum_transfers_and_ecrecover": [
+    {
+      "name": "Clever JIT ML-DSA-44 transfer",
+      "us": 39.671800000000005,
+      "tx_per_s": 25206.821974299124,
+      "gas": 170590,
+      "iterations": 3000,
+      "runs_ns": [
+        39671.8,
+        39605.3,
+        39688.8,
+        39714.4,
+        39593.1
+      ]
+    },
+    {
+      "name": "Clever JIT ML-DSA-65 transfer",
+      "us": 45.342699999999994,
+      "tx_per_s": 22054.26672871267,
+      "gas": 231360,
+      "iterations": 3000,
+      "runs_ns": [
+        45342.7,
+        45331.0,
+        45317.8,
+        45480.7,
+        45375.3
+      ]
+    },
+    {
+      "name": "Clever JIT ecrecover transaction",
+      "us": 58.411300000000004,
+      "tx_per_s": 17119.97507331629,
+      "gas": 25676,
+      "iterations": 10000,
+      "runs_ns": [
+        58250.6,
+        58224.5,
+        58694.7,
+        58411.3,
+        58879.9
+      ]
+    },
+    {
+      "name": "revm ecrecover transaction",
+      "us": 28.4642,
+      "tx_per_s": 35131.849832421074,
+      "gas": 25676,
+      "iterations": 10000,
+      "runs_ns": [
+        28464.2,
+        28649.7,
+        28572.8,
+        28458.5,
+        28417.7
+      ]
+    }
+  ],
+  "experimental_zen5_compiler": {
+    "cleverlang_commit": "7e54c5d1863a4e0c04bcb60657eef2074f1e76a0",
+    "cleverlang_binary_sha256": "0de9a3073b3400c1bc87ddb6aab0a6751d7a76460ebf1247c2694df5d45be5bb",
+    "eest_v5_4_0": {
+      "pass": 35716,
+      "fail": 0,
+      "skip": 0
+    },
+    "method": "Pinned and experimental API builds used the same x86 JIT encoder, EVM fixtures, compiler flags and CPU. The timings are medians of five interleaved rounds.",
+    "paired_post_quantum_transfers_and_ecrecover": [
+      {
+        "name": "ML-DSA-44 ERC-20 transfer",
+        "iterations": 3000,
+        "gas": 170590,
+        "ns": {
+          "pinned": 39544.0,
+          "zen5": 32376.5
+        },
+        "runs_ns": {
+          "pinned": [
+            39519.2,
+            39626.1,
+            39544.0,
+            39506.3,
+            39544.4
+          ],
+          "zen5": [
+            32387.7,
+            32375.1,
+            32400.8,
+            32376.5,
+            32357.3
+          ]
+        }
+      },
+      {
+        "name": "ML-DSA-65 ERC-20 transfer",
+        "iterations": 3000,
+        "gas": 231360,
+        "ns": {
+          "pinned": 45272.1,
+          "zen5": 46964.6
+        },
+        "runs_ns": {
+          "pinned": [
+            46234.5,
+            45260.3,
+            45213.6,
+            45272.1,
+            45394.2
+          ],
+          "zen5": [
+            47259.9,
+            47048.3,
+            46964.6,
+            46894.9,
+            46893.3
+          ]
+        }
+      },
+      {
+        "name": "ecrecover transaction",
+        "iterations": 10000,
+        "gas": 25676,
+        "ns": {
+          "pinned": 59723.2,
+          "zen5": 27476.8,
+          "revm": 28391.3
+        },
+        "runs_ns": {
+          "pinned": [
+            59723.2,
+            59677.1,
+            59824.4,
+            60166.3,
+            59710.9
+          ],
+          "zen5": [
+            27513.2,
+            27523.1,
+            27446.1,
+            27434.3,
+            27476.8
+          ],
+          "revm": [
+            28391.3,
+            28885.7,
+            28447.1,
+            28359.1,
+            28365.6
+          ]
+        }
+      }
+    ]
+  }
+}

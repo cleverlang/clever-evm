@@ -92,6 +92,7 @@ static int run_tx(char *txs, uint64_t fork) {
     *c = 0;
     p = c + 1;
   }
+  if (n < 5) { printf("invalid transaction fields"); return 1; }
   memset(txw, 0, sizeof txw);
   txw[0] = 0;
   txw[1] = strtoull(t[3], NULL, 10);

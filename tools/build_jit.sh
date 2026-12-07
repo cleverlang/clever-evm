@@ -1,35 +1,50 @@
 #!/usr/bin/env bash
-# Build the opt-in native drivers. Run with tools/heavy.sh tools/build_jit.sh.
+# Build the opt-in native drivers. For a split build, use --generate for the
+# target on the compiler host, copy out/{c,jit}, then run --native on the target.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $(uname -s)/$(uname -m) == Darwin/arm64 ]] || {
-  echo "build_jit: Apple Silicon macOS is required" >&2
+mode=${1:-all}
+host=$(uname -s)/$(uname -m)
+target=${2:-$host}
+case "$mode" in all|--generate|--native) ;; *)
+  echo "usage: $0 [--generate [Darwin/arm64|Linux/x86_64] | --native]" >&2
   exit 2
-}
-cc=${CC:-clang}
+esac
+case "$target" in
+  Darwin/arm64) backend=arm64; cpu=-mcpu=native; cc=${CC:-clang} ;;
+  Linux/x86_64) backend=x86_64; cpu=-march=native; cc=${CC:-gcc} ;;
+  *) echo "build_jit: unsupported target $target" >&2; exit 2 ;;
+esac
+if [[ $mode != --generate && $host != "$target" ]]; then
+  echo "build_jit: --native must run on $target" >&2
+  exit 2
+fi
 mkdir -p out/jit/tmp out/test out/bench
 export TMPDIR="$PWD/out/jit/tmp"
-if [[ ! -s out/c/clever_evm.c || ! -s out/c/clever_evm.h ]]; then
-  mkdir -p out/c
-  CLEVER_TV=strict tools/clever.sh c src/api.clvr --require-noabort -o out/jit/strict.c >/dev/null
-  tools/clever.sh header src/api.clvr -o out/jit/strict.h
-  mv out/jit/strict.c out/c/clever_evm.c
-  mv out/jit/strict.h out/c/clever_evm.h
+if [[ $mode != --native ]]; then
+  if [[ ! -s out/c/clever_evm.c || ! -s out/c/clever_evm.h ]]; then
+    mkdir -p out/c
+    CLEVER_TV=strict tools/clever.sh c src/api.clvr --require-noabort -o out/jit/strict.c >/dev/null
+    tools/clever.sh header src/api.clvr -o out/jit/strict.h
+    mv out/jit/strict.c out/c/clever_evm.c
+    mv out/jit/strict.h out/c/clever_evm.h
+  fi
+  jit_compiler=${CLEVER_JIT_BIN:-${CLEVER_BIN:-$PWD/deps/clever/clever}}
+  source="src/jit/jit_$backend.clvr"
+  CLEVER_BIN="$jit_compiler" CLEVER_TV=strict tools/clever.sh c "$source" --require-noabort -o "out/jit/jit_$backend.c"
+  CLEVER_BIN="$jit_compiler" tools/clever.sh header "$source" -o "out/jit/jit_$backend.h"
+  python3 -I jit/integrate.py out/c/clever_evm.c out/jit/clever_evm.c
 fi
-# The JIT compiler is its own entry (module `jit`), built by the same compiler unless
-# CLEVER_JIT_BIN names another.
-jit_compiler=${CLEVER_JIT_BIN:-${CLEVER_BIN:-$PWD/deps/clever/clever}}
-CLEVER_BIN="$jit_compiler" CLEVER_TV=strict tools/clever.sh c src/jit/jit_arm64.clvr --require-noabort -o out/jit/jit_arm64.c
-CLEVER_BIN="$jit_compiler" tools/clever.sh header src/jit/jit_arm64.clvr -o out/jit/jit_arm64.h
-python3 -I jit/integrate.py out/c/clever_evm.c out/jit/clever_evm.c
-flags=(-std=c11 -O3 -mcpu=native -DCLEVER_EVM_JIT -Iout/c -Iout/jit -Ijit)
+if [[ $mode == --generate ]]; then exit 0; fi
+flags=(-std=c11 -O3 "$cpu" -DCLEVER_EVM_JIT -Iout/c -Iout/jit -Ijit)
+if [[ $backend == x86_64 ]]; then flags+=(-pthread); fi
 if [[ ${CLEVER_JIT_PROFILE:-} == 1 ]]; then flags+=(-DCLEVER_JIT_PROFILE); fi
 "$cc" "${flags[@]}" -c out/jit/clever_evm.c -o out/jit/clever_evm.o
-"$cc" "${flags[@]}" -c out/jit/jit_arm64.c -o out/jit/jit_arm64.o
+"$cc" "${flags[@]}" -c "out/jit/jit_$backend.c" -o "out/jit/jit_$backend.o"
 for source in jit_host jit_cache; do
   "$cc" "${flags[@]}" -Wall -Wextra -Werror -c "jit/$source.c" -o "out/jit/$source.o"
 done
-objects=(out/jit/clever_evm.o out/jit/jit_arm64.o out/jit/jit_host.o out/jit/jit_cache.o)
+objects=(out/jit/clever_evm.o "out/jit/jit_$backend.o" out/jit/jit_host.o out/jit/jit_cache.o)
 for driver in driver txdriver eestdriver; do
   "$cc" "${flags[@]}" -Wall -Werror "tests/c/$driver.c" "${objects[@]}" -o "out/test/$driver-jit"
 done

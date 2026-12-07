@@ -1,0 +1,68 @@
+package evm
+
+import self.jit.*
+
+law x86_rex_fields(w: U64, reg: U64, index: U64, base: U64):
+  (x86Rex(w, reg, index, base) >> 4u64) == 4u64 &&
+  (x86Rex(w, reg, index, base) & 8u64) == (w & 8u64) &&
+  ((x86Rex(w, reg, index, base) << 1u64) & 8u64) == (reg & 8u64) &&
+  ((x86Rex(w, reg, index, base) << 2u64) & 8u64) == (index & 8u64) &&
+  ((x86Rex(w, reg, index, base) << 3u64) & 8u64) == (base & 8u64)
+  proof by bv
+
+law x86_modrm_fields(mode: U64, reg: U64, rm: U64):
+  (x86ModRM(mode, reg, rm) >> 6u64) == (mode & 3u64) &&
+  ((x86ModRM(mode, reg, rm) >> 3u64) & 7u64) == (reg & 7u64) &&
+  (x86ModRM(mode, reg, rm) & 7u64) == (rm & 7u64)
+  proof by bv
+
+law x86_jump_table_sib():
+  x86ModRM(0u64, 0u64, 4u64) == 0x04u64 && x86SIB(2u64, 1u64, 2u64) == 0x8au64
+  proof by bv
+
+law x86_rel32_roundtrip(at: U32, target: U32):
+  (at +% 4u32 +% x86Rel32(at.toU64(), target.toU64()).truncU32()) == target
+  proof by bv
+
+law x86_rel32_signed_image(at: U64, target: U64):
+  if (at > 0x7ffffffbu64 || target > 0x7fffffffu64) { true } else {
+    val low = x86Rel32(at, target)
+    val signed = if (low < 0x80000000u64) { low } else { low | 0xffffffff00000000u64 }
+    at +% 4u64 +% signed == target
+  }
+  proof by bv
+
+law x86_sysv_helper_alignment():
+  ((8u64 -% (X86_SAVED_REGS *% 8u64) -% X86_CALL_PAD) & 15u64) == 0u64
+  proof by bv
+
+law x86_stack_height_roundtrip(base: U64, sp: U64):
+  if (sp > X86_STACK_LIMIT) { true } else {
+    (((base +% sp *% X86_WORD_BYTES) -% base) >> 5u64) == sp
+  }
+  proof by bv
+
+law x86_stack_window(sp: U64, need: U64, growth: U64):
+  if (sp > X86_STACK_LIMIT || need > X86_STACK_LIMIT ||
+      growth > X86_STACK_LIMIT -% need) { true } else {
+    (((sp *% X86_WORD_BYTES) -% (need *% X86_WORD_BYTES)) <=
+      (X86_STACK_LIMIT -% need -% growth) *% X86_WORD_BYTES) ==
+    (sp >= need && sp <= X86_STACK_LIMIT -% growth)
+  }
+  proof by bv
+
+law x86_evex_register_fields(reg: U64, src: U64, rm: U64):
+  ((x86EvexP0(3u64, reg, rm) ^ 0xf0u64) & 7u64) == 3u64 &&
+  (((x86EvexP0(3u64, reg, rm) ^ 0xf0u64) >> 4u64) & 8u64) == (reg & 8u64) &&
+  ((x86EvexP0(3u64, reg, rm) ^ 0xf0u64) & 16u64) == (reg & 16u64) &&
+  (((x86EvexP0(3u64, reg, rm) ^ 0xf0u64) >> 2u64) & 24u64) == (rm & 24u64) &&
+  (((x86EvexP1(src) ^ 0xfdu64) >> 3u64) & 15u64) == (src & 15u64) &&
+  ((x86EvexP2(src) ^ 8u64) << 1u64) == (src & 16u64)
+  proof by bv
+
+law x86_keccak_ternary_tables(a: U64, b: U64, c: U64): {
+  val bit = ((a & 1u64) << 2u64) | ((b & 1u64) << 1u64) | (c & 1u64)
+  ((0x96u64 >> bit) & 1u64) == ((a ^ b ^ c) & 1u64) &&
+    ((0xd2u64 >> bit) & 1u64) == ((a ^ ((b ^ 1u64) & c)) & 1u64)
+}
+  proof by bv

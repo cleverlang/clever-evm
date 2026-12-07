@@ -6,7 +6,7 @@
 enum { MAX_CODE = 49152, CACHE_SETS = 16, CACHE_WAYS = 4 };
 enum { JIT_STORAGE = 1, JIT_MULMOD = 2 };
 
-/* The instruction encoder uses these AAPCS64 offsets directly. */
+/* Both native encoders use these frame offsets directly. */
 #define FIELD_AT(field, offset) \
     _Static_assert(offsetof(CleverJitFrame, field) == offset, "JIT frame ABI " #field)
 FIELD_AT(stack, 0);
@@ -36,6 +36,9 @@ FIELD_AT(self_acct, 232);
 FIELD_AT(is_static, 240);
 FIELD_AT(keccak_fast, 248);
 FIELD_AT(halt, 256);
+#if defined(__x86_64__)
+FIELD_AT(code_len, 104);
+#endif
 #undef FIELD_AT
 _Static_assert(sizeof(CleverJitHotSlot) == 64, "JIT hot slot size");
 _Static_assert(offsetof(CleverJitHotSlot, epoch) == 0, "JIT hot slot epoch");

@@ -1,4 +1,5 @@
 #define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #include "jit_internal.h"
 
 #include <pthread.h>
@@ -112,8 +113,11 @@ static void init_cache(void) {
     threshold = visit_threshold();
     const char *stats = getenv("CLEVER_JIT_STATS");
     print_stats = stats && !strcmp(stats, "1");
-    cache_ready = threshold && pthread_jit_write_protect_supported_np() &&
-                  pthread_key_create(&cache_key, destroy_cache) == 0;
+    if (!threshold) return;
+#if defined(__aarch64__)
+    if (!pthread_jit_write_protect_supported_np()) return;
+#endif
+    cache_ready = pthread_key_create(&cache_key, destroy_cache) == 0;
 }
 
 static uint64_t time_ns(void) {
@@ -139,7 +143,7 @@ static bool compile(CleverJitProgram *p, const uint8_t *table) {
     if (p->entries && p->jumps && p->bitmap && patches)
         result = clever_jit_image_build(p, table, patches);
     free(patches);
-    uint32_t bytes = (uint32_t)result * 4u;
+    uint32_t bytes = (uint32_t)result;
     unsigned count = (unsigned)(result >> 32);
     bool ok = result != 0;
     if (ok && print_stats) {

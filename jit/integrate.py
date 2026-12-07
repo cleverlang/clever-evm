@@ -16,6 +16,7 @@ M = r"evm__(?:_[a-z0-9_]+?__)?"
 HELPERS = ("jRevert", "memExpand", "copyPadded", "keccak256Of", "tFind",
            "sstoreCost", "div256", "sdiv256", "mod256", "smod256", "addmod256",
            "mulmod256Cached")
+X86_HELPERS = ("signextend256", "sar256")
 
 
 def unique(pattern, text):
@@ -75,6 +76,10 @@ def integrate(source):
         f"#define jit_{name} {unique(r'^.*\b(clv_f\d+_' + M + name + r')\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
         for name in HELPERS
     )
+    aliases += "#if defined(__x86_64__)\n" + "".join(
+        f"#define jit_{name} {unique(r'^.*\b(clv_f\d+_' + M + name + r')\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
+        for name in X86_HELPERS
+    ) + "#endif\n"
     aliases += f"#define jit_keccakP1600 {unique(r'^.*\b(clv_f\d+_keccakP1600)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
     aliases += f"#define jit_keccak256_32 {unique(r'^.*\b(clv_f\d+_keccak256_32)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
     aliases += f"#define jit_keccak256_64 {unique(r'^.*\b(clv_f\d+_keccak256_64)\(.* __attribute__\(\(unused\)\);$', source)[1]}\n"
@@ -133,7 +138,7 @@ def integrate(source):
       }}
 #endif
 """
-    # When CLEVER_EVM_JIT is enabled, bypass Tier-1 schedule diversion in tierEnter/tierCold so hot frames enter evmResume -> ARM64 JIT.
+    # Bypass Tier-1 schedule diversion so hot frames reach the native backend.
     out_src = (
         '#ifdef CLEVER_EVM_JIT\n#include "jit_internal.h"\n#endif\n'
         + source[:resume.start()]

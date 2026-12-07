@@ -98,6 +98,49 @@ static void test_paired_keccak(Frame *f) {
     }
 }
 
+static void test_independent_keccak(Frame *f) {
+    uint8_t code[] = {
+        0x60, 1, 0x5f, 0x52,       /* m[0..32) = 1 */
+        0x60, 2, 0x60, 64, 0x52,  /* m[64..96) = 2 */
+        0x5f, 0x60, 96, 0x52,     /* expand to 128 bytes for the 64-byte pair */
+        0x60, 32, 0x5f, 0x20,     /* first hash of m[0..n) */
+        0x60, 32, 0x60, 64, 0x20, /* second hash of m[64..64+n) */
+        0x00
+    };
+    const uint8_t first[64] = {[31] = 1}, second[64] = {[31] = 2};
+    for (uint8_t n = 32; n <= 64; n += 32) {
+        code[14] = code[18] = n;
+        uint64_t hashes[8];
+        clever_evm_keccak256(first, n, hashes, 4);
+        clever_evm_keccak256(second, n, hashes + 4, 4);
+        load(f, code, sizeof(code));
+        assert(run(f, sizeof(code), 1000) == 0);
+        assert(f->res[8] == 2 && memcmp(f->stack, hashes, sizeof(hashes)) == 0);
+        uint64_t just_short = 999 - f->res[1];
+        assert(run(f, sizeof(code), just_short) == 16);
+        assert(f->res[7] == sizeof(code) - 2 && f->res[1] == 0);
+        assert(memcmp(f->stack, hashes, 32) == 0);
+    }
+}
+
+static void test_leaf_continuation(Frame *f) {
+    const uint8_t code[] = {
+        0x60, 7, 0x60, 40, 0x60, 9, 0x56,
+        0x5b, 0x00,
+        0x5b, 0x60, 2, 0x01, 0x90, 0x56,
+    };
+    load(f, code, sizeof(code));
+    assert(run(f, sizeof(code), 100) == 0);
+    outcome(f, 8, 1, 64, 0);
+    assert(f->stack[0] == 42);
+    assert(run(f, sizeof(code), 35) == 16);
+    outcome(f, 7, 1, 0, 0);
+    assert(f->stack[0] == 42);
+    assert(run(f, sizeof(code), 34) == 16);
+    outcome(f, 14, 2, 0, 0);
+    assert(f->stack[0] == 42 && f->stack[4] == 7);
+}
+
 static void test_signed_mac(Frame *f) {
     const uint8_t code[] = {
         0x5f, 0x35, 0x36, 0x52,             /* Store input at CALLDATASIZE. */
@@ -433,6 +476,8 @@ int main(void) {
 
     test_const_keccak(&f);
     test_paired_keccak(&f);
+    test_independent_keccak(&f);
+    test_leaf_continuation(&f);
     test_signed_mac(&f);
     test_address_add(&f);
     test_signed_shift_division(&f);
