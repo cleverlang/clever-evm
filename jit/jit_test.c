@@ -70,6 +70,32 @@ static void test_const_keccak(Frame *f) {
     assert(memcmp(f->stack, digest, sizeof(digest)) == 0);
 }
 
+static void test_paired_keccak(Frame *f) {
+    uint8_t code[] = {
+        0x60, 6, 0x60, 32, 0x52,
+        0x36, 0x5f, 0x35, 0x5f, 0x52,
+        0x60, 0, 0x5f, 0x20,
+        0x90, 0x5f, 0x52,
+        0x60, 0, 0x5f, 0x20, 0x00
+    };
+    for (size_t i = 0; i < sizeof(f->input); ++i) f->input[i] = (uint8_t)(i + 17);
+    for (uint8_t len = 32; len <= 64; len += 32) {
+        code[11] = code[18] = len;
+        uint8_t first[64] = {[63] = 6}, second[64] = {[31] = 32, [63] = 6};
+        uint64_t digests[8];
+        memcpy(first, f->input, sizeof(f->input));
+        clever_evm_keccak256(first, len, digests, 4);
+        clever_evm_keccak256(second, len, digests + 4, 4);
+        load(f, code, sizeof(code));
+        assert(run(f, sizeof(code), 1000) == 0);
+        assert(f->res[8] == 2 && memcmp(f->stack, digests, sizeof(digests)) == 0);
+        uint64_t just_short = 999 - f->res[1];
+        assert(run(f, sizeof(code), just_short) == 16);
+        assert(f->res[7] == sizeof(code) - 2 && f->res[1] == 0);
+        assert(memcmp(f->stack, digests, 4 * sizeof(uint64_t)) == 0);
+    }
+}
+
 static void test_log_and_halt(Frame *f) {
     uint64_t state[8] = {0}, journal[8] = {0}, logs[24];
     uint8_t ldata[32];
@@ -346,6 +372,7 @@ int main(void) {
     assert(f.stack[0] == 9 && f.stack[1] == 1536 && f.stack[2] == 65536 && f.stack[3] == 0);
 
     test_const_keccak(&f);
+    test_paired_keccak(&f);
     test_log_and_halt(&f);
     test_warm_storage(&f);
     puts("jit_test: resume, gas, stack, storage, logs, Keccak, memory, division, jump bitmap and code identity ok");

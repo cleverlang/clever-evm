@@ -1508,3 +1508,29 @@ law jit_rotated_zero_exit_fits_carry(lo: U64, hi1: U64, hi2: U64, hi3: U64):
     lo < 2u64 && jitFitsCarryWidth(hi1, hi2, hi3, 1u64)
   } else { true }
   proof by bv
+
+law jit_encode_keccak_pair_lanes(d: U64, n: U64):
+  if (d >= 32u64 || n >= 32u64) { true } else {
+    val dup = jitEncodeDupD(d, n)
+    val ins = jitEncodeInsHighD(d, n)
+    val umov = jitEncodeUmovHighD(d, n)
+    val ldr = jitEncodeLdrQPost16(d, n)
+    val fields = (n << 5u64) | d
+    (dup & 0xfffffc00u64) == 0x4e080c00u64 && (dup & 0x3ffu64) == fields &&
+      (ins & 0xfffffc00u64) == 0x4e181c00u64 && (ins & 0x3ffu64) == fields &&
+      (umov & 0xfffffc00u64) == 0x4e183c00u64 && (umov & 0x3ffu64) == fields &&
+      (ldr & 0xfffffc00u64) == 0x3cc10400u64 && (ldr & 0x3ffu64) == fields
+  }
+  proof by bv
+
+// EOR3 and BCAX operate independently on the two packed words.
+law jit_keccak_pair_bitwise(a0: U64, a1: U64, b0: U64, b1: U64, c0: U64, c1: U64): {
+  val a = a0.toU128() | (a1.toU128() << 64u128)
+  val b = b0.toU128() | (b1.toU128() << 64u128)
+  val c = c0.toU128() | (c1.toU128() << 64u128)
+  val x = a ^ b ^ c
+  val y = a ^ (b & ~c)
+  lo64(x) == (a0 ^ b0 ^ c0) && hi64(x) == (a1 ^ b1 ^ c1) &&
+    lo64(y) == (a0 ^ (b0 & ~c0)) && hi64(y) == (a1 ^ (b1 & ~c1))
+}
+  proof by bv
