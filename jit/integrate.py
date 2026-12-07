@@ -158,20 +158,24 @@ def integrate(source):
     )
     binding = f", jit_code_identity({world_call[1]}, {world_call[2]}, {world_call[3]})"
     out_src = out_src[:world_call.end()] + binding + out_src[world_call.end():]
-    out_src = re.sub(
+    out_src, hooked = re.subn(
         r"^(uint64_t clv_f\d+_" + M + r"tierCompile\(.*\) \{\n)",
         r"\1#ifdef CLEVER_EVM_JIT\n  return 0;\n#endif\n",
         out_src,
         count=1,
         flags=re.MULTILINE,
     )
-    out_src = re.sub(
+    if hooked != 1:
+        raise SystemExit("evmResume integration expected one definition of tierCompile")
+    out_src, hooked = re.subn(
         r"^(uint64_t clv_f\d+_" + M + r"evmRunT1\(.*\) \{\n)",
         r"\1#ifdef CLEVER_EVM_JIT\n  return 81;\n#endif\n",
         out_src,
         count=1,
         flags=re.MULTILINE,
     )
+    if hooked != 1:
+        raise SystemExit("evmResume integration expected one definition of evmRunT1")
     return integrate_top_call(out_src)
 
 

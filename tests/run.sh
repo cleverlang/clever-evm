@@ -47,7 +47,7 @@ part_proofs() {
   # negative control must fail
   laws=0
   for k in laws jit_laws precomp_laws; do
-    tools/prove_$k.sh > "$OUT/$k.log" 2>&1
+    tools/prove_$k.sh > "$OUT/$k.log" 2>&1 || true   # the checks below name what failed
     grep '^FAILED' "$OUT/$k.log" && fail "a law of src/laws/$k.clvr is not proven"
     n=$(grep -c '^proven' "$OUT/$k.log" || true)
     [[ $n == $(grep -c '^law ' src/laws/$k.clvr) ]] || fail "$n laws proven of $(grep -c '^law ' src/laws/$k.clvr) (src/laws/$k.clvr)"
