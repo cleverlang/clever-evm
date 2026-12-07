@@ -76,11 +76,13 @@ static void test_paired_keccak(Frame *f) {
         0x36, 0x5f, 0x35, 0x5f, 0x52,
         0x60, 0, 0x5f, 0x20,
         0x90, 0x5f, 0x52,
-        0x60, 0, 0x5f, 0x20, 0x00
+        0x60, 0, 0x60, 16, 0x01,            /* Assemble the second length with ADD. */
+        0x60, 1, 0x60, 1, 0x03, 0x20, 0x00 /* Assemble offset zero with SUB. */
     };
     for (size_t i = 0; i < sizeof(f->input); ++i) f->input[i] = (uint8_t)(i + 17);
     for (uint8_t len = 32; len <= 64; len += 32) {
-        code[11] = code[18] = len;
+        code[11] = len;
+        code[18] = len - 16;
         uint8_t first[64] = {[63] = 6}, second[64] = {[31] = 32, [63] = 6};
         uint64_t digests[8];
         memcpy(first, f->input, sizeof(f->input));

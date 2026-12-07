@@ -3187,6 +3187,15 @@ private fun planKeccakPair(state: &Array<U64, 2048>, code: &Slice<U8>, start: U6
         if (op == OP_AND) {
           value = keccakAnd(state, a, b)
           if (value.kind == KECCAK_UNKNOWN) { value = keccakAnd(state, b, a) }
+        } else {
+          // Literal offsets and sizes can be assembled with ADD or SUB.
+          // Stay in the low limb and abandon wrapping subtraction.
+          val lhs = keccakWordLiteral(state, a)
+          val rhs = keccakWordLiteral(state, b)
+          if (lhs <= 0xffffffffu64 && rhs <= 0xffffffffu64 && (op == OP_ADD || lhs >= rhs)) {
+            val literal = if (op == OP_ADD) { lhs +% rhs } else { lhs -% rhs }
+            value = KeccakWord(KECCAK_LITERAL, literal, 64u64 -% clz(literal))
+          }
         }
         stack[height & 127u64] = value
         height = height +% 1u64

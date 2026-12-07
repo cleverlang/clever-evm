@@ -1600,3 +1600,14 @@ law jit_address_add_u32(x: U32, y: U32): {
   (sum >> 33u64) == 0u64 && sum >= a
 }
   proof by bv
+
+// The Keccak planner only subtracts literal addresses without borrowing
+// from the other limbs of the EVM word.
+law jit_keccak_literal_sub_u32(x: U32, y: U32):
+  if (x < y) { true } else {
+    val a = x.toU64()
+    val b = y.toU64()
+    val diff = a -% b
+    (diff >> 32u64) == 0u64 && diff +% b == a
+  }
+  proof by bv
