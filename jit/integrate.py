@@ -33,7 +33,7 @@ def integrate_top_call(source):
 #ifdef CLEVER_EVM_JIT
   CleverJitFrame jit_frame;
   uint8_t jit_context[16 * 8] = {{0}};
-  uint8_t jit_modulus[10 * 8];
+  uint8_t jit_modulus[15 * 8];
   const CleverJitProgram *jit_top = NULL;
   if ({fs_len} >= 48 && {res_len} >= 16 && {env_len} >= 52 && {inputLen} <= {inb_len}) {{
     jit_top = jit_top_program(&jit_frame, {codeId}, {ct}, {ct_len}, {ca}, {ca_len}, {ja}, {ja_len});

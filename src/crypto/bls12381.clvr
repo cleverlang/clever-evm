@@ -261,7 +261,7 @@ fun blsDecompress3(c: &Array<BlsComp, 3>): Array<Array<U64, 72>, 3> {
   }
   var pre = den                                      // pre[i] = den[0] ... den[i]
   for (i in 1u32 until 3) { pre[i] = Bls12Fp2.mul(pre[i - 1], den[i]) }
-  var inv = Bls12Fp2.inv(pre[2])                     // 1 / pre[i], from i = 2 down
+  var inv = Bls12Fp2.invVar(pre[2])                     // 1 / pre[i], from i = 2 down
   var r: Array<Array<U64, 72>, 3> = [Bls12Fp12.ZERO; 3]
   for (k in 0u32 until 2) {
     val i = 2 - k
@@ -339,7 +339,7 @@ fun blsFrob2(f: &Array<U64, 72>): Array<U64, 72> {
 // convention of zkcrypto/bls12_381 and blst: still a non-degenerate bilinear pairing,
 // and e(G1, G2) is zkcrypto's published `Gt::generator` (tests/models/crypto/bls12381_ref.py).
 fun blsFinalExp(f: &Array<U64, 72>): Array<U64, 72> {
-  var t = Bls12Fp12.mul(Bls12Fp12.conj(f), Bls12Fp12.inv(f))          // f^(p^6 - 1)
+  var t = Bls12Fp12.mul(Bls12Fp12.conj(f), Bls12Fp12.invVar(f))          // f^(p^6 - 1)
   t = Bls12Fp12.mul(blsFrob2(t), t)                                   // ^(p^2 + 1)
   var a = Bls12Fp12.mul(blsPowX(t), Bls12Fp12.conj(t))                // t^(x - 1)
   a = Bls12Fp12.mul(blsPowX(a), Bls12Fp12.conj(a))                    // t^((x - 1)^2)

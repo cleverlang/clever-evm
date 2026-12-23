@@ -125,37 +125,6 @@ fun sha256Of(src: &Slice<U8>, n: U64, out: &mut Slice<U8>) {
 
 // ---- 0x03 ripemd160 ----
 
-private const RMD_R: Array<U8, 80> = [
-  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-  7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
-  3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
-  1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
-  4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13]
-private const RMD_RP: Array<U8, 80> = [
-  5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
-  6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
-  15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
-  8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
-  12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11]
-private const RMD_S: Array<U8, 80> = [
-  11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
-  7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
-  11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
-  11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
-  9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6]
-private const RMD_SP: Array<U8, 80> = [
-  8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
-  9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
-  9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
-  15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
-  8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11]
-private const RMD_K: Array<U32, 5> = [0x00000000u32, 0x5A827999u32, 0x6ED9EBA1u32, 0x8F1BBCDCu32, 0xA953FD4Eu32]
-private const RMD_KP: Array<U32, 5> = [0x50A28BE6u32, 0x5C4DD124u32, 0x6D703EF3u32, 0x7A6D76E9u32, 0x00000000u32]
-
-inline fun rmdF(j: U64, x: U32, y: U32, z: U32): U32 =
-  if (j < 16u64) { x ^ y ^ z } else if (j < 32u64) { (x & y) | (~x & z) }
-  else if (j < 48u64) { (x | ~y) ^ z } else if (j < 64u64) { (x & z) | (y & ~z) } else { x ^ (y | ~z) }
-
 fun rmdCompress(h: &mut Array<U32, 5>, blk: &Array<U8, 64>) {
   var x: Array<U32, 16> = [0u32; 16]
   for (i in 0u64 until 16u64) { x[i] = blk.loadLe32(i << 2) }
@@ -169,21 +138,168 @@ fun rmdCompress(h: &mut Array<U32, 5>, blk: &Array<U8, 64>) {
   var cp = h[2]
   var dp = h[3]
   var ep = h[4]
-  for (j in 0u64 until 80u64) {
-    val g = (j >> 4) % 5u64
-    val t = rotl(a +% rmdF(j, b, c, d) +% x[RMD_R[j].toU64() & 15u64] +% RMD_K[g], RMD_S[j].toU32()) +% e
-    a = e
-    e = d
-    d = rotl(c, 10u32)
-    c = b
-    b = t
-    val tp = rotl(ap +% rmdF(79u64 - j, bp, cp, dp) +% x[RMD_RP[j].toU64() & 15u64] +% RMD_KP[g], RMD_SP[j].toU32()) +% ep
-    ap = ep
-    ep = dp
-    dp = rotl(cp, 10u32)
-    cp = bp
-    bp = tp
-  }
+  // the 80 steps of both lines, the word, rotation and constant of each written out: the
+  // variables are renamed from step to step instead of moved, back in place every five
+  a = rotl(a +% (b ^ c ^ d) +% x[0], 11u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ (cp | ~dp)) +% x[5] +% 0x50A28BE6u32, 8u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (a ^ b ^ c) +% x[1], 14u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (ap ^ (bp | ~cp)) +% x[14] +% 0x50A28BE6u32, 9u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (e ^ a ^ b) +% x[2], 15u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (ep ^ (ap | ~bp)) +% x[7] +% 0x50A28BE6u32, 9u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (d ^ e ^ a) +% x[3], 12u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (dp ^ (ep | ~ap)) +% x[0] +% 0x50A28BE6u32, 11u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ d ^ e) +% x[4], 5u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ (dp | ~ep)) +% x[9] +% 0x50A28BE6u32, 13u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (b ^ c ^ d) +% x[5], 8u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ (cp | ~dp)) +% x[2] +% 0x50A28BE6u32, 15u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (a ^ b ^ c) +% x[6], 7u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (ap ^ (bp | ~cp)) +% x[11] +% 0x50A28BE6u32, 15u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (e ^ a ^ b) +% x[7], 9u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (ep ^ (ap | ~bp)) +% x[4] +% 0x50A28BE6u32, 5u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (d ^ e ^ a) +% x[8], 11u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (dp ^ (ep | ~ap)) +% x[13] +% 0x50A28BE6u32, 7u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ d ^ e) +% x[9], 13u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ (dp | ~ep)) +% x[6] +% 0x50A28BE6u32, 7u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (b ^ c ^ d) +% x[10], 14u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ (cp | ~dp)) +% x[15] +% 0x50A28BE6u32, 8u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (a ^ b ^ c) +% x[11], 15u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (ap ^ (bp | ~cp)) +% x[8] +% 0x50A28BE6u32, 11u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (e ^ a ^ b) +% x[12], 6u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (ep ^ (ap | ~bp)) +% x[1] +% 0x50A28BE6u32, 14u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (d ^ e ^ a) +% x[13], 7u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (dp ^ (ep | ~ap)) +% x[10] +% 0x50A28BE6u32, 14u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ d ^ e) +% x[14], 9u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ (dp | ~ep)) +% x[3] +% 0x50A28BE6u32, 12u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (b ^ c ^ d) +% x[15], 8u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ (cp | ~dp)) +% x[12] +% 0x50A28BE6u32, 6u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((b ^ c) & a) ^ c) +% x[7] +% 0x5A827999u32, 7u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((ap ^ bp) & cp) ^ bp) +% x[6] +% 0x5C4DD124u32, 9u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (((a ^ b) & e) ^ b) +% x[4] +% 0x5A827999u32, 6u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (((ep ^ ap) & bp) ^ ap) +% x[11] +% 0x5C4DD124u32, 13u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((e ^ a) & d) ^ a) +% x[13] +% 0x5A827999u32, 8u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((dp ^ ep) & ap) ^ ep) +% x[3] +% 0x5C4DD124u32, 15u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (((d ^ e) & c) ^ e) +% x[1] +% 0x5A827999u32, 13u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (((cp ^ dp) & ep) ^ dp) +% x[7] +% 0x5C4DD124u32, 7u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (((c ^ d) & b) ^ d) +% x[10] +% 0x5A827999u32, 11u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (((bp ^ cp) & dp) ^ cp) +% x[0] +% 0x5C4DD124u32, 12u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((b ^ c) & a) ^ c) +% x[6] +% 0x5A827999u32, 9u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((ap ^ bp) & cp) ^ bp) +% x[13] +% 0x5C4DD124u32, 8u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (((a ^ b) & e) ^ b) +% x[15] +% 0x5A827999u32, 7u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (((ep ^ ap) & bp) ^ ap) +% x[5] +% 0x5C4DD124u32, 9u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((e ^ a) & d) ^ a) +% x[3] +% 0x5A827999u32, 15u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((dp ^ ep) & ap) ^ ep) +% x[10] +% 0x5C4DD124u32, 11u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (((d ^ e) & c) ^ e) +% x[12] +% 0x5A827999u32, 7u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (((cp ^ dp) & ep) ^ dp) +% x[14] +% 0x5C4DD124u32, 7u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (((c ^ d) & b) ^ d) +% x[0] +% 0x5A827999u32, 12u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (((bp ^ cp) & dp) ^ cp) +% x[15] +% 0x5C4DD124u32, 7u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((b ^ c) & a) ^ c) +% x[9] +% 0x5A827999u32, 15u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((ap ^ bp) & cp) ^ bp) +% x[8] +% 0x5C4DD124u32, 12u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (((a ^ b) & e) ^ b) +% x[5] +% 0x5A827999u32, 9u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (((ep ^ ap) & bp) ^ ap) +% x[12] +% 0x5C4DD124u32, 7u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((e ^ a) & d) ^ a) +% x[2] +% 0x5A827999u32, 11u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((dp ^ ep) & ap) ^ ep) +% x[4] +% 0x5C4DD124u32, 6u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (((d ^ e) & c) ^ e) +% x[14] +% 0x5A827999u32, 7u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (((cp ^ dp) & ep) ^ dp) +% x[9] +% 0x5C4DD124u32, 15u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (((c ^ d) & b) ^ d) +% x[11] +% 0x5A827999u32, 13u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (((bp ^ cp) & dp) ^ cp) +% x[1] +% 0x5C4DD124u32, 13u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((b ^ c) & a) ^ c) +% x[8] +% 0x5A827999u32, 12u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((ap ^ bp) & cp) ^ bp) +% x[2] +% 0x5C4DD124u32, 11u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% ((e | ~a) ^ b) +% x[3] +% 0x6ED9EBA1u32, 11u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% ((ep | ~ap) ^ bp) +% x[15] +% 0x6D703EF3u32, 9u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% ((d | ~e) ^ a) +% x[10] +% 0x6ED9EBA1u32, 13u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% ((dp | ~ep) ^ ap) +% x[5] +% 0x6D703EF3u32, 7u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% ((c | ~d) ^ e) +% x[14] +% 0x6ED9EBA1u32, 6u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% ((cp | ~dp) ^ ep) +% x[1] +% 0x6D703EF3u32, 15u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% ((b | ~c) ^ d) +% x[4] +% 0x6ED9EBA1u32, 7u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% ((bp | ~cp) ^ dp) +% x[3] +% 0x6D703EF3u32, 11u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% ((a | ~b) ^ c) +% x[9] +% 0x6ED9EBA1u32, 14u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% ((ap | ~bp) ^ cp) +% x[7] +% 0x6D703EF3u32, 8u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% ((e | ~a) ^ b) +% x[15] +% 0x6ED9EBA1u32, 9u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% ((ep | ~ap) ^ bp) +% x[14] +% 0x6D703EF3u32, 6u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% ((d | ~e) ^ a) +% x[8] +% 0x6ED9EBA1u32, 13u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% ((dp | ~ep) ^ ap) +% x[6] +% 0x6D703EF3u32, 6u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% ((c | ~d) ^ e) +% x[1] +% 0x6ED9EBA1u32, 15u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% ((cp | ~dp) ^ ep) +% x[9] +% 0x6D703EF3u32, 14u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% ((b | ~c) ^ d) +% x[2] +% 0x6ED9EBA1u32, 14u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% ((bp | ~cp) ^ dp) +% x[11] +% 0x6D703EF3u32, 12u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% ((a | ~b) ^ c) +% x[7] +% 0x6ED9EBA1u32, 8u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% ((ap | ~bp) ^ cp) +% x[8] +% 0x6D703EF3u32, 13u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% ((e | ~a) ^ b) +% x[0] +% 0x6ED9EBA1u32, 13u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% ((ep | ~ap) ^ bp) +% x[12] +% 0x6D703EF3u32, 5u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% ((d | ~e) ^ a) +% x[6] +% 0x6ED9EBA1u32, 6u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% ((dp | ~ep) ^ ap) +% x[2] +% 0x6D703EF3u32, 14u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% ((c | ~d) ^ e) +% x[13] +% 0x6ED9EBA1u32, 5u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% ((cp | ~dp) ^ ep) +% x[10] +% 0x6D703EF3u32, 13u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% ((b | ~c) ^ d) +% x[11] +% 0x6ED9EBA1u32, 12u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% ((bp | ~cp) ^ dp) +% x[0] +% 0x6D703EF3u32, 13u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% ((a | ~b) ^ c) +% x[5] +% 0x6ED9EBA1u32, 7u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% ((ap | ~bp) ^ cp) +% x[4] +% 0x6D703EF3u32, 7u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% ((e | ~a) ^ b) +% x[12] +% 0x6ED9EBA1u32, 5u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% ((ep | ~ap) ^ bp) +% x[13] +% 0x6D703EF3u32, 5u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((d ^ e) & a) ^ e) +% x[1] +% 0x8F1BBCDCu32, 11u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((ep ^ ap) & dp) ^ ap) +% x[8] +% 0x7A6D76E9u32, 15u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (((c ^ d) & e) ^ d) +% x[9] +% 0x8F1BBCDCu32, 12u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (((dp ^ ep) & cp) ^ ep) +% x[6] +% 0x7A6D76E9u32, 5u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (((b ^ c) & d) ^ c) +% x[11] +% 0x8F1BBCDCu32, 14u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (((cp ^ dp) & bp) ^ dp) +% x[4] +% 0x7A6D76E9u32, 8u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((a ^ b) & c) ^ b) +% x[10] +% 0x8F1BBCDCu32, 15u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((bp ^ cp) & ap) ^ cp) +% x[1] +% 0x7A6D76E9u32, 11u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (((e ^ a) & b) ^ a) +% x[0] +% 0x8F1BBCDCu32, 14u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (((ap ^ bp) & ep) ^ bp) +% x[3] +% 0x7A6D76E9u32, 14u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((d ^ e) & a) ^ e) +% x[8] +% 0x8F1BBCDCu32, 15u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((ep ^ ap) & dp) ^ ap) +% x[11] +% 0x7A6D76E9u32, 14u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (((c ^ d) & e) ^ d) +% x[12] +% 0x8F1BBCDCu32, 9u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (((dp ^ ep) & cp) ^ ep) +% x[15] +% 0x7A6D76E9u32, 6u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (((b ^ c) & d) ^ c) +% x[4] +% 0x8F1BBCDCu32, 8u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (((cp ^ dp) & bp) ^ dp) +% x[0] +% 0x7A6D76E9u32, 14u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((a ^ b) & c) ^ b) +% x[13] +% 0x8F1BBCDCu32, 9u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((bp ^ cp) & ap) ^ cp) +% x[5] +% 0x7A6D76E9u32, 6u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (((e ^ a) & b) ^ a) +% x[3] +% 0x8F1BBCDCu32, 14u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (((ap ^ bp) & ep) ^ bp) +% x[12] +% 0x7A6D76E9u32, 9u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((d ^ e) & a) ^ e) +% x[7] +% 0x8F1BBCDCu32, 5u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((ep ^ ap) & dp) ^ ap) +% x[2] +% 0x7A6D76E9u32, 12u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (((c ^ d) & e) ^ d) +% x[15] +% 0x8F1BBCDCu32, 6u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (((dp ^ ep) & cp) ^ ep) +% x[13] +% 0x7A6D76E9u32, 9u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (((b ^ c) & d) ^ c) +% x[14] +% 0x8F1BBCDCu32, 8u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (((cp ^ dp) & bp) ^ dp) +% x[9] +% 0x7A6D76E9u32, 12u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (((a ^ b) & c) ^ b) +% x[5] +% 0x8F1BBCDCu32, 6u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (((bp ^ cp) & ap) ^ cp) +% x[7] +% 0x7A6D76E9u32, 5u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (((e ^ a) & b) ^ a) +% x[6] +% 0x8F1BBCDCu32, 5u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (((ap ^ bp) & ep) ^ bp) +% x[10] +% 0x7A6D76E9u32, 15u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (((d ^ e) & a) ^ e) +% x[2] +% 0x8F1BBCDCu32, 12u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (((ep ^ ap) & dp) ^ ap) +% x[14] +% 0x7A6D76E9u32, 8u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ (d | ~e)) +% x[4] +% 0xA953FD4Eu32, 9u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ dp ^ ep) +% x[12], 8u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (b ^ (c | ~d)) +% x[0] +% 0xA953FD4Eu32, 15u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ cp ^ dp) +% x[15], 5u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (a ^ (b | ~c)) +% x[5] +% 0xA953FD4Eu32, 5u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (ap ^ bp ^ cp) +% x[10], 12u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (e ^ (a | ~b)) +% x[9] +% 0xA953FD4Eu32, 11u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (ep ^ ap ^ bp) +% x[4], 9u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (d ^ (e | ~a)) +% x[7] +% 0xA953FD4Eu32, 6u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (dp ^ ep ^ ap) +% x[1], 12u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ (d | ~e)) +% x[12] +% 0xA953FD4Eu32, 8u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ dp ^ ep) +% x[5], 5u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (b ^ (c | ~d)) +% x[2] +% 0xA953FD4Eu32, 13u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ cp ^ dp) +% x[8], 14u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (a ^ (b | ~c)) +% x[10] +% 0xA953FD4Eu32, 12u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (ap ^ bp ^ cp) +% x[7], 6u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (e ^ (a | ~b)) +% x[14] +% 0xA953FD4Eu32, 5u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (ep ^ ap ^ bp) +% x[6], 8u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (d ^ (e | ~a)) +% x[1] +% 0xA953FD4Eu32, 12u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (dp ^ ep ^ ap) +% x[2], 13u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ (d | ~e)) +% x[3] +% 0xA953FD4Eu32, 13u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ dp ^ ep) +% x[13], 6u32) +% ap; dp = rotl(dp, 10u32)
+  a = rotl(a +% (b ^ (c | ~d)) +% x[8] +% 0xA953FD4Eu32, 14u32) +% e; c = rotl(c, 10u32)
+  ap = rotl(ap +% (bp ^ cp ^ dp) +% x[14], 5u32) +% ep; cp = rotl(cp, 10u32)
+  e = rotl(e +% (a ^ (b | ~c)) +% x[11] +% 0xA953FD4Eu32, 11u32) +% d; b = rotl(b, 10u32)
+  ep = rotl(ep +% (ap ^ bp ^ cp) +% x[0], 15u32) +% dp; bp = rotl(bp, 10u32)
+  d = rotl(d +% (e ^ (a | ~b)) +% x[6] +% 0xA953FD4Eu32, 8u32) +% c; a = rotl(a, 10u32)
+  dp = rotl(dp +% (ep ^ ap ^ bp) +% x[3], 13u32) +% cp; ap = rotl(ap, 10u32)
+  c = rotl(c +% (d ^ (e | ~a)) +% x[15] +% 0xA953FD4Eu32, 5u32) +% b; e = rotl(e, 10u32)
+  cp = rotl(cp +% (dp ^ ep ^ ap) +% x[9], 11u32) +% bp; ep = rotl(ep, 10u32)
+  b = rotl(b +% (c ^ (d | ~e)) +% x[13] +% 0xA953FD4Eu32, 6u32) +% a; d = rotl(d, 10u32)
+  bp = rotl(bp +% (cp ^ dp ^ ep) +% x[11], 11u32) +% ap; dp = rotl(dp, 10u32)
   val t = h[1] +% c +% dp
   h[1] = h[2] +% d +% ep
   h[2] = h[3] +% e +% ap
@@ -240,75 +356,55 @@ private const B2_SIGMA: Array<U8, 160> = [
   6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
   10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
 
-inline fun b2mix(v: &mut Array<U64, 16>, a: U64, b: U64, c: U64, d: U64, x: U64, y: U64) {
-  val ia = a & 15u64
-  val ib = b & 15u64
-  val ic = c & 15u64
-  val id = d & 15u64
-  v[ia] = v[ia] +% v[ib] +% x
-  v[id] = rotr(v[id] ^ v[ia], 32u32)
-  v[ic] = v[ic] +% v[id]
-  v[ib] = rotr(v[ib] ^ v[ic], 24u32)
-  v[ia] = v[ia] +% v[ib] +% y
-  v[id] = rotr(v[id] ^ v[ia], 16u32)
-  v[ic] = v[ic] +% v[id]
-  v[ib] = rotr(v[ib] ^ v[ic], 63u32)
-}
-
-fun b2ManyRounds(v: &mut Array<U64, 16>, m: &Array<U64, 16>, rounds: U64) {
-  // Precompute the public message schedule once for long invocations.
-  var schedule: Array<U64, 160> = [0u64; 160]
-  for (i in 0u64 until 160u64) { schedule[i] = m[B2_SIGMA[i].toU64() & 15u64] }
+// input: rounds (4 bytes BE), h (8 x u64 LE), m (16 x u64 LE), t (2 x u64 LE), f (1 byte)
+// The working vector lives in 16 locals and each round's eight G mixes are written out.
+fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
+  if (src.len < 213u64 || out.len < 64u64) { return }
+  var m: Array<U64, 16> = [0u64; 16]
+  for (i in 0u64 until 16u64) { m[i] = src.loadLe64(68u64 + (i << 3)) }
+  // the message words in the order the ten rows of sigma take them
+  var w: Array<U64, 160> = [0u64; 160]
+  val pre = if (rounds < 10u64) { rounds << 4 } else { 160u64 }
+  for (i in 0u64 until 160u64) {
+    if (i >= pre) { break }
+    w[i] = m[B2_SIGMA[i].toU64() & 15u64]
+  }
+  var v0 = src.loadLe64(4u64); var v1 = src.loadLe64(12u64); var v2 = src.loadLe64(20u64); var v3 = src.loadLe64(28u64)
+  var v4 = src.loadLe64(36u64); var v5 = src.loadLe64(44u64); var v6 = src.loadLe64(52u64); var v7 = src.loadLe64(60u64)
+  var v8 = B2_IV[0]; var v9 = B2_IV[1]; var v10 = B2_IV[2]; var v11 = B2_IV[3]
+  var v12 = B2_IV[4] ^ src.loadLe64(196u64); var v13 = B2_IV[5] ^ src.loadLe64(204u64)
+  var v14 = if (src[212] == 1u8) { ~B2_IV[6] } else { B2_IV[6] }
+  var v15 = B2_IV[7]
   var row = 0u64
   for (r in 0u64 until rounds) {
     if (row >= 10u64) { row = 0u64 }
     val s = row << 4
-    b2mix(v, 0u64, 4u64, 8u64, 12u64, schedule[s], schedule[s + 1u64])
-    b2mix(v, 1u64, 5u64, 9u64, 13u64, schedule[s + 2u64], schedule[s + 3u64])
-    b2mix(v, 2u64, 6u64, 10u64, 14u64, schedule[s + 4u64], schedule[s + 5u64])
-    b2mix(v, 3u64, 7u64, 11u64, 15u64, schedule[s + 6u64], schedule[s + 7u64])
-    b2mix(v, 0u64, 5u64, 10u64, 15u64, schedule[s + 8u64], schedule[s + 9u64])
-    b2mix(v, 1u64, 6u64, 11u64, 12u64, schedule[s + 10u64], schedule[s + 11u64])
-    b2mix(v, 2u64, 7u64, 8u64, 13u64, schedule[s + 12u64], schedule[s + 13u64])
-    b2mix(v, 3u64, 4u64, 9u64, 14u64, schedule[s + 14u64], schedule[s + 15u64])
+    v0 = v0 +% v4 +% w[s + 0u64]; v12 = rotr(v12 ^ v0, 32u32); v8 = v8 +% v12; v4 = rotr(v4 ^ v8, 24u32)
+    v0 = v0 +% v4 +% w[s + 1u64]; v12 = rotr(v12 ^ v0, 16u32); v8 = v8 +% v12; v4 = rotr(v4 ^ v8, 63u32)
+    v1 = v1 +% v5 +% w[s + 2u64]; v13 = rotr(v13 ^ v1, 32u32); v9 = v9 +% v13; v5 = rotr(v5 ^ v9, 24u32)
+    v1 = v1 +% v5 +% w[s + 3u64]; v13 = rotr(v13 ^ v1, 16u32); v9 = v9 +% v13; v5 = rotr(v5 ^ v9, 63u32)
+    v2 = v2 +% v6 +% w[s + 4u64]; v14 = rotr(v14 ^ v2, 32u32); v10 = v10 +% v14; v6 = rotr(v6 ^ v10, 24u32)
+    v2 = v2 +% v6 +% w[s + 5u64]; v14 = rotr(v14 ^ v2, 16u32); v10 = v10 +% v14; v6 = rotr(v6 ^ v10, 63u32)
+    v3 = v3 +% v7 +% w[s + 6u64]; v15 = rotr(v15 ^ v3, 32u32); v11 = v11 +% v15; v7 = rotr(v7 ^ v11, 24u32)
+    v3 = v3 +% v7 +% w[s + 7u64]; v15 = rotr(v15 ^ v3, 16u32); v11 = v11 +% v15; v7 = rotr(v7 ^ v11, 63u32)
+    v0 = v0 +% v5 +% w[s + 8u64]; v15 = rotr(v15 ^ v0, 32u32); v10 = v10 +% v15; v5 = rotr(v5 ^ v10, 24u32)
+    v0 = v0 +% v5 +% w[s + 9u64]; v15 = rotr(v15 ^ v0, 16u32); v10 = v10 +% v15; v5 = rotr(v5 ^ v10, 63u32)
+    v1 = v1 +% v6 +% w[s + 10u64]; v12 = rotr(v12 ^ v1, 32u32); v11 = v11 +% v12; v6 = rotr(v6 ^ v11, 24u32)
+    v1 = v1 +% v6 +% w[s + 11u64]; v12 = rotr(v12 ^ v1, 16u32); v11 = v11 +% v12; v6 = rotr(v6 ^ v11, 63u32)
+    v2 = v2 +% v7 +% w[s + 12u64]; v13 = rotr(v13 ^ v2, 32u32); v8 = v8 +% v13; v7 = rotr(v7 ^ v8, 24u32)
+    v2 = v2 +% v7 +% w[s + 13u64]; v13 = rotr(v13 ^ v2, 16u32); v8 = v8 +% v13; v7 = rotr(v7 ^ v8, 63u32)
+    v3 = v3 +% v4 +% w[s + 14u64]; v14 = rotr(v14 ^ v3, 32u32); v9 = v9 +% v14; v4 = rotr(v4 ^ v9, 24u32)
+    v3 = v3 +% v4 +% w[s + 15u64]; v14 = rotr(v14 ^ v3, 16u32); v9 = v9 +% v14; v4 = rotr(v4 ^ v9, 63u32)
     row = row +% 1u64
   }
-}
-
-// input: rounds (4 bytes BE), h (8 x u64 LE), m (16 x u64 LE), t (2 x u64 LE), f (1 byte)
-fun blake2f(src: &Slice<U8>, rounds: U64, out: &mut Slice<U8>) {
-  if (src.len < 213u64 || out.len < 64u64) { return }
-  var h: Array<U64, 8> = [0u64; 8]
-  var m: Array<U64, 16> = [0u64; 16]
-  for (i in 0u64 until 8u64) { h[i] = src.loadLe64(4u64 + (i << 3)) }
-  for (i in 0u64 until 16u64) { m[i] = src.loadLe64(68u64 + (i << 3)) }
-  val t0 = src.loadLe64(196u64)
-  val t1 = src.loadLe64(204u64)
-  val last = src[212] == 1u8
-  var v: Array<U64, 16> = [0u64; 16]
-  for (i in 0u64 until 8u64) {
-    v[i] = h[i]
-    v[i + 8u64] = B2_IV[i]
-  }
-  v[12] = v[12] ^ t0
-  v[13] = v[13] ^ t1
-  if (last) { v[14] = ~v[14] }
-  if (rounds >= 32u64) {
-    b2ManyRounds(v, m, rounds)
-  } else {
-    for (r in 0u64 until rounds) {
-      val s = (r % 10u64) << 4
-      b2mix(v, 0u64, 4u64, 8u64, 12u64, m[B2_SIGMA[s].toU64() & 15u64], m[B2_SIGMA[s + 1u64].toU64() & 15u64])
-      b2mix(v, 1u64, 5u64, 9u64, 13u64, m[B2_SIGMA[s + 2u64].toU64() & 15u64], m[B2_SIGMA[s + 3u64].toU64() & 15u64])
-      b2mix(v, 2u64, 6u64, 10u64, 14u64, m[B2_SIGMA[s + 4u64].toU64() & 15u64], m[B2_SIGMA[s + 5u64].toU64() & 15u64])
-      b2mix(v, 3u64, 7u64, 11u64, 15u64, m[B2_SIGMA[s + 6u64].toU64() & 15u64], m[B2_SIGMA[s + 7u64].toU64() & 15u64])
-      b2mix(v, 0u64, 5u64, 10u64, 15u64, m[B2_SIGMA[s + 8u64].toU64() & 15u64], m[B2_SIGMA[s + 9u64].toU64() & 15u64])
-      b2mix(v, 1u64, 6u64, 11u64, 12u64, m[B2_SIGMA[s + 10u64].toU64() & 15u64], m[B2_SIGMA[s + 11u64].toU64() & 15u64])
-      b2mix(v, 2u64, 7u64, 8u64, 13u64, m[B2_SIGMA[s + 12u64].toU64() & 15u64], m[B2_SIGMA[s + 13u64].toU64() & 15u64])
-      b2mix(v, 3u64, 4u64, 9u64, 14u64, m[B2_SIGMA[s + 14u64].toU64() & 15u64], m[B2_SIGMA[s + 15u64].toU64() & 15u64])
-    }
-  }
-  for (i in 0u64 until 8u64) { out.storeLe64(i << 3, h[i] ^ v[i] ^ v[i + 8u64]) }
+  out.storeLe64(0u64, src.loadLe64(4u64) ^ v0 ^ v8)
+  out.storeLe64(8u64, src.loadLe64(12u64) ^ v1 ^ v9)
+  out.storeLe64(16u64, src.loadLe64(20u64) ^ v2 ^ v10)
+  out.storeLe64(24u64, src.loadLe64(28u64) ^ v3 ^ v11)
+  out.storeLe64(32u64, src.loadLe64(36u64) ^ v4 ^ v12)
+  out.storeLe64(40u64, src.loadLe64(44u64) ^ v5 ^ v13)
+  out.storeLe64(48u64, src.loadLe64(52u64) ^ v6 ^ v14)
+  out.storeLe64(56u64, src.loadLe64(60u64) ^ v7 ^ v15)
 }
 
 // ---- 0x06 .. 0x08 alt_bn128 (EIP-196, EIP-197; gas EIP-1108) ----
