@@ -66,6 +66,50 @@ fun gcdSteps(zeta0: I64, f0: I64, g0: I64): Array<I64, 5> {
   [zeta, u, v, q, r]
 }
 
+// 62 divsteps on the low words f0, g0 (f0 odd) of public values, from the state eta (= -delta),
+// in variable time: runs of zeros of g are shifted out at once, and up to six low bits of g are
+// cancelled together with a short inverse of f (the method of libsecp256k1's
+// modinv64_divsteps_62_var). Returns [eta', u, v, q, r], the matrix scaled by 2^62 as gcdSteps's.
+fun gcdStepsVar(eta0: I64, f0: I64, g0: I64): Array<I64, 5> {
+  var eta = eta0
+  var f = f0.truncU64()
+  var g = g0.truncU64()
+  var u = 1u64
+  var v = 0u64
+  var q = 0u64
+  var r = 1u64
+  var left = 62u64
+  for (step in 0u64 until 62u64) {
+    val zeros = ctz(g | (0xFFFF_FFFF_FFFF_FFFFu64 << (left & 63u64)))
+    g = g >> (zeros & 63u64)
+    u = u << (zeros & 63u64)
+    v = v << (zeros & 63u64)
+    left = left -% zeros
+    eta = eta -% zeros.truncI64()
+    if (left == 0u64) { break }
+    val swap = eta < 0i64
+    if (swap) {
+      eta = 0i64 -% eta
+      val fOld = f; f = g; g = 0u64 -% fOld
+      val uOld = u; u = q; q = 0u64 -% uOld
+      val vOld = v; v = r; r = 0u64 -% vOld
+    }
+    // no more than eta + 1 steps before the next swap, nor than the batch has left
+    val limit = eta.truncU64() +% 1u64
+    val cap = if (swap) { 6u64 } else { 4u64 }
+    val bound = if (limit < left) { limit } else { left }
+    val count = if (bound < cap) { bound } else { cap }
+    val mask = (1u64 << (count & 7u64)) -% 1u64
+    // -1 / f mod 2^6, or mod 2^4
+    val negInv = if (swap) { f *% (f *% f -% 2u64) } else { 0u64 -% (f +% (((f +% 1u64) & 4u64) << 1)) }
+    val w = (negInv *% g) & mask
+    g = g +% f *% w
+    q = q +% u *% w
+    r = r +% v *% w
+  }
+  [eta, u.truncI64(), v.truncI64(), q.truncI64(), r.truncI64()]
+}
+
 // (f, g) <- ((u f + v g) / 2^62, (q f + r g) / 2^62).
 fun gcdUpdateFg(f: &mut Array<I64, 5>, g: &mut Array<I64, 5>, t: &Array<I64, 5>) {
   val u = t[1]

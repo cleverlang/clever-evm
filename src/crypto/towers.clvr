@@ -205,6 +205,13 @@ module QuadExt(F: MontField, BETA: Array<U64, F.W>, BK: U32) {
     val n = F.inv(F.sub(F.sq(a0), mulBeta(F.sq(a1))))
     join(F.mul(a0, n), F.neg(F.mul(a1, n)))
   }
+  // inv for a public a (F.invVar)
+  fun invVar(a: &Array<U64, W>): Array<U64, W> {
+    val a0 = c0(a)
+    val a1 = c1(a)
+    val n = F.invVar(F.sub(F.sq(a0), mulBeta(F.sq(a1))))
+    join(F.mul(a0, n), F.neg(F.mul(a1, n)))
+  }
 
   // for beta = F's generator the constant lies in F's base field: F multiplies by it there
   fun frob(a: &Array<U64, W>): Array<U64, W> =
@@ -580,6 +587,18 @@ module CubicExt(F: QuadExt, XI: Array<U64, F.W>, XK: U32) {
     val t2 = F.sub(F.sq(a1), F.mul(a0, a2))
     val d = F.add(F.mul(a0, t0), mulXi(F.add(F.mul(a2, t1), F.mul(a1, t2))))
     val di = F.inv(d)
+    join3(F.mul(t0, di), F.mul(t1, di), F.mul(t2, di))
+  }
+  // inv for a public a (F.invVar)
+  fun invVar(a: &Array<U64, W>): Array<U64, W> {
+    val a0 = part(a, 0)
+    val a1 = part(a, 1)
+    val a2 = part(a, 2)
+    val t0 = F.sub(F.sq(a0), mulXi(F.mul(a1, a2)))
+    val t1 = F.sub(mulXi(F.sq(a2)), F.mul(a0, a1))
+    val t2 = F.sub(F.sq(a1), F.mul(a0, a2))
+    val d = F.add(F.mul(a0, t0), mulXi(F.add(F.mul(a2, t1), F.mul(a1, t2))))
+    val di = F.invVar(d)
     join3(F.mul(t0, di), F.mul(t1, di), F.mul(t2, di))
   }
 

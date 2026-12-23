@@ -794,39 +794,90 @@ fun mulmod256(a: U256, b: U256, n: U256): U256 {
 
 // mulmod256Cached's miss: a new modulus, once per frame and modulus
 @cold
-fun mulmodRefill(n: U256, mm: &mut Array<U64, 10>) {
+fun mulmodRefill(n: U256, mm: &mut Array<U64, 15>) {
   val (s, d3, d2, d1, d0, inv2) = norm4(n)
   mm[0] = n.w0; mm[1] = n.w1; mm[2] = n.w2; mm[3] = n.w3
   mm[4] = s; mm[5] = d3; mm[6] = d2; mm[7] = d1; mm[8] = d0; mm[9] = inv2
+  mm[14] = 0u64
 }
 
-// mulmod256(a, b, n) for the interpreter: `mm` keeps n's limbs (0..3) and norm4(n) (4..9)
-// of the last 4-limb modulus, so a run of MULMODs by one modulus (an EC field) normalizes it
-// once. mm starts all zero, which matches no 4-limb modulus.
-fun mulmod256Cached(a: U256, b: U256, n: U256, mm: &mut Array<U64, 10>): U256 {
-  if (unlikely(n.w3 == 0u64)) { return mulmod256(a, b, n) }
-  if (unlikely(n.w0 != mm[0] || n.w1 != mm[1] || n.w2 != mm[2] || n.w3 != mm[3])) { mulmodRefill(n, mm) }
-  val a0 = a.w0; val a1 = a.w1; val a2 = a.w2; val a3 = a.w3
-  val b0 = b.w0
+// The 256-bit reciprocal v = floor((2^512 - 1) / d) - 2^256 of the normalized modulus d, by
+// four division steps on (2^256 - 1 - d, 2^256 - 1): worth it from a modulus's second MULMOD on.
+@cold
+fun mulmodReciprocal(mm: &mut Array<U64, 15>) {
+  val d3 = mm[5]; val d2 = mm[6]; val d1 = mm[7]; val d0 = mm[8]; val inv2 = mm[9]
+  val ones = 0xFFFF_FFFF_FFFF_FFFFu64
+  val (v3, a3, a2, a1, a0) = divStep4(~d3, ~d2, ~d1, ~d0, ones, d3, d2, d1, d0, inv2)
+  val (v2, b3, b2, b1, b0) = divStep4(a3, a2, a1, a0, ones, d3, d2, d1, d0, inv2)
+  val (v1, c3, c2, c1, c0) = divStep4(b3, b2, b1, b0, ones, d3, d2, d1, d0, inv2)
+  val (v0, _, _, _, _) = divStep4(c3, c2, c1, c0, ones, d3, d2, d1, d0, inv2)
+  mm[10] = v0; mm[11] = v1; mm[12] = v2; mm[13] = v3
+  mm[14] = 1u64
+}
+
+// the 512-bit product, limbs least significant first
+inline fun mul4x4(a0: U64, a1: U64, a2: U64, a3: U64,
+                  b0: U64, b1: U64, b2: U64, b3: U64): (U64, U64, U64, U64, U64, U64, U64, U64) {
   var p = mulWide(a0, b0); val u0 = lo64(p)
   p = mulWide(a1, b0) +% hi64(p).toU128(); var u1 = lo64(p)
   p = mulWide(a2, b0) +% hi64(p).toU128(); var u2 = lo64(p)
   p = mulWide(a3, b0) +% hi64(p).toU128(); var u3 = lo64(p); var u4 = hi64(p)
-  val b1 = b.w1
   p = mulWide(a0, b1) +% u1.toU128(); u1 = lo64(p)
   p = mulWide(a1, b1) +% u2.toU128() +% hi64(p).toU128(); u2 = lo64(p)
   p = mulWide(a2, b1) +% u3.toU128() +% hi64(p).toU128(); u3 = lo64(p)
   p = mulWide(a3, b1) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p); var u5 = hi64(p)
-  val b2 = b.w2
   p = mulWide(a0, b2) +% u2.toU128(); u2 = lo64(p)
   p = mulWide(a1, b2) +% u3.toU128() +% hi64(p).toU128(); u3 = lo64(p)
   p = mulWide(a2, b2) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p)
   p = mulWide(a3, b2) +% u5.toU128() +% hi64(p).toU128(); u5 = lo64(p); var u6 = hi64(p)
-  val b3 = b.w3
   p = mulWide(a0, b3) +% u3.toU128(); u3 = lo64(p)
   p = mulWide(a1, b3) +% u4.toU128() +% hi64(p).toU128(); u4 = lo64(p)
   p = mulWide(a2, b3) +% u5.toU128() +% hi64(p).toU128(); u5 = lo64(p)
-  p = mulWide(a3, b3) +% u6.toU128() +% hi64(p).toU128(); u6 = lo64(p); val u7 = hi64(p)
+  p = mulWide(a3, b3) +% u6.toU128() +% hi64(p).toU128(); u6 = lo64(p)
+  (u0, u1, u2, u3, u4, u5, u6, hi64(p))
+}
+
+// (h, l) mod d for a normalized d (2^255 <= d), h < d and v = floor((2^512 - 1) / d) - 2^256:
+// Moeller and Granlund's division of two words by one ("Improved division by invariant
+// integers", algorithm 4) with 256-bit words. One quotient, by multiplications that do not
+// wait for each other, instead of four quotient limbs one after another.
+inline fun rem2by1Pre(h: U256, l: U256, d: U256, v: U256): U256 {
+  val (p0, p1, p2, p3, p4, p5, p6, p7) = mul4x4(h.w0, h.w1, h.w2, h.w3, v.w0, v.w1, v.w2, v.w3)
+  val (q0, c0) = addCarry(p0, l.w0, false)
+  val (q1, c1) = addCarry(p1, l.w1, c0)
+  val (q2, c2) = addCarry(p2, l.w2, c1)
+  val (q3, c3) = addCarry(p3, l.w3, c2)
+  val (q4, c4) = addCarry(p4, h.w0, c3)
+  val (q5, c5) = addCarry(p5, h.w1, c4)
+  val (q6, c6) = addCarry(p6, h.w2, c5)
+  val (q7, _) = addCarry(p7, h.w3, c6)
+  // l - (quotient + 1) d mod 2^256
+  val r = sub256(sub256(l, mul256(U256(q4, q5, q6, q7), d)), d)
+  val t = if (lt256(U256(q0, q1, q2, q3), r)) { add256(r, d) } else { r }
+  if (unlikely(!lt256(t, d))) { sub256(t, d) } else { t }
+}
+
+// mulmod256(a, b, n) for the interpreter: `mm` keeps n's limbs (0..3) and norm4(n) (4..9)
+// of the last 4-limb modulus, and from its second use its 256-bit reciprocal (10..13, with
+// mm[14] = 1), so a run of MULMODs by one modulus (an EC field) prepares it once. mm starts
+// all zero, which matches no 4-limb modulus.
+fun mulmod256Cached(a: U256, b: U256, n: U256, mm: &mut Array<U64, 15>): U256 {
+  if (unlikely(n.w3 == 0u64)) { return mulmod256(a, b, n) }
+  val hit = n.w0 == mm[0] && n.w1 == mm[1] && n.w2 == mm[2] && n.w3 == mm[3]
+  if (unlikely(!hit)) { mulmodRefill(n, mm) }
+  else if (unlikely(mm[14] == 0u64)) { mulmodReciprocal(mm) }
+  val (u0, u1, u2, u3, u4, u5, u6, u7) = mul4x4(a.w0, a.w1, a.w2, a.w3, b.w0, b.w1, b.w2, b.w3)
+  // a b < n 2^256 (either factor reduced is enough) is what rem2by1Pre needs
+  if (likely(mm[14] != 0u64 && lt256(U256(u4, u5, u6, u7), n))) {
+    val s = mm[4] & 63u64
+    val rs = 63u64 -% s
+    val h = U256((u4 << s) | ((u3 >> 1) >> rs), (u5 << s) | ((u4 >> 1) >> rs),
+                 (u6 << s) | ((u5 >> 1) >> rs), (u7 << s) | ((u6 >> 1) >> rs))
+    val l = U256(u0 << s, (u1 << s) | ((u0 >> 1) >> rs), (u2 << s) | ((u1 >> 1) >> rs), (u3 << s) | ((u2 >> 1) >> rs))
+    val r = rem2by1Pre(h, l, U256(mm[8], mm[7], mm[6], mm[5]), U256(mm[10], mm[11], mm[12], mm[13]))
+    return U256((r.w0 >> s) | ((r.w1 << 1) << rs), (r.w1 >> s) | ((r.w2 << 1) << rs),
+                (r.w2 >> s) | ((r.w3 << 1) << rs), r.w3 >> s)
+  }
   rem512Norm4(u0, u1, u2, u3, u4, u5, u6, u7, mm[4], mm[5], mm[6], mm[7], mm[8], mm[9])
 }
 

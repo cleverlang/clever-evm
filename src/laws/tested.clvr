@@ -60,11 +60,17 @@ law mulmod_reduce(a0: U64, a1: U64, a2: U64, a3: U64, b0: U64, b1: U64, b2: U64,
 // The interpreter's MULMOD (mulmod256Cached) against mulmod256: a miss on a fresh cache, a
 // hit on the same modulus, then a miss on another one, and a modulus below 2^192 (no cache)
 fun mulmodCachedAgrees(a: U256, b: U256, c: U256, n: U256, m: U256): Bool {
-  var mm: Array<U64, 10> = [0u64; 10]
+  var mm: Array<U64, 15> = [0u64; 15]
   val x = mulmod256Cached(a, b, n, mm)
   val y = mulmod256Cached(c, a, n, mm)
   val z = mulmod256Cached(b, c, m, mm)
   val t = mulmod256Cached(a, c, tw(m.w0, m.w1, m.w2, 0u64), mm)
+  // the reciprocal path: hits on n with an unreduced and with a reduced factor
+  val r = mulmod256(b, c, n)
+  val p = mulmod256Cached(a, b, n, mm)
+  val q = mulmod256Cached(r, c, n, mm)
+  val s = mulmod256Cached(a, r, n, mm)
+  eq256(p, x) && eq256(q, mulmod256(r, c, n)) && eq256(s, mulmod256(a, r, n)) &&
   eq256(x, mulmod256(a, b, n)) && eq256(y, mulmod256(c, a, n)) && eq256(z, mulmod256(b, c, m))
     && eq256(t, mulmod256(a, c, tw(m.w0, m.w1, m.w2, 0u64)))
 }
@@ -84,3 +90,16 @@ law exp_step(a0: U64, a1: U64, a2: U64, a3: U64, e: U64):
   if (e == 0xFFFF_FFFF_FFFF_FFFFu64) { true } else {
     eq256(exp256(tw(a0, a1, a2, a3), u256(e +% 1u64)), mul256(exp256(tw(a0, a1, a2, a3), u256(e)), tw(a0, a1, a2, a3)))
   }
+
+// The variable-time field inverse of the precompiles (MontField.invVar) is the proven
+// constant-time one (inv), on BN254's and BLS12-381's base fields, for any 256- or
+// 381-bit limb pattern reduced into the field
+fun invVarMatches(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64): Bool {
+  val b = BnFp.toMont([a0, a1, a2, a3 >> 3])
+  val c = Bls12Fp.toMont([a0, a1, a2, a3, a4, a5 >> 4])
+  val z = Bls12Fp.toMont([a5 & 1u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+  BnFp.eq(BnFp.invVar(b), BnFp.inv(b)) && Bls12Fp.eq(Bls12Fp.invVar(c), Bls12Fp.inv(c))
+    && Bls12Fp.eq(Bls12Fp.invVar(z), Bls12Fp.inv(z))
+}
+
+law inv_var_matches(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64): invVarMatches(a0, a1, a2, a3, a4, a5)

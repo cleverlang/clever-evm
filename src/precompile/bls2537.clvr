@@ -524,7 +524,7 @@ fun blsFp2Sqrt(a: &Array<U64, 12>): (Bool, Array<U64, 6>, Array<U64, 12>) {
 fun blsFp2SqrtN(a: &Array<U64, 12>, sn: &Array<U64, 6>): (Bool, Array<U64, 12>) {
   val a1 = Bls12Fp2.c1(a)
   val (okd, c) = blsFpSqrt(Bls12Fp.half(Bls12Fp.add(Bls12Fp2.c0(a), sn)))
-  val q = Bls12Fp.mul(a1, Bls12Fp.inv(Bls12Fp.dbl(c)))
+  val q = Bls12Fp.mul(a1, Bls12Fp.invVar(Bls12Fp.dbl(c)))
   val x = if (okd) { Bls12Fp2.join(c, q) } else { Bls12Fp2.join(q, c) }
   (Bls12Fp2.eq(Bls12Fp2.sq(x), a), x)
 }
@@ -553,8 +553,8 @@ fun blsMapG1(u: Array<U64, 6>): BlsJ1.J {
   val u2 = Bls12Fp.sq(u)
   val zu2 = Bls12Fp.mul(z, u2)
   val den = Bls12Fp.add(Bls12Fp.sq(zu2), zu2)
-  val x1 = if (Bls12Fp.isZero(den)) { Bls12Fp.mul(bb, Bls12Fp.inv(Bls12Fp.mul(z, aa))) }
-    else { Bls12Fp.mul(Bls12Fp.mul(Bls12Fp.neg(bb), Bls12Fp.add(den, Bls12Fp.ONE)), Bls12Fp.inv(Bls12Fp.mul(aa, den))) }
+  val x1 = if (Bls12Fp.isZero(den)) { Bls12Fp.mul(bb, Bls12Fp.invVar(Bls12Fp.mul(z, aa))) }
+    else { Bls12Fp.mul(Bls12Fp.mul(Bls12Fp.neg(bb), Bls12Fp.add(den, Bls12Fp.ONE)), Bls12Fp.invVar(Bls12Fp.mul(aa, den))) }
   val (ok1, c) = blsFpSqrt(Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x1), aa), x1), bb))
   var x = x1
   var y = c
@@ -589,8 +589,8 @@ fun blsMapG2(u: Array<U64, 12>): BlsJ2.J {
   val z = Bls12Fp2.join(Bls12Fp.neg(Bls12Fp.ofU64(2u64)), Bls12Fp.neg(Bls12Fp.ofU64(1u64)))
   val zu2 = Bls12Fp2.mul(z, Bls12Fp2.sq(u))
   val den = Bls12Fp2.add(Bls12Fp2.sq(zu2), zu2)
-  val x1 = if (Bls12Fp2.isZero(den)) { Bls12Fp2.mul(bb, Bls12Fp2.inv(Bls12Fp2.mul(z, aa))) }
-    else { Bls12Fp2.mul(Bls12Fp2.mul(Bls12Fp2.neg(bb), Bls12Fp2.add(den, Bls12Fp2.ONE)), Bls12Fp2.inv(Bls12Fp2.mul(aa, den))) }
+  val x1 = if (Bls12Fp2.isZero(den)) { Bls12Fp2.mul(bb, Bls12Fp2.invVar(Bls12Fp2.mul(z, aa))) }
+    else { Bls12Fp2.mul(Bls12Fp2.mul(Bls12Fp2.neg(bb), Bls12Fp2.add(den, Bls12Fp2.ONE)), Bls12Fp2.invVar(Bls12Fp2.mul(aa, den))) }
   val g1 = Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x1), aa), x1), bb)
   val (ok1, cn, s1) = blsFp2Sqrt(g1)
   var x = x1

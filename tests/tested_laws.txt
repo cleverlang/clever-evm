@@ -7,3 +7,4 @@ mulmod_reduce
 mulmod_cached
 fe4_half
 exp_step
+inv_var_matches

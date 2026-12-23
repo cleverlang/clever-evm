@@ -665,6 +665,7 @@ module MontField(N: U32, M: Array<U64, N>) {
 
   const L: U32 = BITS / 62 + 1                        // signed62 limbs
   const BATCHES: U32 = divstepBatches(BITS)          // of 59 divsteps each
+  const VBATCHES: U32 = divstepBatchesVar(BITS)      // of 62 variable-time divsteps each
   const P62: Array<I64, L> = toSigned62(M)            // m, signed62
   const P_INV62: I64 = inv62Word(M[0])                // m^-1 mod 2^62
 
@@ -688,6 +689,29 @@ module MontField(N: U32, M: Array<U64, N>) {
     }
     f[L - 1] = cf.truncI64()
     g[L - 1] = cg.truncI64()
+  }
+
+  // updateFg on the low `len` limbs, the only ones in use (1 <= len <= L)
+  fun updateFgVar(f: &mut Array<I64, L>, g: &mut Array<I64, L>, t: &Array<I64, 5>, len: U32) {
+    val u = t[1]
+    val v = t[2]
+    val q = t[3]
+    val r = t[4]
+    var cf = (mulWide(u, f[0]) +% mulWide(v, g[0])) >> 62
+    var cg = (mulWide(q, f[0]) +% mulWide(r, g[0])) >> 62
+    var top = 0u32
+    for (i in 1u32 until L) {
+      if (i >= len) { break }
+      cf = cf +% mulWide(u, f[i]) +% mulWide(v, g[i])
+      cg = cg +% mulWide(q, f[i]) +% mulWide(r, g[i])
+      f[i - 1] = cf.truncI64() & 0x3FFFFFFFFFFFFFFF
+      g[i - 1] = cg.truncI64() & 0x3FFFFFFFFFFFFFFF
+      cf = cf >> 62
+      cg = cg >> 62
+      top = i
+    }
+    f[top] = cf.truncI64()
+    g[top] = cg.truncI64()
   }
 
   // (d, e) <- ((u d + v e) / 2^62, (q d + r e) / 2^62) mod m, keeping d and e in (-2 m, m):
@@ -759,9 +783,47 @@ module MontField(N: U32, M: Array<U64, N>) {
     normalize(d, f[L - 1])
   }
 
+  // invPlain for a public a, in variable time: it stops when g = 0 and drops the top limbs of
+  // f and g as they empty.
+  fun invPlainVar(a: Array<U64, N>): Array<U64, N> {
+    var f = P62
+    var g = toSigned62(a)
+    var d: Array<I64, L> = [0; L]
+    var e: Array<I64, L> = [0; L]
+    e[0] = 1
+    var eta = -1i64
+    var len = L
+    var sign = 0i64                                 // the top limb of f
+    for (i in 0u32 until VBATCHES) {
+      val t = gcdStepsVar(eta, f[0], g[0])
+      eta = t[0]
+      updateDe(d, e, t)
+      updateFgVar(f, g, t, len)
+      val h = len -% 1u32
+      if (h >= L) { break }                         // never: 1 <= len <= L
+      sign = f[h]
+      var any = 0i64
+      for (j in 0u32 until L) { if (j < len) { any = any | g[j] } }
+      if (any == 0i64) { break }
+      // both top limbs 0 or -1: their sign moves into the limb below
+      val ft = f[h]
+      val gt = g[h]
+      if (h > 0u32 && ((ft ^ (ft >> 63)) | (gt ^ (gt >> 63))) == 0i64) {
+        f[h - 1] = f[h - 1] | (ft << 62)
+        g[h - 1] = g[h - 1] | (gt << 62)
+        len = h
+      }
+    }
+    normalize(d, sign)
+  }
+
   // 1 / a in Montgomery form: safegcd on a R gives a^-1 R^-1, and a Montgomery product
   // with R^3 turns that into a^-1 R (0 for a = 0).
   fun inv(a: Array<U64, N>): Array<U64, N> = if (PM) { invPlain(a) } else { mul(invPlain(a), R3) }
+
+  // inv in variable time, for a public a (invPlainVar): the callers that convert public
+  // points (precompile inputs and results) use it. tested law inv_var_matches: inv_var = inv.
+  fun invVar(a: Array<U64, N>): Array<U64, N> = if (PM) { invPlainVar(a) } else { mul(invPlainVar(a), R3) }
 
   // ---- square roots --------------------------------------------------------------------
 
@@ -1550,6 +1612,10 @@ module MontField(N: U32, M: Array<U64, N>) {
   // floor((49 BITS + 57) / 17), rounded up to whole batches.
   const fun divstepBatches(bits: U32): U32 =
     if (bits <= 256) { 10u32 } else { ((49u32 *% bits +% 57u32) / 17u32 +% 1u32 +% 58u32) / 59u32 }
+
+  // Variable-time divsteps start from delta = 1 (not the half-delta variant), so the bound is
+  // Theorem 11.2's for every size: 741 for 256 bits, rounded up to whole batches of 62.
+  const fun divstepBatchesVar(bits: U32): U32 = ((49u32 *% bits +% 57u32) / 17u32 +% 1u32 +% 61u32) / 62u32
 
   // a < 2^BITS as signed62: limb i holds bits [62 i, 62 i + 62).
   const fun toSigned62(a: Array<U64, N>): Array<I64, L> {

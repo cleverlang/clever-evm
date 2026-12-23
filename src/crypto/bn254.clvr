@@ -402,7 +402,7 @@ private fun bnMillerIsOne(miller: &Array<U64, 48>, fast: Bool): Bool {
   if (BnFp12.eq(miller, BnFp12.ONE)) { return true }
   // Nonzero values raised to (p^6 - 1)(p^2 + 1) are in the cyclotomic
   // subgroup: multiplying by its order p^4 - p^2 + 1 gives p^12 - 1.
-  val first = BnFp12.mul(BnFp12.conj(miller), BnFp12.inv(miller))
+  val first = BnFp12.mul(BnFp12.conj(miller), BnFp12.invVar(miller))
   val easy = BnFp12.mul(BnFp12.frob(BnFp12.frob(first)), first)
   var powers: Array<Array<U64, 48>, 16> = [BnFp12.ONE; 16]
   powers[1u64] = easy
@@ -621,7 +621,7 @@ fun bnExpX(f: &Array<U64, 48>): Array<U64, 48> {
 fun bnAteFinalIsOne(f: &Array<U64, 48>): Bool {
   if (BnFp12.isZero(f)) { return false }
   // the easy part, to (p^6 - 1)(p^2 + 1): into the cyclotomic subgroup
-  val t = BnFp12.mul(BnFp12.conj(f), BnFp12.inv(f))
+  val t = BnFp12.mul(BnFp12.conj(f), BnFp12.invVar(f))
   val r = BnFp12.mul(BnFp12.frob(BnFp12.frob(t)), t)
   if (BnFp12.eq(r, BnFp12.ONE)) { return true }
   val y0 = BnFp12.conj(bnExpX(r))

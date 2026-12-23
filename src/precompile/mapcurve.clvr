@@ -64,8 +64,8 @@ fun mapToG1(u: Array<U64, 6>): Bls12G1.Point {
   val u2 = Bls12Fp.sq(u)
   val zu2 = Bls12Fp.mul(z, u2)
   val den = Bls12Fp.add(Bls12Fp.sq(zu2), zu2)
-  val x1 = if (Bls12Fp.isZero(den)) { Bls12Fp.mul(bb, Bls12Fp.inv(Bls12Fp.mul(z, aa))) }
-    else { Bls12Fp.mul(Bls12Fp.mul(Bls12Fp.neg(bb), Bls12Fp.inv(aa)), Bls12Fp.add(Bls12Fp.ONE, Bls12Fp.inv(den))) }
+  val x1 = if (Bls12Fp.isZero(den)) { Bls12Fp.mul(bb, Bls12Fp.invVar(Bls12Fp.mul(z, aa))) }
+    else { Bls12Fp.mul(Bls12Fp.mul(Bls12Fp.neg(bb), Bls12Fp.invVar(aa)), Bls12Fp.add(Bls12Fp.ONE, Bls12Fp.invVar(den))) }
   val gx1 = Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x1), aa), x1), bb)
   val x2 = Bls12Fp.mul(zu2, x1)
   val gx2 = Bls12Fp.add(Bls12Fp.mul(Bls12Fp.add(Bls12Fp.sq(x2), aa), x2), bb)
@@ -80,8 +80,8 @@ fun mapToG1(u: Array<U64, 6>): Bls12G1.Point {
   val yn = fpPoly(MAP1_Y_NUM, 16u64, x, false)
   val yd = fpPoly(MAP1_Y_DEN, 15u64, x, true)
   if (Bls12Fp.isZero(xd) || Bls12Fp.isZero(yd)) { return Bls12G1.IDENTITY }
-  val px = Bls12Fp.mul(xn, Bls12Fp.inv(xd))
-  val py = Bls12Fp.mul(y, Bls12Fp.mul(yn, Bls12Fp.inv(yd)))
+  val px = Bls12Fp.mul(xn, Bls12Fp.invVar(xd))
+  val py = Bls12Fp.mul(y, Bls12Fp.mul(yn, Bls12Fp.invVar(yd)))
   // clear_cofactor: h_eff = 0xd201000000010001
   Bls12G1.mulPlain(Bls12G1.fromAffine(px, py), [0xd201000000010001u64, 0u64, 0u64, 0u64])
 }
@@ -100,8 +100,8 @@ fun mapToG2(u: Array<U64, 12>): Bls12G2.Point {
   val u2 = Bls12Fp2.sq(u)
   val zu2 = Bls12Fp2.mul(z, u2)
   val den = Bls12Fp2.add(Bls12Fp2.sq(zu2), zu2)
-  val x1 = if (Bls12Fp2.isZero(den)) { Bls12Fp2.mul(bb, Bls12Fp2.inv(Bls12Fp2.mul(z, aa))) }
-    else { Bls12Fp2.mul(Bls12Fp2.mul(Bls12Fp2.neg(bb), Bls12Fp2.inv(aa)), Bls12Fp2.add(Bls12Fp2.ONE, Bls12Fp2.inv(den))) }
+  val x1 = if (Bls12Fp2.isZero(den)) { Bls12Fp2.mul(bb, Bls12Fp2.invVar(Bls12Fp2.mul(z, aa))) }
+    else { Bls12Fp2.mul(Bls12Fp2.mul(Bls12Fp2.neg(bb), Bls12Fp2.invVar(aa)), Bls12Fp2.add(Bls12Fp2.ONE, Bls12Fp2.invVar(den))) }
   val gx1 = Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x1), aa), x1), bb)
   val x2 = Bls12Fp2.mul(zu2, x1)
   val gx2 = Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.add(Bls12Fp2.sq(x2), aa), x2), bb)
@@ -116,8 +116,8 @@ fun mapToG2(u: Array<U64, 12>): Bls12G2.Point {
   val yn = fp2Poly(MAP2_Y_NUM, 4u64, x, false)
   val yd = fp2Poly(MAP2_Y_DEN, 3u64, x, true)
   if (Bls12Fp2.isZero(xd) || Bls12Fp2.isZero(yd)) { return Bls12G2.IDENTITY }
-  val px = Bls12Fp2.mul(xn, Bls12Fp2.inv(xd))
-  val py = Bls12Fp2.mul(y, Bls12Fp2.mul(yn, Bls12Fp2.inv(yd)))
+  val px = Bls12Fp2.mul(xn, Bls12Fp2.invVar(xd))
+  val py = Bls12Fp2.mul(y, Bls12Fp2.mul(yn, Bls12Fp2.invVar(yd)))
   // clear_cofactor: h_eff (636 bits) = c0 + c1 2^256 + c2 2^512
   val p = Bls12G2.fromAffine(px, py)
   var t = p

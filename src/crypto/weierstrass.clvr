@@ -292,9 +292,9 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
     F.eq(F.sq(y), rhs)
   }
   fun fromAffine(x: Array<U64, F.W>, y: Array<U64, F.W>): Point = Point(x, y, F.ONE)
-  // (x, y, 1), and ok = false for the identity
+  // (x, y, 1), and ok = false for the identity (points are public: variable-time inverse)
   fun toAffine(p: Point): CheckedPoint {
-    val zi = F.inv(p.z)
+    val zi = F.invVar(p.z)
     CheckedPoint(!isIdentity(p), Point(F.mul(p.x, zi), F.mul(p.y, zi), F.ONE))
   }
 
@@ -523,7 +523,7 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
       bo = o
     }
     val em = S.toMont(S.choose(bo, ei, d))
-    val w = S.inv(ss.v)
+    val w = S.invVar(ss.v)
     val u1 = S.fromMont(S.mul(em, w))
     val u2 = S.fromMont(S.mul(rr.v, w))
     val rp = mul2(G, u1, q.p, u2)
